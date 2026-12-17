@@ -1992,7 +1992,7 @@ describe("personal agent", () => {
     try {
       await agent.start();
       const welcome = agent.snapshot().bubbles.find((bubble) => bubble.id === "welcome");
-      assert.match(welcome.body, /我是个人代理/);
+      assert.match(welcome.body, /我是助手/);
       assert.match(welcome.body, /Asia\/Shanghai/);
       const card = agent.snapshot().cards.find((item) => item.type === "starter");
       assert.equal(card.status, "open");
@@ -2051,7 +2051,7 @@ describe("personal agent", () => {
             id: "welcome",
             role: "agent",
             kind: "card",
-            body: "我是个人代理。",
+            body: "我是助手。",
             client_id: null,
             task_id: null,
             turn_state: "done",
