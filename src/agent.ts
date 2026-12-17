@@ -4,7 +4,7 @@ import { selectExecutor, type ExecutorChoice } from "./capabilities";
 import { KernelRequestError, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput } from "./kernel";
 import { MemoryFiles } from "./memory";
 import { dropStoredOutgoing, readOutgoing, rememberOutgoing } from "./outbox";
-import { chatEnvelope, composeInstruction, parseAgentText, type AgentAction } from "./protocol";
+import { chatEnvelope, composeInstruction, parseAgentText, parseLegacyAgentText, type AgentAction } from "./protocol";
 import {
   protocolFollowUp,
   protocolQuestion,
@@ -42,6 +42,7 @@ export interface AgentSnapshot {
   executor_id: string | null;
   executors: ExecutorChoice[];
   bubbles: BubbleRecord[];
+  activities: Array<{ bubble_id: string; state: "working" | "waiting" }>;
   tasks: TaskRecord[];
   cards: Array<Omit<CardRecord, "payload"> & { payload: unknown }>;
   memory: { about: string; rules: string; log: string };
@@ -90,7 +91,25 @@ export class PersonalAgent {
   }
 
   async start(): Promise<void> {
+    this.recoverHiddenPlainReplies();
     await this.poll();
+  }
+
+  /** Restore replies that the old parser mistook for a trailing NOTE directive. */
+  private recoverHiddenPlainReplies(): void {
+    const legacyDirective = /^(SAY|QUIET|ASK|SEND|TASK|REMEMBER|NOTE)(?:[ \t]+(\S(?:.*\S)?))?[ \t]*$/;
+    for (const run of this.store.runs()) {
+      if (run.role !== "front" || run.status !== "completed" || !run.applied || !run.summary) continue;
+      const lines = run.summary.replace(/\r\n/g, "\n").split("\n");
+      const first = lines.find((line) => line.trim());
+      if (!first || legacyDirective.test(first.trim())) continue;
+      const directives = lines.map((line) => legacyDirective.exec(line.trim())).filter((item) => item !== null);
+      if (directives.length === 0 || directives.some((item) => item[1] !== "NOTE")) continue;
+      const firstNote = lines.findIndex((line) => legacyDirective.test(line.trim()));
+      const reply = lines.slice(0, firstNote).join("\n").trim();
+      const id = `b-${run.run_id}-0`;
+      if (reply && !this.store.bubble(id)) this.system("text", reply, null, id);
+    }
   }
 
   /** Store every message, in order, and return. Turns are scheduled after the caller is released. */
@@ -295,12 +314,20 @@ export class PersonalAgent {
   }
 
   snapshot(): AgentSnapshot {
+    const cards = this.store.cards();
+    const activities: AgentSnapshot["activities"] = this.store.runs().flatMap((run) => {
+      if (run.role !== "front" || !run.bubble_id || TERMINAL.has(run.status)) return [];
+      const waiting = cards.some((card) =>
+        card.run_id === run.run_id && card.type === "question" && card.status === "open");
+      return [{ bubble_id: run.bubble_id, state: waiting ? "waiting" : "working" }];
+    });
     return {
       executor_id: this.store.meta("executor_id"),
       executors: this.executors,
       bubbles: orderBubbles(this.store.bubbles()),
+      activities,
       tasks: this.store.tasks(),
-      cards: this.store.cards().map((card) => ({
+      cards: cards.map((card) => ({
         ...card,
         payload: JSON.parse(card.payload) as unknown,
       })),
@@ -440,7 +467,7 @@ export class PersonalAgent {
       if (error instanceof KernelRequestError && error.code === "chain_busy") return;
       if (error instanceof KernelRequestError && error.httpStatus >= 400 && error.httpStatus < 500) {
         this.store.setTurn(next.id, "done");
-        this.system("text", error.message || "这一轮没有开始");
+        this.system("text", startErrorMessage(error));
         return;
       }
       const detail = error instanceof Error && error.message ? error.message : "连接中断";
@@ -478,7 +505,7 @@ export class PersonalAgent {
       } catch (error) {
         if (error instanceof KernelRequestError && error.httpStatus >= 400 && error.httpStatus < 500) {
           this.store.setTurn(bubble.id, "done");
-          this.system("text", error.message || "这一轮没有开始");
+          this.system("text", startErrorMessage(error));
           continue;
         }
         const detail = error instanceof Error && error.message ? error.message : "连接中断";
@@ -628,6 +655,7 @@ export class PersonalAgent {
     const finished = this.store.runs().find((run) => run.run_id === local.run_id) ?? local;
     this.finishRun(finished);
     this.store.updateRun(local.run_id, { applied: 1, status: snapshot.status });
+    if (local.parser_version === 1 && snapshot.status === "completed") this.recoverHiddenPlainReplies();
   }
 
   private syncQuestions(run: RunRecord, questions: RunQuestion[]): void {
@@ -667,7 +695,7 @@ export class PersonalAgent {
   }
 
   private async applyText(run: RunRecord, summary: string): Promise<void> {
-    const actions = parseAgentText(summary);
+    const actions = run.parser_version === 1 ? parseLegacyAgentText(summary) : parseAgentText(summary);
     for (let index = 0; index < actions.length; index += 1) {
       const current = this.store.runs().find((item) => item.run_id === run.run_id);
       if (!current || current.apply_cursor > index) continue;
@@ -861,6 +889,7 @@ export class PersonalAgent {
       status: snapshot.status,
       applied: 0,
       apply_cursor: 0,
+      parser_version: 2,
       summary: snapshot.summary ?? null,
       items_cursor: 0,
     });
@@ -1384,4 +1413,11 @@ function finishedStopLine(status: string): string {
   if (status === "completed") return "已完成";
   if (status === "failed") return "已结束";
   return "已停止";
+}
+
+function startErrorMessage(error: KernelRequestError): string {
+  if (error.code === "execution_start_uncertain") {
+    return "暂时无法确认任务是否已启动。请先到执行器中查看该任务的状态，确认后再尝试，避免重复执行。";
+  }
+  return error.message || "这一轮没有开始";
 }

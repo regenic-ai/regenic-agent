@@ -29,24 +29,46 @@ export type AgentAction =
   | { type: "remember"; kind: "about" | "rule" | "log"; text: string }
   | { type: "note"; text: string };
 
-const DIRECTIVE = /^(SAY|QUIET|ASK|SEND|TASK|REMEMBER|NOTE)(?:[ \t]+(\S(?:.*\S)?))?[ \t]*$/;
+const DIRECTIVE = /^(?:(SAY|QUIET|ASK|NOTE)|(SEND|TASK|REMEMBER)[ \t]+(\S(?:.*\S)?))[ \t]*$/;
 
 export function parseAgentText(input: string): AgentAction[] {
   const lines = input.replace(/\r\n/g, "\n").split("\n");
-  if (!lines.some((line) => DIRECTIVE.test(line.trim()))) {
+  const firstDirective = lines.findIndex((line) => DIRECTIVE.test(line.trim()));
+  if (firstDirective < 0) {
+    const text = input.trim();
+    return text ? [{ type: "say", text }] : [{ type: "quiet" }];
+  }
+  const intro = lines.slice(0, firstDirective).join("\n").trim();
+  const blocks: Array<{ name: string; rest: string; body: string[] }> = [];
+  for (const line of lines.slice(firstDirective)) {
+    const matched = DIRECTIVE.exec(line.trim());
+    if (matched) {
+      blocks.push({ name: matched[1] ?? matched[2]!, rest: matched[3] ?? "", body: [] });
+      continue;
+    }
+    blocks.at(-1)?.body.push(line);
+  }
+  return [...(intro ? [{ type: "say" as const, text: intro }] : []), ...blocks.flatMap(actionOf)];
+}
+
+/** Keep action indices stable for runs created before the parser change. */
+export function parseLegacyAgentText(input: string): AgentAction[] {
+  const lines = input.replace(/\r\n/g, "\n").split("\n");
+  const directive = /^(SAY|QUIET|ASK|SEND|TASK|REMEMBER|NOTE)(?:[ \t]+(\S(?:.*\S)?))?[ \t]*$/;
+  if (!lines.some((line) => directive.test(line.trim()))) {
     const text = input.trim();
     return text ? [{ type: "say", text }] : [{ type: "quiet" }];
   }
   const blocks: Array<{ name: string; rest: string; body: string[] }> = [];
   for (const line of lines) {
-    const matched = DIRECTIVE.exec(line.trim());
+    const matched = directive.exec(line.trim());
     if (matched?.[1]) {
       blocks.push({ name: matched[1], rest: matched[2] ?? "", body: [] });
-      continue;
+    } else {
+      blocks.at(-1)?.body.push(line);
     }
-    blocks.at(-1)?.body.push(line);
   }
-  return blocks.flatMap((block) => actionOf(block));
+  return blocks.flatMap(actionOf);
 }
 
 export function composeInstruction(input: { memory: string; envelope: string }): string {

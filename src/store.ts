@@ -31,6 +31,8 @@ export interface RunRecord {
   applied: number;
   /** How many summary actions have been committed. `applied` stays 0 until all of them are. */
   apply_cursor: number;
+  /** Version of the action parser used for this run's durable cursor. */
+  parser_version: number;
   summary: string | null;
   items_cursor: number;
 }
@@ -96,6 +98,7 @@ export class AgentStore {
         status TEXT NOT NULL,
         applied INTEGER NOT NULL,
         apply_cursor INTEGER NOT NULL DEFAULT 0,
+        parser_version INTEGER NOT NULL DEFAULT 1,
         summary TEXT,
         items_cursor INTEGER NOT NULL
       );
@@ -124,6 +127,11 @@ export class AgentStore {
       "runs",
       "apply_cursor",
       "ALTER TABLE runs ADD COLUMN apply_cursor INTEGER NOT NULL DEFAULT 0",
+    );
+    this.ensureColumn(
+      "runs",
+      "parser_version",
+      "ALTER TABLE runs ADD COLUMN parser_version INTEGER NOT NULL DEFAULT 1",
     );
     this.ensureColumn("tasks", "start_request", "ALTER TABLE tasks ADD COLUMN start_request TEXT");
     this.ensureColumn("bubbles", "start_request", "ALTER TABLE bubbles ADD COLUMN start_request TEXT");
@@ -254,11 +262,11 @@ export class AgentStore {
   insertRun(row: RunRecord): void {
     this.db.prepare(`
       INSERT INTO runs (
-        run_id, chain_id, role, bubble_id, task_id, executor_id, status, applied, apply_cursor, summary, items_cursor
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        run_id, chain_id, role, bubble_id, task_id, executor_id, status, applied, apply_cursor, parser_version, summary, items_cursor
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       row.run_id, row.chain_id, row.role, row.bubble_id, row.task_id,
-      row.executor_id, row.status, row.applied, row.apply_cursor, row.summary, row.items_cursor,
+      row.executor_id, row.status, row.applied, row.apply_cursor, row.parser_version, row.summary, row.items_cursor,
     );
   }
 

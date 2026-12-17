@@ -9,6 +9,16 @@ describe("agent text protocol", () => {
     ]);
   });
 
+  it("keeps ordinary replies containing a NOTE heading", () => {
+    const reply = "这里是优化建议。\n\nNOTE 读取了相关文档\n- 补充说明";
+    assert.deepEqual(parseAgentText(reply), [{ type: "say", text: reply }]);
+    assert.deepEqual(parseAgentText("NOTE 这是一段普通说明"), [{ type: "say", text: "NOTE 这是一段普通说明" }]);
+    assert.deepEqual(parseAgentText("这里是建议。\n\nNOTE\n内部记录"), [
+      { type: "say", text: "这里是建议。" },
+      { type: "note", text: "内部记录" },
+    ]);
+  });
+
   it("splits directives without knowing which executor wrote them", () => {
     const actions = parseAgentText([
       "SAY",
@@ -34,6 +44,13 @@ describe("agent text protocol", () => {
     assert.equal(actions[2].kind, "rule");
     assert.deepEqual(actions[3].options, ["财务群", "先不发"]);
     assert.equal(actions[4].threadId, "demo:room");
+  });
+
+  it("keeps an introduction and processes following task directives", () => {
+    assert.deepEqual(parseAgentText("我先处理。\nTASK 汇总\n阅读对话"), [
+      { type: "say", text: "我先处理。" },
+      { type: "task", title: "汇总", instruction: "阅读对话" },
+    ]);
   });
 
   it("treats an ask without options as a question with no choices", () => {

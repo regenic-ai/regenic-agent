@@ -188,6 +188,11 @@ export function agentPageHtml(): string {
       color: #fff;
     }
     .bubble.user .note { color: #ffffffd0; opacity: 1; }
+    .activity { display: flex; align-items: center; gap: 9px; color: var(--muted); font-size: 13px; }
+    .activity-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; animation: activity-pulse 1.4s ease-in-out infinite; }
+    .activity.waiting .activity-dot { animation: none; }
+    @keyframes activity-pulse { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
+    @media (prefers-reduced-motion: reduce) { .activity-dot { animation: none; } }
     .bubble.agent, .bubble.system, .bubble.card.is-starter {
       position: relative;
       align-self: stretch;
@@ -735,7 +740,7 @@ export function agentPageHtml(): string {
           ? ' <button class="quiet" data-act="stop" data-task="' + escapeAttr(task.id) + '" type="button">停止</button>'
           : "";
         return '<div class="task">' + escapeText(task.title) + " · " + escapeText(task.status_line || task.status) + stop + "</div>";
-      }).join("") + state.bubbles.map((bubble) => renderBubble(bubble, state.cards)).join(""));
+      }).join("") + state.bubbles.map((bubble) => renderBubble(bubble, state.cards, state.activities || [])).join(""));
       outgoing = outgoing.filter((item) => !state.bubbles.some((bubble) => bubble.client_id === item.clientId));
       renderOutgoing();
       if (nearBottom) conversation.scrollTop = conversation.scrollHeight;
@@ -747,16 +752,27 @@ export function agentPageHtml(): string {
         memory.setAttribute("data-markup", nextMemory);
       }
     }
-    function renderBubble(bubble, cards) {
+    function renderBubble(bubble, cards, activities) {
       const card = cards.find((item) => item.bubble_id === bubble.id);
       // Older welcome messages may contain a stale executor warning; the live banner owns this state.
       const body = card && card.type === "starter"
         ? bubble.body.replace(/\\n*还没有能对话的执行器。去应用里装一个 Agent，你留下的话会在它就绪后接着处理。/, "")
         : bubble.body;
       const klass = bubble.role === "user" ? "user" : "agent";
-      const note = bubble.note ? '<span class="note">' + escapeText(bubble.note) + "</span>" : "";
+      const status = bubble.note || "";
+      const note = status ? '<span class="note">' + escapeText(status) + "</span>" : "";
       const client = bubble.client_id ? ' data-client="' + escapeAttr(bubble.client_id) + '"' : "";
-      if (!card) return '<div class="bubble ' + klass + '"' + client + ">" + escapeText(body) + note + "</div>";
+      if (!card) {
+        const activity = activities.find((item) => item.bubble_id === bubble.id);
+        const state = activity && activity.state === "waiting" ? "waiting" : "working";
+        const starting = bubble.turn_state === "pending" && bubble.start_request && !bubble.note;
+        const showActivity = bubble.role === "user" && (bubble.turn_state === "running" || starting);
+        const label = starting ? "正在启动" : state === "waiting" ? "等待你的回答" : "正在处理";
+        const indicator = showActivity
+          ? '<div class="bubble agent"><div class="activity ' + state + '" role="status"><span class="activity-dot" aria-hidden="true"></span>' + label + '</div></div>'
+          : "";
+        return '<div class="bubble ' + klass + '"' + client + ">" + escapeText(body) + note + "</div>" + indicator;
+      }
       const thread = card.payload && card.payload.thread_id
         ? ' data-thread="' + escapeAttr(card.payload.thread_id) + '"'
         : "";

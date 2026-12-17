@@ -34,6 +34,64 @@ describe("personal agent", () => {
     }
   });
 
+  it("keeps legacy action indices when resuming a run across a parser upgrade", async () => {
+    for (const cursor of [0, 1]) {
+      const { agent, kernel, dataDir } = await openAgent();
+      await agent.postMessage("帮我处理", `legacy-${cursor}`);
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.complete(runId, "TASK 汇总\n阅读对话");
+      await agent.poll();
+      assert.equal(kernel.starts.length, 2);
+      agent.close();
+
+      // A legacy run had started TASK at index 0 before stopping mid-apply.
+      const summary = "我先处理。\nTASK 汇总\n阅读对话\nSAY\n已经开始";
+      kernel.runs.get(runId).summary = summary;
+      const { DatabaseSync } = require("node:sqlite");
+      const db = new DatabaseSync(join(dataDir, "agent.db"));
+      db.prepare("UPDATE runs SET summary = ?, applied = 0, apply_cursor = ? WHERE run_id = ?").run(summary, cursor, runId);
+      db.exec("ALTER TABLE runs DROP COLUMN parser_version");
+      db.close();
+
+      const restarted = new PersonalAgent({ dataDir, kernel });
+      await restarted.start();
+      assert.equal(kernel.starts.length, 2, `cursor ${cursor} restarted the task`);
+      assert.equal(restarted.snapshot().tasks.filter((task) => task.title === "汇总").length, 1);
+      assert.equal(restarted.snapshot().bubbles.some((bubble) => bubble.body === "已经开始"), true);
+      restarted.close();
+      const check = new DatabaseSync(join(dataDir, "agent.db"), { readOnly: true });
+      assert.equal(check.prepare("SELECT parser_version FROM runs WHERE run_id = ?").get(runId).parser_version, 1);
+      check.close();
+    }
+  });
+
+  it("recovers a plain reply hidden by a trailing NOTE heading once after restart", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    const reply = "这里是建议。\n\nNOTE\n内部记录";
+    const visibleReply = "这里是建议。";
+    await agent.postMessage("看看", "recover-c1");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.complete(runId, reply);
+    await agent.poll();
+    agent.close();
+
+    // Reproduce the state persisted by the old parser: applied NOTE, no visible reply.
+    const { DatabaseSync } = require("node:sqlite");
+    const db = new DatabaseSync(join(dataDir, "agent.db"));
+    db.prepare("DELETE FROM bubbles WHERE id = ?").run(`b-${runId}-0`);
+    db.close();
+    const reopened = new PersonalAgent({ dataDir, kernel });
+    await reopened.start();
+    assert.equal(reopened.snapshot().bubbles.filter((item) => item.body === visibleReply).length, 1);
+    assert.equal(reopened.snapshot().bubbles.some((item) => item.body.includes("内部记录")), false);
+    reopened.close();
+    const again = new PersonalAgent({ dataDir, kernel });
+    await again.start();
+    assert.equal(again.snapshot().bubbles.filter((item) => item.body === visibleReply).length, 1);
+    assert.equal(kernel.starts.length, 1);
+    again.close();
+  });
+
   it("shows three messages immediately and answers them in order", async () => {
     const { agent, kernel } = await openAgent();
     try {
@@ -129,6 +187,65 @@ describe("personal agent", () => {
       assert.equal(kernel.starts.length, 1);
     } finally {
       agent.close();
+    }
+  });
+
+  it("exposes truthful front-turn activity and waiting states", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("帮我看看", "activity-1");
+      const user = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "activity-1");
+      const runId = kernel.starts[0].returned.run_id;
+      assert.deepEqual(agent.snapshot().activities, [{ bubble_id: user.id, state: "working" }]);
+      kernel.setQuestions(runId, [{ question_id: "q-activity", prompt: "选哪一个？", options: ["一个"] }]);
+      await agent.poll();
+      assert.deepEqual(agent.snapshot().activities, [{ bubble_id: user.id, state: "waiting" }]);
+      kernel.complete(runId, "SAY\n完成了");
+      await agent.poll();
+      assert.deepEqual(agent.snapshot().activities, []);
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body === "完成了"), true);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("renders activity next to the message and clears it when the reply arrives", async () => {
+    const { createServer } = require("node:http");
+    let state = {
+      executor_id: "inst-a", executors: [{ id: "inst-a", label: "DSH", interactive: true }],
+      bubbles: [{ id: "u1", role: "user", body: "你好", turn_state: "running", note: null }],
+      activities: [{ bubble_id: "u1", state: "working" }], tasks: [], cards: [],
+      memory: { about: "", rules: "", log: "" },
+    };
+    const server = createServer((req, res) => {
+      if (req.url === "/api/state") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(state));
+      } else {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(agentPageHtml());
+      }
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const chrome = await openChrome(`http://127.0.0.1:${server.address().port}/`);
+    try {
+      const waitFor = async (condition) => {
+        for (let n = 0; n < 80; n += 1) {
+          if (await chrome.evaluate(condition)) return;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        assert.fail("activity did not update");
+      };
+      await waitFor(`document.querySelector(".activity")?.textContent.includes("正在处理")`);
+      state.activities[0].state = "waiting";
+      await waitFor(`document.querySelector(".activity")?.textContent.includes("等待你的回答")`);
+      state.activities = [];
+      state.bubbles[0].turn_state = "done";
+      state.bubbles.push({ id: "a1", role: "agent", body: "完成了", turn_state: "done", note: null });
+      await waitFor(`!document.querySelector(".activity") && document.querySelector("#chat").innerText.includes("完成了")`);
+    } finally {
+      await chrome.close();
+      await new Promise((resolve) => server.close(resolve));
     }
   });
 
