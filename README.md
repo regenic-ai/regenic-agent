@@ -1,34 +1,56 @@
-# regenic-agent
+# Regenic Agent
 
-个人代理。本仓库是一个 [Regenic 应用](https://github.com/regenic-ai/regenic/blob/main/docs/zh/PERSONAL_AGENT.md)：内核按插件安装本目录，桌面端按 `regenic-extension.json` 拉起进程，侧栏名称来自声明里的「代理」。
+A personal agent app for [Regenic](https://github.com/regenic-ai/regenic). Send tasks from the desktop sidebar, select an installed executor, and follow the resulting work in one place.
 
-插件 ID 是 `@regenicapi/regenic-agent`，版本写在 `package.json`，类型是 `app`。扩展 ID `regenic.agent` 记在 `legacyIds` 里，数据目录仍按这个 ID 存放。`regenic-extension.json` 仍保留，当前桌面端靠它启动。
+[简体中文](README.zh-CN.md)
 
-应用只通过 HTTP 调用内核的 `/v1/me`。它不引用内核仓库里的包，内核也不把这份源码嵌进来，也不在进程里 import 本包。
+## Overview
 
-## 安装
+Regenic Agent keeps conversations, tasks, question cards, and memory in its application data directory. It delegates execution to an available Regenic executor and communicates with the kernel over the `/v1/me` HTTP API. A working Regenic installation and a configured executor are required to run tasks.
 
-发布到应用市场之后，在桌面端「插件 → 应用市场」里安装。开发时在插件页点「从目录安装」，选本仓库目录。命令行对应：
+The app is installed as `@regenicapi/regenic-agent`. Its legacy extension ID, `regenic.agent`, is retained for the data directory. The desktop host starts the app using `regenic-extension.json`.
+
+## Getting started
+
+Requirements: Node.js 22.14 or later and a working Regenic installation. See [Regenic setup](https://github.com/regenic-ai/regenic/blob/main/docs/en/SETUP_AND_CLI.md) for the host.
+
+```bash
+git clone https://github.com/regenic-ai/regenic-agent.git
+cd regenic-agent
+npm ci
+npm run build
+```
+
+In the Regenic desktop plugin page, choose **Install from directory** and select this directory. The Agent page appears in the sidebar after installation. Configure an executor in Regenic before starting a task.
+
+Alternatively, from a Regenic repository checkout, run:
 
 ```bash
 pnpm --filter @regenic/local-cli exec regenic-local plugins install --dir /path/to/regenic-agent
 ```
 
-加上 `--link` 时按链接安装，否则复制一份。安装前先在本目录执行 `npm run build`，桌面端启动的是 `dist/main.js`。装好后不用重启内核，侧栏出现「代理」。
+Add `--link` to link the directory instead of copying it. Build the app before installing; the host starts `dist/main.js`.
 
-## 开发
-
-需要 Node.js 22.14 或更高版本（用到 `node:sqlite`）。本包没有第三方运行时依赖。
+## Development
 
 ```bash
-npm install
+npm ci
 npm test
+npm run typecheck
 ```
 
-对着一份内核检出跑真实执行器的问题卡集成测试：
+The default tests do not require a kernel checkout. To run the kernel integration test against a Regenic checkout:
 
 ```bash
 REGENIC_REPO=/path/to/regenic npm run test:kernel
 ```
 
-未设置 `REGENIC_REPO`，或该检出里没有 `apps/api/test/personal-api-harness.cjs` 时，这组测试跳过。默认的 `npm test` 不依赖内核。
+The integration test is skipped if `REGENIC_REPO` is unset or the checkout does not contain `apps/api/test/personal-api-harness.cjs`.
+
+## Contributing and security
+
+Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Please report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+No open-source license has been specified for this repository; the package is currently marked `UNLICENSED`. Contact the repository owners for permission to use or redistribute it.

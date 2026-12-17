@@ -1,0 +1,56 @@
+# Regenic Agent
+
+[Regenic](https://github.com/regenic-ai/regenic) 的个人代理应用。在桌面侧栏中交代任务，选择已安装的执行器，并查看任务进展。
+
+[English](README.md)
+
+## 概述
+
+Regenic Agent 在应用数据目录中保存对话、任务、问题卡和记忆，通过 `/v1/me` HTTP API 与内核通信，并将任务交给可用的 Regenic 执行器。运行任务需要可用的 Regenic 环境和已配置的执行器。
+
+应用以 `@regenicapi/regenic-agent` 安装。旧扩展 ID `regenic.agent` 仍用于数据目录；桌面端通过 `regenic-extension.json` 启动应用。
+
+## 开始使用
+
+需要 Node.js 22.14 或更高版本，以及可用的 Regenic 环境。宿主安装请参阅 [Regenic 安装文档](https://github.com/regenic-ai/regenic/blob/main/docs/zh/SETUP_AND_CLI.md)。
+
+```bash
+git clone https://github.com/regenic-ai/regenic-agent.git
+cd regenic-agent
+npm ci
+npm run build
+```
+
+在 Regenic 桌面端的插件页面选择「从目录安装」，然后选择本仓库目录。安装后侧栏会出现「代理」。开始任务前，请先在 Regenic 中配置执行器。
+
+也可以在 Regenic 仓库目录中运行：
+
+```bash
+pnpm --filter @regenic/local-cli exec regenic-local plugins install --dir /path/to/regenic-agent
+```
+
+加上 `--link` 可链接目录，否则会复制目录。安装前请先构建应用；宿主启动的是 `dist/main.js`。
+
+## 开发
+
+```bash
+npm ci
+npm test
+npm run typecheck
+```
+
+默认测试不依赖内核仓库。要使用 Regenic 仓库运行内核集成测试：
+
+```bash
+REGENIC_REPO=/path/to/regenic npm run test:kernel
+```
+
+未设置 `REGENIC_REPO`，或该仓库不包含 `apps/api/test/personal-api-harness.cjs` 时，集成测试会跳过。
+
+## 贡献与安全
+
+欢迎提交 Issue 和 Pull Request，参见 [贡献指南](CONTRIBUTING.md)。安全漏洞请按 [安全策略](SECURITY.md) 私下报告。
+
+## 许可证
+
+本仓库尚未指定开源许可证，软件包当前标记为 `UNLICENSED`。使用或再分发前请联系仓库所有者取得许可。
