@@ -466,7 +466,19 @@ export function agentPageHtml(): string {
     function applyTheme(theme) { document.documentElement.dataset.theme = theme && theme.mode === "dark" ? "dark" : "light"; }
     if (bridge && typeof bridge.theme === "function") applyTheme(bridge.theme());
     if (bridge && typeof bridge.onThemeChange === "function") bridge.onThemeChange(applyTheme);
+    function fitDraft() {
+      draft.style.height = "auto";
+      const next = Math.min(draft.scrollHeight, 200);
+      draft.style.height = next + "px";
+      draft.style.overflowY = draft.scrollHeight > 200 ? "auto" : "hidden";
+    }
     draft.focus();
+    fitDraft();
+    draft.addEventListener("input", fitDraft);
+    document.querySelector("#composer").addEventListener("click", (event) => {
+      const target = event.target;
+      if (target === event.currentTarget || target.classList.contains("composer-bottom") || target.classList.contains("composer-tools")) draft.focus();
+    });
     draft.addEventListener("keydown", (event) => {
       if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
         event.preventDefault();
@@ -503,6 +515,7 @@ export function agentPageHtml(): string {
         saved: false,
       });
       draft.value = "";
+      fitDraft();
       renderOutgoing();
       conversation.scrollTop = conversation.scrollHeight;
       void deliverQueue();
@@ -596,13 +609,16 @@ export function agentPageHtml(): string {
           continue;
         }
         const node = document.createElement("div");
-        node.className = "bubble user";
+        node.className = "outgoing";
         node.dataset.outgoing = item.clientId;
-        node.textContent = item.text;
+        const bubble = document.createElement("div");
+        bubble.className = "bubble user";
+        bubble.textContent = item.text;
+        node.appendChild(bubble);
         if (item.failed) {
           const retry = document.createElement("button");
           retry.type = "button";
-          retry.className = "quiet";
+          retry.className = "retry";
           retry.textContent = "没有发出去，重试";
           retry.onclick = () => {
             item.failed = false;
@@ -744,7 +760,8 @@ export function agentPageHtml(): string {
       const thread = card.payload && card.payload.thread_id
         ? ' data-thread="' + escapeAttr(card.payload.thread_id) + '"'
         : "";
-      return '<div class="bubble card" data-card="' + escapeAttr(card.id) + '"' + thread + '><div>'
+      const starter = card.type === "starter" ? " is-starter" : "";
+      return '<div class="bubble card' + starter + '" data-card="' + escapeAttr(card.id) + '"' + thread + '><div>'
         + escapeText(body) + "</div>" + renderCard(card) + "</div>";
     }
     function renderCard(card) {
