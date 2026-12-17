@@ -1,0 +1,78 @@
+{
+  "name": "@regenicapi/regenic-agent",
+  "version": "0.1.0",
+  "description": "个人代理。在桌面侧栏里交代事情，由已安装的执行器完成。",
+  "keywords": ["regenic-plugin", "个人代理", "agent"],
+  "license": "UNLICENSED",
+  "homepage": "https://github.com/regenic-ai/regenic-agent#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/regenic-ai/regenic-agent.git"
+  },
+  "files": [
+    "dist",
+    "regenic-extension.json",
+    "README.md"
+  ],
+  "main": "./dist/main.js",
+  "types": "./dist/main.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node --experimental-sqlite dist/main.js",
+    "test": "tsc -p tsconfig.json && node --experimental-sqlite --test --test-concurrency=1 test/*.test.cjs",
+    "test:kernel": "tsc -p tsconfig.json && node --experimental-sqlite --test test/kernel-questions.integration.cjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "engines": {
+    "node": ">=22.14"
+  },
+  "regenic": {
+    "manifest_version": 2,
+    "plugin": true,
+    "kind": "app",
+    "displayName": "个人代理",
+    "displayNames": {
+      "en": "Agent",
+      "zh": "个人代理"
+    },
+    "publisher": {
+      "name": "百拜科技",
+      "url": "https://bioby.ai"
+    },
+    "categories": ["productivity"],
+    "legacyIds": ["regenic.agent"],
+    "engines": {
+      "regenic": "1.0",
+      "extension_protocol": "1",
+      "page_bridge": "1"
+    },
+    "requirements": [
+      { "type": "node", "version": ">=22.14" }
+    ],
+    "data_version": 1,
+    "activation": ["onStartup"],
+    "restart": "none",
+    "permissions": ["events:read", "network:loopback"],
+    "contributes": {
+      "pages": [
+        {
+          "id": "chat",
+          "nav_label": "代理",
+          "nav_labels": { "en": "Agent", "zh": "代理" },
+          "path": "/"
+        }
+      ],
+      "subscribe": ["message"]
+    },
+    "runtime": {
+      "start": {
+        "command": "node",
+        "args": ["--experimental-sqlite", "dist/main.js"]
+      }
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2"
+  }
+}
