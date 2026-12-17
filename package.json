@@ -54,9 +54,28 @@
       "name": "百拜科技",
       "url": "https://bioby.ai"
     },
+    "purpose": "tasks",
+    "connectionMode": "none",
     "categories": [
-      "productivity"
+      "productivity",
+      "tasks"
     ],
+    "summaries": {
+      "en": "Delegate tasks and follow their progress in a personal workspace.",
+      "zh": "交代任务，并在个人工作区查看进展。"
+    },
+    "capabilities": {
+      "en": ["Delegate tasks to installed agents", "Review progress and answer questions", "Keep personal memory"],
+      "zh": ["将任务交给已安装的 Agent", "查看进展并回答问题", "保存个人记忆"]
+    },
+    "dataUse": {
+      "en": "Uses the tasks, conversations, and memory you provide to the app.",
+      "zh": "会使用你在应用中提供的任务、对话和记忆。"
+    },
+    "releaseSummaries": {
+      "en": "Delegate tasks and follow their progress in Regenic.",
+      "zh": "在 Regenic 中交代任务并查看进展。"
+    },
     "legacyIds": [
       "regenic.agent"
     ],
