@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-17
+
+### Fixed
+
+- A chat message is still sent when the desktop host cannot store its outgoing journal. The app keeps the message itself.
+
+### Changed
+
+- A failed send can be retried from under the message.
+- Starter cards use the assistant layout, and the composer grows with the draft.
+- The chat page follows the desktop chrome.
+
 ## [0.2.0] - 2026-12-17
 
 ### Added
@@ -28,5 +40,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Installation, contribution, and security documentation in English and Chinese.
 - MIT license.
 
+[0.2.1]: https://github.com/regenic-ai/regenic-agent/releases/tag/v0.2.1
 [0.2.0]: https://github.com/regenic-ai/regenic-agent/releases/tag/v0.2.0
 [0.1.0]: https://github.com/regenic-ai/regenic-agent/releases/tag/v0.1.0
