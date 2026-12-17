@@ -47,6 +47,10 @@ REGENIC_REPO=/path/to/regenic npm run test:kernel
 
 The integration test is skipped if `REGENIC_REPO` is unset or the checkout does not contain `apps/api/test/personal-api-harness.cjs`.
 
+## Releases
+
+This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Notable changes are recorded in [CHANGELOG.md](CHANGELOG.md). Released versions are published to npm as [`@regenicapi/regenic-agent`](https://www.npmjs.com/package/@regenicapi/regenic-agent).
+
 ## Contributing and security
 
 Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Please report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).

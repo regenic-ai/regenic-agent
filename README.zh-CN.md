@@ -47,6 +47,10 @@ REGENIC_REPO=/path/to/regenic npm run test:kernel
 
 未设置 `REGENIC_REPO`，或该仓库不包含 `apps/api/test/personal-api-harness.cjs` 时，集成测试会跳过。
 
+## 版本
+
+本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)。重要变更记录在 [CHANGELOG.md](CHANGELOG.md)。发布包为 npm 上的 [`@regenicapi/regenic-agent`](https://www.npmjs.com/package/@regenicapi/regenic-agent)。
+
 ## 贡献与安全
 
 欢迎提交 Issue 和 Pull Request，参见 [贡献指南](CONTRIBUTING.md)。安全漏洞请按 [安全策略](SECURITY.md) 私下报告。
