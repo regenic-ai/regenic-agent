@@ -371,7 +371,7 @@ export class PersonalAgent {
     } catch {
       threads = [];
     }
-    const lines = ["我是个人代理。在这里交代事情，我交给已安装的执行器去做。"];
+    const lines = ["我是助手。在这里交代事情，我交给已安装的执行器去做。"];
     if (!this.memory.page().about.trim()) {
       this.memory.remember("about", `时区：${this.timeZone}`, this.now());
       lines.push("", `我先记下了你在 ${this.timeZone}，有不对的直接告诉我。`);

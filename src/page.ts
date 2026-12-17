@@ -67,7 +67,7 @@ export function agentPageHtml(): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>个人代理</title>
+  <title>助手</title>
   <style>
     :root {
       color-scheme: light;
@@ -429,7 +429,7 @@ export function agentPageHtml(): string {
 </head>
 <body>
   <header>
-    <div class="heading"><span class="mark" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M8 2.2c.4 2.6 1.4 3.6 4 4-2.6.4-3.6 1.4-4 4-.4-2.6-1.4-3.6-4-4 2.6-.4 3.6-1.4 4-4Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M12.6 10.6c.15.9.5 1.25 1.4 1.4-.9.15-1.25.5-1.4 1.4-.15-.9-.5-1.25-1.4-1.4.9-.15 1.25-.5 1.4-1.4Z" fill="currentColor"/></svg></span><div><strong>个人代理</strong><small>你的任务与对话</small></div></div>
+    <div class="heading"><span class="mark" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M8 2.2c.4 2.6 1.4 3.6 4 4-2.6.4-3.6 1.4-4 4-.4-2.6-1.4-3.6-4-4 2.6-.4 3.6-1.4 4-4Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M12.6 10.6c.15.9.5 1.25 1.4 1.4-.9.15-1.25.5-1.4 1.4-.15-.9-.5-1.25-1.4-1.4.9-.15 1.25-.5 1.4-1.4Z" fill="currentColor"/></svg></span><div><strong>助手</strong><small>你的任务与对话</small></div></div>
     <div class="header-actions">
       <button class="quiet" id="memory-toggle" type="button" aria-expanded="false" aria-controls="memory">记忆</button>
     </div>

@@ -1,6 +1,6 @@
 # Regenic Agent
 
-[Regenic](https://github.com/regenic-ai/regenic) 的个人代理应用。在桌面侧栏中交代任务，选择已安装的执行器，并查看任务进展。
+[Regenic](https://github.com/regenic-ai/regenic) 的助手。在桌面侧栏中交代任务，选择已安装的执行器，并查看任务进展。
 
 [English](README.md)
 
@@ -21,7 +21,7 @@ npm ci
 npm run build
 ```
 
-在 Regenic 桌面端的插件页面选择「从目录安装」，然后选择本仓库目录。安装后侧栏会出现「代理」。开始任务前，请先在 Regenic 中配置执行器。
+在 Regenic 桌面端的插件页面选择「从目录安装」，然后选择本仓库目录。安装后侧栏会出现「助手」。开始任务前，请先在 Regenic 中配置执行器。
 
 也可以在 Regenic 仓库目录中运行：
 
