@@ -69,70 +69,368 @@ export function agentPageHtml(): string {
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>个人代理</title>
   <style>
-    :root { color-scheme: light; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; --bg:#f8f9fb; --surface:#fff; --text:#20242c; --muted:#737b89; --line:#e5e9ef; --accent:#286ce8; --soft:#f1f4f8; }
-    * { box-sizing:border-box; }
-    [hidden] { display:none !important; }
-    html, body { height:100%; }
-    body { margin:0; color:var(--text); background:var(--bg); display:flex; flex-direction:column; }
-    button, select, textarea, input { font:inherit; }
-    button { cursor:pointer; }
-    button:focus-visible, select:focus-visible, textarea:focus-visible, input:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
-    button:disabled { cursor:not-allowed; opacity:.5; }
-    header { flex:none; display:flex; align-items:center; justify-content:space-between; gap:16px; padding:22px 32px; border-bottom:1px solid var(--line); background:var(--bg); }
-    .heading { display:flex; align-items:center; gap:11px; min-width:0; }
-    .mark { display:grid; place-items:center; width:34px; height:34px; border-radius:11px; background:#e9f0ff; color:var(--accent); font-size:19px; }
-    .heading strong { display:block; font-size:16px; letter-spacing:.02em; }
-    .heading small { display:block; margin-top:3px; color:var(--muted); font-size:12px; }
-    .header-actions { display:flex; align-items:center; gap:8px; }
-    select, button.quiet { border:1px solid var(--line); border-radius:9px; color:var(--text); background:var(--surface); padding:8px 11px; }
-    select { max-width:180px; }
-    button.quiet:hover, .card button[data-act="suggest"]:hover { background:var(--soft); }
-    .conversation { flex:1; min-height:0; overflow-y:auto; overscroll-behavior:contain; }
-    .content { max-width:800px; margin:0 auto; padding:28px 28px 18px; }
-    .notice { display:flex; gap:12px; align-items:flex-start; margin-bottom:24px; padding:14px 16px; border:1px solid #f0dfb4; border-radius:12px; background:#fffbf1; color:#6d5420; font-size:13px; line-height:1.6; }
-    .notice-icon { flex:none; display:grid; place-items:center; width:22px; height:22px; border-radius:50%; background:#f8e8be; font-weight:700; }
-    .notice strong { display:block; color:#533e15; font-size:14px; }
-    #chat { display:flex; flex-direction:column; gap:14px; }
-    .bubble { max-width:88%; padding:14px 17px; border-radius:15px; white-space:pre-wrap; line-height:1.7; font-size:14px; overflow-wrap:anywhere; }
-    .user { align-self:flex-end; background:var(--accent); color:white; border-bottom-right-radius:5px; }
-    .agent, .system, .card { align-self:flex-start; background:var(--surface); border:1px solid var(--line); border-bottom-left-radius:5px; }
-    .card { width:min(100%, 620px); }
-    .card button { margin:10px 6px 0 0; }
-    button:not(.quiet) { border:0; border-radius:9px; padding:9px 14px; background:var(--accent); color:white; }
-    .card button[data-act="suggest"] { color:var(--text); background:var(--soft); border:1px solid var(--line); text-align:left; line-height:1.45; }
-    .card input[data-custom] { display:block; width:100%; margin-top:8px; border:1px solid var(--line); border-radius:8px; padding:9px; background:var(--surface); color:var(--text); }
-    .card label { display:inline-flex; align-items:center; gap:4px; margin:8px 12px 0 0; }
-    .card .note { color:#a15c1e; opacity:1; }
-    .note { display:block; margin-top:5px; font-size:12px; opacity:.75; }
-    .task { color:var(--muted); font-size:12px; padding:0 4px; }
-    .task button { font-size:12px; }
-    .bubble.user button { display:block; margin-top:8px; }
-    #memory { margin-bottom:18px; padding:18px; border:1px solid var(--line); border-radius:14px; background:var(--surface); }
-    #memory h2 { margin:0 0 8px; font-size:13px; color:var(--muted); }
-    #memory pre { margin:0 0 18px; white-space:pre-wrap; overflow-wrap:anywhere; font:13px/1.6 inherit; }
-    #memory pre:last-child { margin-bottom:0; }
-    .composer-wrap { flex:none; padding:12px 28px 22px; background:var(--bg); }
-    form { max-width:744px; margin:0 auto; padding:12px; border:1px solid #dce2eb; border-radius:16px; background:var(--surface); box-shadow:0 3px 16px #27364b0a; }
-    textarea { display:block; width:100%; min-height:48px; max-height:160px; resize:vertical; padding:4px; border:0; outline:none; color:var(--text); background:transparent; line-height:1.6; }
-    textarea::placeholder { color:#9aa1ad; }
-    .composer-bottom { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-top:8px; }
-    .composer-hint { font-size:12px; color:var(--muted); }
-    .composer-actions { display:flex; align-items:center; gap:10px; }
-    #send-wait { margin:0; color:var(--muted); }
-    #send { min-width:64px; }
-    @media (max-width:560px) { header { padding:16px; } .content { padding:20px 16px; } .composer-wrap { padding:8px 16px 16px; } .heading small, .composer-hint { display:none; } .bubble { max-width:94%; } select { max-width:115px; } }
-    :root[data-theme="dark"] { color-scheme:dark; --bg:#17191d; --surface:#22252b; --text:#e8eaf0; --muted:#a1a9b7; --line:#383d47; --soft:#2e333c; --accent:#548bfa; }
-    :root[data-theme="dark"] .mark { background:#263a60; color:#a5c3ff; }
-    :root[data-theme="dark"] .notice { background:#302a1d; border-color:#5c4c29; color:#e6d2a0; }
-    :root[data-theme="dark"] .notice strong { color:#f4e4b9; }
-    :root[data-theme="dark"] .notice-icon { background:#5c4c29; }
+    :root {
+      color-scheme: light;
+      --chrome: #fcfcfc;
+      --elevated: #ffffff;
+      --ink: #1c1c1c;
+      --ink-68: #1c1c1cad;
+      --ink-56: #1c1c1c8f;
+      --ink-40: #1c1c1c66;
+      --wash-6: #1c1c1c0f;
+      --wash-8: #1c1c1c14;
+      --line-8: #1c1c1c14;
+      --user: #126fd4;
+      --orange: #e5620d;
+      --danger-soft: #fd690f14;
+      --text: var(--ink);
+      --muted: var(--ink-68);
+      --subtle: var(--ink-56);
+      --shadow-control: 0 1px 3px #1c1c1c1f;
+      --shadow-inline: 0 4px 12px -1px #1c1c1c14, 0 2px 4px -2px #1c1c1c0f, 0 0 0 1px #1c1c1c0a;
+      --shadow-pop: 0 10px 20px -3px #1c1c1c1a, 0 4px 6px -4px #1c1c1c14, 0 0 0 1px #1c1c1c14;
+      --font: "XVF", -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Segoe UI", system-ui, sans-serif;
+      --ease: cubic-bezier(0.2, 0, 0, 1);
+      --chevron: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'><path d='M3 4.5 6 7.5 9 4.5' fill='none' stroke='%231c1c1c66' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/></svg>");
+      --spark: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M8 2.2c.4 2.6 1.4 3.6 4 4-2.6.4-3.6 1.4-4 4-.4-2.6-1.4-3.6-4-4 2.6-.4 3.6-1.4 4-4Z' fill='none' stroke='%231c1c1c' stroke-width='1.3' stroke-linejoin='round'/><path d='M12.6 10.6c.15.9.5 1.25 1.4 1.4-.9.15-1.25.5-1.4 1.4-.15-.9-.5-1.25-1.4-1.4.9-.15 1.25-.5 1.4-1.4Z' fill='%231c1c1c'/></svg>");
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--chrome);
+      color: var(--text);
+      font-family: var(--font);
+      font-size: 15px;
+      font-weight: 420;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+    button, select, textarea, input { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid #1e86fc; outline-offset: 2px; }
+    textarea:focus, textarea:focus-visible { outline: none; }
+    button:disabled { cursor: default; }
+    header {
+      flex: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 16px 32px 4px;
+      background: transparent;
+    }
+    .heading { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .mark {
+      display: grid;
+      width: 32px;
+      height: 32px;
+      flex: none;
+      place-items: center;
+      border-radius: 10px;
+      background: var(--elevated);
+      box-shadow: var(--shadow-inline);
+      color: var(--text);
+    }
+    .mark svg { width: 16px; height: 16px; }
+    .heading strong { display: block; font-size: 15px; font-weight: 600; letter-spacing: -0.01em; line-height: 20px; }
+    .heading small { display: block; margin-top: 1px; color: var(--subtle); font-size: 12px; font-weight: 400; }
+    #memory-toggle {
+      height: 28px;
+      padding: 0 10px;
+      border: 0;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 500;
+    }
+    #memory-toggle:hover, #memory-toggle[aria-expanded="true"] { background: var(--wash-6); }
+    .conversation { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+    .content { max-width: 720px; margin: 0 auto; padding: 20px 32px 8px; }
+    .notice {
+      display: flex;
+      gap: 12px;
+      align-items: flex-start;
+      margin-bottom: 20px;
+      padding: 12px 14px;
+      border-radius: 14px;
+      background: var(--danger-soft);
+      box-shadow: var(--shadow-inline);
+      color: var(--text);
+      font-size: 13px;
+      line-height: 1.6;
+    }
+    .notice-icon {
+      flex: none;
+      display: grid;
+      place-items: center;
+      width: 22px;
+      height: 22px;
+      border-radius: 999px;
+      background: var(--orange);
+      color: #fff;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .notice strong { display: block; color: var(--text); font-size: 13px; font-weight: 600; }
+    #chat { display: flex; flex-direction: column; gap: 20px; }
+    .bubble { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 22px; }
+    .bubble.user {
+      align-self: flex-end;
+      max-width: 80%;
+      padding: 10px 16px;
+      border-radius: 18px;
+      background: var(--user);
+      color: #fff;
+    }
+    .bubble.user .note { color: #ffffffd0; opacity: 1; }
+    .bubble.agent, .bubble.system, .bubble.card.is-starter {
+      position: relative;
+      align-self: stretch;
+      max-width: none;
+      margin: 0;
+      padding: 3px 0 0 40px;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+      box-shadow: none;
+      color: var(--text);
+    }
+    .bubble.agent::before, .bubble.system::before, .bubble.card.is-starter::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 28px;
+      height: 28px;
+      border-radius: 999px;
+      background: var(--elevated) var(--spark) center / 14px 14px no-repeat;
+      box-shadow: var(--shadow-control);
+    }
+    .bubble.card:not(.is-starter) {
+      align-self: stretch;
+      width: auto;
+      max-width: 640px;
+      margin-left: 40px;
+      padding: 14px 16px;
+      border: 0;
+      border-radius: 14px;
+      background: var(--elevated);
+      box-shadow: var(--shadow-inline);
+    }
+    button.quiet {
+      border: 0;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--muted);
+      padding: 6px 10px;
+    }
+    button.quiet:hover { background: var(--wash-6); color: var(--text); }
+    button:not(.quiet):not(#send):not(.retry) {
+      height: 32px;
+      margin: 12px 8px 0 0;
+      padding: 0 14px;
+      border: 0;
+      border-radius: 999px;
+      background: var(--ink);
+      color: var(--chrome);
+      font-size: 13px;
+      font-weight: 500;
+    }
+    button:not(.quiet):not(#send):not(.retry):hover:not(:disabled) { background: #000; }
+    .bubble.card.is-starter button[data-act="suggest"] {
+      display: flex;
+      align-items: center;
+      width: 100%;
+      height: auto;
+      margin: 0;
+      padding: 10px 4px;
+      border: 0;
+      border-radius: 10px;
+      background: transparent;
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 400;
+      line-height: 1.45;
+      text-align: left;
+    }
+    .bubble.card.is-starter button[data-act="suggest"] + button[data-act="suggest"] { box-shadow: inset 0 1px 0 var(--line-8); }
+    .bubble.card.is-starter button[data-act="suggest"]:hover { background: var(--wash-6); color: var(--text); box-shadow: none; }
+    .card input[data-custom] {
+      display: block;
+      width: 100%;
+      margin-top: 8px;
+      padding: 8px 12px;
+      border: 0;
+      border-radius: 10px;
+      background: var(--wash-6);
+      color: var(--text);
+    }
+    .card input[data-custom]:focus { box-shadow: 0 0 0 1px #1c1c1c1f; }
+    .card label {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin: 6px 0 0;
+      padding: 8px 10px;
+      border-radius: 10px;
+    }
+    .card label:hover { background: var(--wash-6); }
+    .card .note { color: var(--orange); opacity: 1; }
+    .note { display: block; margin-top: 6px; color: var(--subtle); font-size: 12px; }
+    .outgoing {
+      align-self: flex-end;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 6px;
+      max-width: 80%;
+    }
+    .outgoing .bubble.user { max-width: 100%; }
+    .outgoing .note { margin: 0; }
+    button.retry {
+      border: 0;
+      padding: 0;
+      background: transparent;
+      color: var(--orange);
+      font-size: 13px;
+      font-weight: 500;
+    }
+    button.retry:hover { text-decoration: underline; }
+    .task {
+      align-self: center;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 12px;
+      border-radius: 999px;
+      background: var(--wash-6);
+      color: var(--subtle);
+      font-size: 12px;
+      line-height: 18px;
+    }
+    .task button.quiet { height: auto; padding: 0; border-radius: 0; color: var(--text); font-size: 12px; font-weight: 500; }
+    .task button.quiet:hover { background: transparent; text-decoration: underline; }
+    #memory {
+      margin: 0 0 20px 40px;
+      padding: 14px 16px;
+      border-radius: 14px;
+      background: var(--elevated);
+      box-shadow: var(--shadow-inline);
+    }
+    #memory h2 { margin: 0 0 8px; color: var(--subtle); font-size: 12px; font-weight: 500; }
+    #memory pre { margin: 0 0 16px; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.6 inherit; }
+    #memory pre:last-child { margin-bottom: 0; }
+    .composer-wrap {
+      flex: none;
+      padding: 0 32px 20px;
+      background: linear-gradient(to bottom, transparent, var(--chrome) 16px);
+    }
+    #composer {
+      display: grid;
+      gap: 6px;
+      max-width: 720px;
+      margin: 0 auto;
+      padding: 12px 12px 10px 16px;
+      border: 0;
+      border-radius: 20px;
+      background: var(--elevated);
+      box-shadow: var(--shadow-inline);
+      cursor: text;
+      transition: box-shadow 150ms var(--ease);
+    }
+    #composer:focus-within { box-shadow: var(--shadow-pop); }
+    #draft {
+      display: block;
+      width: 100%;
+      min-height: 24px;
+      max-height: 200px;
+      padding: 2px 0;
+      border: 0;
+      resize: none;
+      background: transparent;
+      color: var(--text);
+      font-size: 15px;
+      line-height: 22px;
+    }
+    #draft::placeholder { color: var(--ink-40); }
+    .composer-bottom { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 32px; }
+    .composer-tools { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .composer-tools:has(#send-wait:not([hidden])) .composer-hint { display: none; }
+    .composer-hint { min-width: 0; overflow: hidden; color: var(--ink-40); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+    .composer-tools .note { display: inline; margin: 0; color: var(--subtle); }
+    #executor {
+      -webkit-appearance: none;
+      appearance: none;
+      max-width: 200px;
+      height: 28px;
+      margin: 0;
+      padding: 0 22px 0 8px;
+      border: 0;
+      border-radius: 8px;
+      background: transparent var(--chevron) right 6px center / 12px 12px no-repeat;
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    #executor:hover, #executor:focus { background-color: var(--wash-6); outline: none; }
+    #send {
+      display: grid;
+      width: 32px;
+      height: 32px;
+      flex: none;
+      place-items: center;
+      padding: 0;
+      border: 0;
+      border-radius: 999px;
+      background: var(--ink);
+      color: var(--chrome);
+    }
+    #send svg { width: 16px; height: 16px; }
+    #send:hover:not(:disabled) { background: #000; }
+    #send:active:not(:disabled) { transform: scale(0.94); }
+    #send:disabled { background: var(--wash-8); color: var(--ink-40); opacity: 1; }
+    @media (max-width: 560px) {
+      header { padding: 12px 16px 4px; }
+      .content { padding: 16px 16px 8px; }
+      .composer-wrap { padding: 0 16px 16px; }
+      .heading small, .composer-hint { display: none; }
+      .bubble.user, .outgoing { max-width: 94%; }
+      #executor { max-width: 120px; }
+      .bubble.card:not(.is-starter), #memory { margin-left: 0; }
+    }
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --chrome: #1c1c1c;
+      --elevated: #262626;
+      --ink: #f2f2f2;
+      --ink-68: #f2f2f2ad;
+      --ink-56: #f2f2f28f;
+      --ink-40: #f2f2f266;
+      --wash-6: #ffffff14;
+      --wash-8: #ffffff1f;
+      --line-8: #ffffff14;
+      --user: #3b8eef;
+      --danger-soft: #e5620d24;
+      --shadow-control: 0 1px 3px #00000080;
+      --shadow-inline: 0 4px 12px -1px #00000080, 0 0 0 1px #ffffff14;
+      --shadow-pop: 0 10px 20px -3px #000000a6, 0 0 0 1px #ffffff1f;
+      --chevron: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'><path d='M3 4.5 6 7.5 9 4.5' fill='none' stroke='%23f2f2f266' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/></svg>");
+      --spark: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M8 2.2c.4 2.6 1.4 3.6 4 4-2.6.4-3.6 1.4-4 4-.4-2.6-1.4-3.6-4-4 2.6-.4 3.6-1.4 4-4Z' fill='none' stroke='%23f2f2f2' stroke-width='1.3' stroke-linejoin='round'/><path d='M12.6 10.6c.15.9.5 1.25 1.4 1.4-.9.15-1.25.5-1.4 1.4-.15-.9-.5-1.25-1.4-1.4.9-.15 1.25-.5 1.4-1.4Z' fill='%23f2f2f2'/></svg>");
+    }
+    :root[data-theme="dark"] button:not(.quiet):not(#send):not(.retry):hover:not(:disabled),
+    :root[data-theme="dark"] #send:hover:not(:disabled) { background: #fff; color: #1c1c1c; }
   </style>
 </head>
 <body>
   <header>
-    <div class="heading"><span class="mark" aria-hidden="true">✳</span><div><strong>个人代理</strong><small>你的任务与对话</small></div></div>
+    <div class="heading"><span class="mark" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M8 2.2c.4 2.6 1.4 3.6 4 4-2.6.4-3.6 1.4-4 4-.4-2.6-1.4-3.6-4-4 2.6-.4 3.6-1.4 4-4Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M12.6 10.6c.15.9.5 1.25 1.4 1.4-.9.15-1.25.5-1.4 1.4-.15-.9-.5-1.25-1.4-1.4.9-.15 1.25-.5 1.4-1.4Z" fill="currentColor"/></svg></span><div><strong>个人代理</strong><small>你的任务与对话</small></div></div>
     <div class="header-actions">
-      <select id="executor" aria-label="选择执行器" hidden></select>
       <button class="quiet" id="memory-toggle" type="button" aria-expanded="false" aria-controls="memory">记忆</button>
     </div>
   </header>
@@ -144,8 +442,15 @@ export function agentPageHtml(): string {
     </div>
   </div>
   <div class="composer-wrap"><form id="composer">
-    <textarea id="draft" aria-label="输入消息" placeholder="交代一件事…" rows="2"></textarea>
-    <div class="composer-bottom"><span class="composer-hint">Enter 发送 · Shift + Enter 换行</span><div class="composer-actions"><span id="send-wait" class="note" role="status">正在连接…</span><button id="send" type="submit" disabled>发送 ↑</button></div></div>
+    <textarea id="draft" aria-label="输入消息" placeholder="交代一件事…" rows="1"></textarea>
+    <div class="composer-bottom">
+      <div class="composer-tools">
+        <select id="executor" aria-label="选择执行器" hidden></select>
+        <span class="composer-hint">Enter 发送 · Shift + Enter 换行</span>
+        <span id="send-wait" class="note" role="status">正在连接…</span>
+      </div>
+      <button id="send" type="submit" disabled aria-label="发送"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13V3.4M3.8 7.4 8 3.2l4.2 4.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    </div>
   </form></div>
   <script>
     const retainCardChoices = ${retainCardChoices.toString()};
@@ -235,13 +540,9 @@ export function agentPageHtml(): string {
           for (const item of unsaved) item.saved = true;
           renderOutgoing();
         } catch {
-          for (const item of unsaved) {
-            if (item.saved || item.acked) continue;
-            item.failed = true;
-            item.inflight = false;
-          }
-          renderOutgoing();
-          return;
+          // The host journal is a copy. This process stores the message when
+          // /api/messages is accepted, including when the kernel owns the data
+          // directory and the desktop cannot write that copy.
         }
       }
       try {

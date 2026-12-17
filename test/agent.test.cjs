@@ -1384,6 +1384,86 @@ describe("personal agent", () => {
     }
   });
 
+  it("posts a message when the host cannot store the outgoing journal", async () => {
+    const { createServer } = require("node:http");
+    const { agentPageHtml } = require("../dist/page");
+    const posted = [];
+    const pageServer = createServer((req, res) => {
+      if (req.method === "GET" && (req.url === "/" || req.url === "")) {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(agentPageHtml());
+        return;
+      }
+      if (req.method === "GET" && req.url === "/api/state") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          executor_id: null,
+          executors: [],
+          bubbles: [],
+          tasks: [],
+          cards: [],
+          memory: { about: "", rules: "", log: "" },
+        }));
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/messages") {
+        const chunks = [];
+        req.on("data", (chunk) => chunks.push(chunk));
+        req.on("end", () => {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString() || "{}");
+          posted.push(Array.isArray(parsed.messages) ? parsed.messages : [parsed]);
+          res.writeHead(201, { "content-type": "application/json" });
+          res.end("{}");
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((resolve) => pageServer.listen(0, "127.0.0.1", resolve));
+    const chrome = await openChrome(`http://127.0.0.1:${pageServer.address().port}/`);
+    try {
+      await chrome.evaluate(`new Promise((resolve, reject) => {
+        const started = Date.now();
+        const wait = () => {
+          const send = document.querySelector("#send");
+          if (send && !send.disabled) resolve("ready");
+          else if (Date.now() - started > 8000) reject(new Error("send stayed disabled"));
+          else setTimeout(wait, 20);
+        };
+        wait();
+      })`);
+      await chrome.evaluate(`(() => {
+        window.regenic = {
+          rememberOutgoing() {
+            return Promise.reject(new Error("没有可以保存消息的应用目录"));
+          },
+        };
+        document.querySelector("#draft").value = "你能做什么";
+        document.querySelector("#composer").requestSubmit();
+        return "sent";
+      })()`);
+      const handed = await chrome.evaluate(`new Promise((resolve, reject) => {
+        const started = Date.now();
+        const wait = () => {
+          const text = document.querySelector("#chat").innerText;
+          const retry = [...document.querySelectorAll("button")].some((button) => button.textContent === "没有发出去，重试");
+          if (text.includes("已交给应用") && !retry) resolve(text);
+          else if (Date.now() - started > 8000) reject(new Error(text));
+          else setTimeout(wait, 20);
+        };
+        wait();
+      })`);
+      assert.match(handed, /你能做什么/);
+      assert.equal(posted.length, 1);
+      assert.deepEqual(posted[0].map((item) => item.text), ["你能做什么"]);
+    } finally {
+      await chrome.close();
+      pageServer.closeAllConnections();
+      await new Promise((resolve, reject) => pageServer.close((error) => error ? reject(error) : resolve()));
+    }
+  });
+
   it("stores a second message while the first turn is still starting", async () => {
     const { agent, kernel } = await openAgent();
     const server = await startAgentServer({ agent, pageSecret: "page-secret", port: 0, pollMs: 60_000 });
