@@ -53,4 +53,4 @@ REGENIC_REPO=/path/to/regenic npm run test:kernel
 
 ## 许可证
 
-本仓库尚未指定开源许可证，软件包当前标记为 `UNLICENSED`。使用或再分发前请联系仓库所有者取得许可。
+[MIT 许可证](LICENSE)。

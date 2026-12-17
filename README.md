@@ -53,4 +53,4 @@ Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Pl
 
 ## License
 
-No open-source license has been specified for this repository; the package is currently marked `UNLICENSED`. Contact the repository owners for permission to use or redistribute it.
+[MIT](LICENSE).

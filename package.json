@@ -7,7 +7,7 @@
     "personal-agent",
     "ai-agent"
   ],
-  "license": "UNLICENSED",
+  "license": "MIT",
   "homepage": "https://github.com/regenic-ai/regenic-agent#readme",
   "repository": {
     "type": "git",
