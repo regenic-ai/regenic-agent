@@ -8,7 +8,7 @@ A personal agent app for [Regenic](https://github.com/regenic-ai/regenic). Send 
 
 Regenic Agent keeps conversations, tasks, question cards, and memory in its application data directory. It delegates execution to an available Regenic executor and communicates with the kernel over the `/v1/me` HTTP API. A working Regenic installation and a configured executor are required to run tasks.
 
-The app is installed as `@regenicapi/regenic-agent`. Its legacy extension ID, `regenic.agent`, is retained for the data directory. The desktop host starts the app using `regenic-extension.json`.
+The app is installed as `@regenic-ai/regenic-agent`. Its legacy extension ID, `regenic.agent`, is retained for the data directory. The desktop host starts the app using `regenic-extension.json`.
 
 ## Getting started
 
@@ -46,6 +46,10 @@ REGENIC_REPO=/path/to/regenic npm run test:kernel
 ```
 
 The integration test is skipped if `REGENIC_REPO` is unset or the checkout does not contain `apps/api/test/personal-api-harness.cjs`.
+
+## Releases
+
+This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Notable changes are recorded in [CHANGELOG.md](CHANGELOG.md). Released versions are published to npm as [`@regenic-ai/regenic-agent`](https://www.npmjs.com/package/@regenic-ai/regenic-agent).
 
 ## Contributing and security
 

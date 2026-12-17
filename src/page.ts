@@ -69,43 +69,84 @@ export function agentPageHtml(): string {
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>个人代理</title>
   <style>
-    :root { color-scheme: light; font-family: "Segoe UI", "PingFang SC", sans-serif; }
-    body { margin: 0; background: #f6f7f9; color: #1c1f24; }
-    header, main, form { max-width: 760px; margin: 0 auto; }
-    header { display: flex; justify-content: space-between; align-items: center; padding: 16px; }
-    button, select, textarea, input { font: inherit; }
-    .card input[data-custom] { display: block; width: 100%; box-sizing: border-box; margin-top: 8px; border: 1px solid #d8dee6; border-radius: 8px; padding: 8px; }
-    .card .note { color: #9a3412; opacity: 1; }
-    button { border: 0; border-radius: 8px; padding: 8px 12px; background: #1f6feb; color: white; }
-    button.quiet { background: #e7ebf0; color: #1c1f24; }
-    .bubble { max-width: 78%; margin: 8px 16px; padding: 10px 12px; border-radius: 12px; white-space: pre-wrap; }
-    .note { display: block; margin-top: 4px; font-size: 12px; opacity: 0.75; }
-    .user { margin-left: auto; background: #1f6feb; color: white; }
-    .agent, .system { background: white; }
-    .card { max-width: 560px; border: 1px solid #d8dee6; }
-    .task { font: 12px/16px ui-monospace, monospace; color: #57606a; padding: 0 16px; }
-    form { display: flex; flex-wrap: wrap; gap: 8px; padding: 16px; }
-    .bubble.user button { margin-top: 8px; }
-    textarea { flex: 1; min-height: 48px; border-radius: 8px; border: 1px solid #d8dee6; padding: 8px; }
-    #memory { padding: 0 16px 24px; }
-    pre { white-space: pre-wrap; background: white; border-radius: 8px; padding: 12px; }
+    :root { color-scheme: light; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; --bg:#f8f9fb; --surface:#fff; --text:#20242c; --muted:#737b89; --line:#e5e9ef; --accent:#286ce8; --soft:#f1f4f8; }
+    * { box-sizing:border-box; }
+    [hidden] { display:none !important; }
+    html, body { height:100%; }
+    body { margin:0; color:var(--text); background:var(--bg); display:flex; flex-direction:column; }
+    button, select, textarea, input { font:inherit; }
+    button { cursor:pointer; }
+    button:focus-visible, select:focus-visible, textarea:focus-visible, input:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+    button:disabled { cursor:not-allowed; opacity:.5; }
+    header { flex:none; display:flex; align-items:center; justify-content:space-between; gap:16px; padding:22px 32px; border-bottom:1px solid var(--line); background:var(--bg); }
+    .heading { display:flex; align-items:center; gap:11px; min-width:0; }
+    .mark { display:grid; place-items:center; width:34px; height:34px; border-radius:11px; background:#e9f0ff; color:var(--accent); font-size:19px; }
+    .heading strong { display:block; font-size:16px; letter-spacing:.02em; }
+    .heading small { display:block; margin-top:3px; color:var(--muted); font-size:12px; }
+    .header-actions { display:flex; align-items:center; gap:8px; }
+    select, button.quiet { border:1px solid var(--line); border-radius:9px; color:var(--text); background:var(--surface); padding:8px 11px; }
+    select { max-width:180px; }
+    button.quiet:hover, .card button[data-act="suggest"]:hover { background:var(--soft); }
+    .conversation { flex:1; min-height:0; overflow-y:auto; overscroll-behavior:contain; }
+    .content { max-width:800px; margin:0 auto; padding:28px 28px 18px; }
+    .notice { display:flex; gap:12px; align-items:flex-start; margin-bottom:24px; padding:14px 16px; border:1px solid #f0dfb4; border-radius:12px; background:#fffbf1; color:#6d5420; font-size:13px; line-height:1.6; }
+    .notice-icon { flex:none; display:grid; place-items:center; width:22px; height:22px; border-radius:50%; background:#f8e8be; font-weight:700; }
+    .notice strong { display:block; color:#533e15; font-size:14px; }
+    #chat { display:flex; flex-direction:column; gap:14px; }
+    .bubble { max-width:88%; padding:14px 17px; border-radius:15px; white-space:pre-wrap; line-height:1.7; font-size:14px; overflow-wrap:anywhere; }
+    .user { align-self:flex-end; background:var(--accent); color:white; border-bottom-right-radius:5px; }
+    .agent, .system, .card { align-self:flex-start; background:var(--surface); border:1px solid var(--line); border-bottom-left-radius:5px; }
+    .card { width:min(100%, 620px); }
+    .card button { margin:10px 6px 0 0; }
+    button:not(.quiet) { border:0; border-radius:9px; padding:9px 14px; background:var(--accent); color:white; }
+    .card button[data-act="suggest"] { color:var(--text); background:var(--soft); border:1px solid var(--line); text-align:left; line-height:1.45; }
+    .card input[data-custom] { display:block; width:100%; margin-top:8px; border:1px solid var(--line); border-radius:8px; padding:9px; background:var(--surface); color:var(--text); }
+    .card label { display:inline-flex; align-items:center; gap:4px; margin:8px 12px 0 0; }
+    .card .note { color:#a15c1e; opacity:1; }
+    .note { display:block; margin-top:5px; font-size:12px; opacity:.75; }
+    .task { color:var(--muted); font-size:12px; padding:0 4px; }
+    .task button { font-size:12px; }
+    .bubble.user button { display:block; margin-top:8px; }
+    #memory { margin-bottom:18px; padding:18px; border:1px solid var(--line); border-radius:14px; background:var(--surface); }
+    #memory h2 { margin:0 0 8px; font-size:13px; color:var(--muted); }
+    #memory pre { margin:0 0 18px; white-space:pre-wrap; overflow-wrap:anywhere; font:13px/1.6 inherit; }
+    #memory pre:last-child { margin-bottom:0; }
+    .composer-wrap { flex:none; padding:12px 28px 22px; background:var(--bg); }
+    form { max-width:744px; margin:0 auto; padding:12px; border:1px solid #dce2eb; border-radius:16px; background:var(--surface); box-shadow:0 3px 16px #27364b0a; }
+    textarea { display:block; width:100%; min-height:48px; max-height:160px; resize:vertical; padding:4px; border:0; outline:none; color:var(--text); background:transparent; line-height:1.6; }
+    textarea::placeholder { color:#9aa1ad; }
+    .composer-bottom { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-top:8px; }
+    .composer-hint { font-size:12px; color:var(--muted); }
+    .composer-actions { display:flex; align-items:center; gap:10px; }
+    #send-wait { margin:0; color:var(--muted); }
+    #send { min-width:64px; }
+    @media (max-width:560px) { header { padding:16px; } .content { padding:20px 16px; } .composer-wrap { padding:8px 16px 16px; } .heading small, .composer-hint { display:none; } .bubble { max-width:94%; } select { max-width:115px; } }
+    :root[data-theme="dark"] { color-scheme:dark; --bg:#17191d; --surface:#22252b; --text:#e8eaf0; --muted:#a1a9b7; --line:#383d47; --soft:#2e333c; --accent:#548bfa; }
+    :root[data-theme="dark"] .mark { background:#263a60; color:#a5c3ff; }
+    :root[data-theme="dark"] .notice { background:#302a1d; border-color:#5c4c29; color:#e6d2a0; }
+    :root[data-theme="dark"] .notice strong { color:#f4e4b9; }
+    :root[data-theme="dark"] .notice-icon { background:#5c4c29; }
   </style>
 </head>
 <body>
   <header>
-    <strong>个人代理</strong>
-    <span>
-      <select id="executor"></select>
-      <button class="quiet" id="memory-toggle" type="button">记忆</button>
-    </span>
+    <div class="heading"><span class="mark" aria-hidden="true">✳</span><div><strong>个人代理</strong><small>你的任务与对话</small></div></div>
+    <div class="header-actions">
+      <select id="executor" aria-label="选择执行器" hidden></select>
+      <button class="quiet" id="memory-toggle" type="button" aria-expanded="false" aria-controls="memory">记忆</button>
+    </div>
   </header>
-  <main id="chat"></main>
-  <section id="memory" hidden></section>
-  <form id="composer">
-    <textarea id="draft" placeholder="交代一件事"></textarea>
-    <button id="send" type="submit" disabled>发送</button>
-    <span id="send-wait" class="note">正在连接</span>
-  </form>
+  <div class="conversation" id="conversation">
+    <div class="content">
+      <section id="memory" hidden></section>
+      <div class="notice" id="missing-executor" hidden role="status"><span class="notice-icon" aria-hidden="true">!</span><div><strong>还没有可用的 Agent</strong>前往左侧「应用」安装支持对话的 Agent。你可以先留下消息，Agent 就绪后会继续处理。</div></div>
+      <main id="chat" aria-label="对话"></main>
+    </div>
+  </div>
+  <div class="composer-wrap"><form id="composer">
+    <textarea id="draft" aria-label="输入消息" placeholder="交代一件事…" rows="2"></textarea>
+    <div class="composer-bottom"><span class="composer-hint">Enter 发送 · Shift + Enter 换行</span><div class="composer-actions"><span id="send-wait" class="note" role="status">正在连接…</span><button id="send" type="submit" disabled>发送 ↑</button></div></div>
+  </form></div>
   <script>
     const retainCardChoices = ${retainCardChoices.toString()};
     const validateAnswers = ${validateAnswers.toString()};
@@ -113,9 +154,23 @@ export function agentPageHtml(): string {
     const memory = document.querySelector("#memory");
     const executor = document.querySelector("#executor");
     const draft = document.querySelector("#draft");
+    const conversation = document.querySelector("#conversation");
+    const missingExecutor = document.querySelector("#missing-executor");
+    const memoryToggle = document.querySelector("#memory-toggle");
+    const bridge = window.regenic;
+    function applyTheme(theme) { document.documentElement.dataset.theme = theme && theme.mode === "dark" ? "dark" : "light"; }
+    if (bridge && typeof bridge.theme === "function") applyTheme(bridge.theme());
+    if (bridge && typeof bridge.onThemeChange === "function") bridge.onThemeChange(applyTheme);
     draft.focus();
-    document.querySelector("#memory-toggle").onclick = () => {
+    draft.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        document.querySelector("#composer").requestSubmit();
+      }
+    });
+    memoryToggle.onclick = () => {
       memory.hidden = !memory.hidden;
+      memoryToggle.setAttribute("aria-expanded", String(!memory.hidden));
     };
     executor.onchange = async () => {
       await fetch("/api/executor", {
@@ -144,6 +199,7 @@ export function agentPageHtml(): string {
       });
       draft.value = "";
       renderOutgoing();
+      conversation.scrollTop = conversation.scrollHeight;
       void deliverQueue();
     };
     function pendingMessages() {
@@ -337,8 +393,12 @@ export function agentPageHtml(): string {
       await refresh();
     };
     async function refresh() {
+      const nearBottom = conversation.scrollHeight - conversation.scrollTop - conversation.clientHeight < 100;
       const state = await (await fetch("/api/state")).json();
-      const options = state.executors.filter((item) => item.interactive).map((item) =>
+      const interactive = state.executors.filter((item) => item.interactive);
+      missingExecutor.hidden = interactive.length > 0;
+      executor.hidden = interactive.length === 0;
+      const options = interactive.map((item) =>
         '<option value="' + escapeAttr(item.id) + '">' + escapeText(item.label) + "</option>"
       ).join("");
       if (executor.getAttribute("data-markup") !== options) {
@@ -361,6 +421,7 @@ export function agentPageHtml(): string {
       }).join("") + state.bubbles.map((bubble) => renderBubble(bubble, state.cards)).join(""));
       outgoing = outgoing.filter((item) => !state.bubbles.some((bubble) => bubble.client_id === item.clientId));
       renderOutgoing();
+      if (nearBottom) conversation.scrollTop = conversation.scrollHeight;
       const nextMemory = "<h2>关于</h2><pre>" + escapeText(state.memory.about || "（空）")
         + "</pre><h2>规则</h2><pre>" + escapeText(state.memory.rules || "（空）")
         + "</pre><h2>今天</h2><pre>" + escapeText(state.memory.log || "（空）") + "</pre>";
@@ -371,15 +432,19 @@ export function agentPageHtml(): string {
     }
     function renderBubble(bubble, cards) {
       const card = cards.find((item) => item.bubble_id === bubble.id);
+      // Older welcome messages may contain a stale executor warning; the live banner owns this state.
+      const body = card && card.type === "starter"
+        ? bubble.body.replace(/\\n*还没有能对话的执行器。去应用里装一个 Agent，你留下的话会在它就绪后接着处理。/, "")
+        : bubble.body;
       const klass = bubble.role === "user" ? "user" : "agent";
       const note = bubble.note ? '<span class="note">' + escapeText(bubble.note) + "</span>" : "";
       const client = bubble.client_id ? ' data-client="' + escapeAttr(bubble.client_id) + '"' : "";
-      if (!card) return '<div class="bubble ' + klass + '"' + client + ">" + escapeText(bubble.body) + note + "</div>";
+      if (!card) return '<div class="bubble ' + klass + '"' + client + ">" + escapeText(body) + note + "</div>";
       const thread = card.payload && card.payload.thread_id
         ? ' data-thread="' + escapeAttr(card.payload.thread_id) + '"'
         : "";
       return '<div class="bubble card" data-card="' + escapeAttr(card.id) + '"' + thread + '><div>'
-        + escapeText(bubble.body) + "</div>" + renderCard(card) + "</div>";
+        + escapeText(body) + "</div>" + renderCard(card) + "</div>";
     }
     function renderCard(card) {
       if (card.type === "starter") {
@@ -449,8 +514,18 @@ export function agentPageHtml(): string {
       return String(value ?? "").replace(/[&<>]/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[char]));
     }
     function escapeAttr(value) { return escapeText(value).replace(/"/g, "&quot;"); }
-    refresh();
-    setInterval(refresh, 1000);
+    async function update() {
+      try {
+        const wasReady = ready;
+        await refresh();
+        if (!wasReady) conversation.scrollTop = conversation.scrollHeight;
+      } catch {
+        sendWait.hidden = false;
+        sendWait.textContent = "连接中断，正在重试…";
+      }
+    }
+    update();
+    setInterval(update, 1000);
   </script>
 </body>
 </html>`;

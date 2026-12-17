@@ -1,5 +1,5 @@
 {
-  "name": "@regenicapi/regenic-agent",
+  "name": "@regenic-ai/regenic-agent",
   "version": "0.1.0",
   "description": "A personal agent app for Regenic, powered by installed executors.",
   "keywords": [
@@ -8,21 +8,31 @@
     "ai-agent"
   ],
   "license": "MIT",
+  "author": "Regenic",
   "homepage": "https://github.com/regenic-ai/regenic-agent#readme",
+  "bugs": {
+    "url": "https://github.com/regenic-ai/regenic-agent/issues"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/regenic-ai/regenic-agent.git"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "files": [
     "dist",
     "regenic-extension.json",
     "README.md",
-    "README.zh-CN.md"
+    "README.zh-CN.md",
+    "CHANGELOG.md",
+    "LICENSE"
   ],
   "main": "./dist/main.js",
   "types": "./dist/main.d.ts",
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "prepublishOnly": "npm run build",
     "start": "node --experimental-sqlite dist/main.js",
     "test": "tsc -p tsconfig.json && node --experimental-sqlite --test --test-concurrency=1 test/*.test.cjs",
     "test:kernel": "tsc -p tsconfig.json && node --experimental-sqlite --test test/kernel-questions.integration.cjs",
@@ -44,9 +54,28 @@
       "name": "百拜科技",
       "url": "https://bioby.ai"
     },
+    "purpose": "tasks",
+    "connectionMode": "none",
     "categories": [
-      "productivity"
+      "productivity",
+      "tasks"
     ],
+    "summaries": {
+      "en": "Delegate tasks and follow their progress in a personal workspace.",
+      "zh": "交代任务，并在个人工作区查看进展。"
+    },
+    "capabilities": {
+      "en": ["Delegate tasks to installed agents", "Review progress and answer questions", "Keep personal memory"],
+      "zh": ["将任务交给已安装的 Agent", "查看进展并回答问题", "保存个人记忆"]
+    },
+    "dataUse": {
+      "en": "Uses the tasks, conversations, and memory you provide to the app.",
+      "zh": "会使用你在应用中提供的任务、对话和记忆。"
+    },
+    "releaseSummaries": {
+      "en": "Delegate tasks and follow their progress in Regenic.",
+      "zh": "在 Regenic 中交代任务并查看进展。"
+    },
     "legacyIds": [
       "regenic.agent"
     ],

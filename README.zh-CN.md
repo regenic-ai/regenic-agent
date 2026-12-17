@@ -8,7 +8,7 @@
 
 Regenic Agent 在应用数据目录中保存对话、任务、问题卡和记忆，通过 `/v1/me` HTTP API 与内核通信，并将任务交给可用的 Regenic 执行器。运行任务需要可用的 Regenic 环境和已配置的执行器。
 
-应用以 `@regenicapi/regenic-agent` 安装。旧扩展 ID `regenic.agent` 仍用于数据目录；桌面端通过 `regenic-extension.json` 启动应用。
+应用以 `@regenic-ai/regenic-agent` 安装。旧扩展 ID `regenic.agent` 仍用于数据目录；桌面端通过 `regenic-extension.json` 启动应用。
 
 ## 开始使用
 
@@ -46,6 +46,10 @@ REGENIC_REPO=/path/to/regenic npm run test:kernel
 ```
 
 未设置 `REGENIC_REPO`，或该仓库不包含 `apps/api/test/personal-api-harness.cjs` 时，集成测试会跳过。
+
+## 版本
+
+本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)。重要变更记录在 [CHANGELOG.md](CHANGELOG.md)。发布包为 npm 上的 [`@regenic-ai/regenic-agent`](https://www.npmjs.com/package/@regenic-ai/regenic-agent)。
 
 ## 贡献与安全
 
