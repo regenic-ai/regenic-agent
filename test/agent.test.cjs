@@ -34,6 +34,37 @@ describe("personal agent", () => {
     }
   });
 
+  it("keeps legacy action indices when resuming a run across a parser upgrade", async () => {
+    for (const cursor of [0, 1]) {
+      const { agent, kernel, dataDir } = await openAgent();
+      await agent.postMessage("帮我处理", `legacy-${cursor}`);
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.complete(runId, "TASK 汇总\n阅读对话");
+      await agent.poll();
+      assert.equal(kernel.starts.length, 2);
+      agent.close();
+
+      // A legacy run had started TASK at index 0 before stopping mid-apply.
+      const summary = "我先处理。\nTASK 汇总\n阅读对话\nSAY\n已经开始";
+      kernel.runs.get(runId).summary = summary;
+      const { DatabaseSync } = require("node:sqlite");
+      const db = new DatabaseSync(join(dataDir, "agent.db"));
+      db.prepare("UPDATE runs SET summary = ?, applied = 0, apply_cursor = ? WHERE run_id = ?").run(summary, cursor, runId);
+      db.exec("ALTER TABLE runs DROP COLUMN parser_version");
+      db.close();
+
+      const restarted = new PersonalAgent({ dataDir, kernel });
+      await restarted.start();
+      assert.equal(kernel.starts.length, 2, `cursor ${cursor} restarted the task`);
+      assert.equal(restarted.snapshot().tasks.filter((task) => task.title === "汇总").length, 1);
+      assert.equal(restarted.snapshot().bubbles.some((bubble) => bubble.body === "已经开始"), true);
+      restarted.close();
+      const check = new DatabaseSync(join(dataDir, "agent.db"), { readOnly: true });
+      assert.equal(check.prepare("SELECT parser_version FROM runs WHERE run_id = ?").get(runId).parser_version, 1);
+      check.close();
+    }
+  });
+
   it("recovers a plain reply hidden by a trailing NOTE heading once after restart", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     const reply = "这里是建议。\n\nNOTE\n内部记录";

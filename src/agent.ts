@@ -4,7 +4,7 @@ import { selectExecutor, type ExecutorChoice } from "./capabilities";
 import { KernelRequestError, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput } from "./kernel";
 import { MemoryFiles } from "./memory";
 import { dropStoredOutgoing, readOutgoing, rememberOutgoing } from "./outbox";
-import { chatEnvelope, composeInstruction, parseAgentText, type AgentAction } from "./protocol";
+import { chatEnvelope, composeInstruction, parseAgentText, parseLegacyAgentText, type AgentAction } from "./protocol";
 import {
   protocolFollowUp,
   protocolQuestion,
@@ -655,6 +655,7 @@ export class PersonalAgent {
     const finished = this.store.runs().find((run) => run.run_id === local.run_id) ?? local;
     this.finishRun(finished);
     this.store.updateRun(local.run_id, { applied: 1, status: snapshot.status });
+    if (local.parser_version === 1 && snapshot.status === "completed") this.recoverHiddenPlainReplies();
   }
 
   private syncQuestions(run: RunRecord, questions: RunQuestion[]): void {
@@ -694,7 +695,7 @@ export class PersonalAgent {
   }
 
   private async applyText(run: RunRecord, summary: string): Promise<void> {
-    const actions = parseAgentText(summary);
+    const actions = run.parser_version === 1 ? parseLegacyAgentText(summary) : parseAgentText(summary);
     for (let index = 0; index < actions.length; index += 1) {
       const current = this.store.runs().find((item) => item.run_id === run.run_id);
       if (!current || current.apply_cursor > index) continue;
@@ -888,6 +889,7 @@ export class PersonalAgent {
       status: snapshot.status,
       applied: 0,
       apply_cursor: 0,
+      parser_version: 2,
       summary: snapshot.summary ?? null,
       items_cursor: 0,
     });

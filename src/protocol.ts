@@ -51,6 +51,26 @@ export function parseAgentText(input: string): AgentAction[] {
   return [...(intro ? [{ type: "say" as const, text: intro }] : []), ...blocks.flatMap(actionOf)];
 }
 
+/** Keep action indices stable for runs created before the parser change. */
+export function parseLegacyAgentText(input: string): AgentAction[] {
+  const lines = input.replace(/\r\n/g, "\n").split("\n");
+  const directive = /^(SAY|QUIET|ASK|SEND|TASK|REMEMBER|NOTE)(?:[ \t]+(\S(?:.*\S)?))?[ \t]*$/;
+  if (!lines.some((line) => directive.test(line.trim()))) {
+    const text = input.trim();
+    return text ? [{ type: "say", text }] : [{ type: "quiet" }];
+  }
+  const blocks: Array<{ name: string; rest: string; body: string[] }> = [];
+  for (const line of lines) {
+    const matched = directive.exec(line.trim());
+    if (matched?.[1]) {
+      blocks.push({ name: matched[1], rest: matched[2] ?? "", body: [] });
+    } else {
+      blocks.at(-1)?.body.push(line);
+    }
+  }
+  return blocks.flatMap(actionOf);
+}
+
 export function composeInstruction(input: { memory: string; envelope: string }): string {
   return `${input.memory}\n\n${PROTOCOL_GUIDE}\n\n${input.envelope}`.trim();
 }
