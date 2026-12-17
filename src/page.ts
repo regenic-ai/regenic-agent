@@ -273,6 +273,26 @@ export function agentPageHtml(): string {
         return;
       }
       const card = button.closest("[data-card]");
+      if (button.dataset.act === "suggest") {
+        const text = (button.dataset.text || "").trim();
+        if (!text || !ready) return;
+        button.disabled = true;
+        outgoing.push({
+          clientId: crypto.randomUUID(),
+          text,
+          failed: false,
+          inflight: false,
+          acked: false,
+          saved: false,
+        });
+        renderOutgoing();
+        void deliverQueue();
+        if (card) {
+          await fetch("/api/cards/" + card.dataset.card + "/dismiss", { method: "POST" });
+        }
+        await refresh();
+        return;
+      }
       if (button.dataset.act === "thread") {
         const threadId = card.dataset.thread || "";
         const bridge = window.regenic;
@@ -362,6 +382,14 @@ export function agentPageHtml(): string {
         + escapeText(bubble.body) + "</div>" + renderCard(card) + "</div>";
     }
     function renderCard(card) {
+      if (card.type === "starter") {
+        if (card.status !== "open") return "";
+        const suggestions = card.payload && card.payload.suggestions ? card.payload.suggestions : [];
+        return suggestions.map((text) =>
+          '<button data-act="suggest" data-text="' + escapeAttr(text) + '" type="button">'
+          + escapeText(text) + "</button>"
+        ).join(" ");
+      }
       const notice = card.payload && card.payload.notice
         ? '<div class="note">' + escapeText(card.payload.notice) + "</div>"
         : "";

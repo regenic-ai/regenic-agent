@@ -69,17 +69,20 @@ export class PersonalAgent {
     dataDir: string;
     kernel: KernelPort;
     now?: () => Date;
+    timeZone?: string;
     createId?: () => string;
   }) {
     this.dataDir = options.dataDir;
     this.kernel = options.kernel;
     this.now = options.now ?? (() => new Date());
+    this.timeZone = options.timeZone?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai";
     this.createId = options.createId ?? randomUUID;
     this.store = new AgentStore(join(options.dataDir, "agent.db"));
     this.memory = new MemoryFiles(options.dataDir);
   }
 
   private readonly now: () => Date;
+  private readonly timeZone: string;
   private readonly createId: () => string;
 
   close(): void {
@@ -185,6 +188,14 @@ export class PersonalAgent {
       const requestId = card.client_request_id ?? `send-${card.id}`;
       this.store.updateCard(card.id, { status: "submitting", client_request_id: requestId });
       await this.deliverSend(card.id);
+    });
+  }
+
+  async dismissStarter(cardId: string): Promise<void> {
+    await this.enqueue(async () => {
+      const card = this.store.card(cardId);
+      if (!card || card.type !== "starter" || card.status !== "open") return;
+      this.store.updateCard(card.id, { status: "done" });
     });
   }
 
@@ -301,6 +312,7 @@ export class PersonalAgent {
     this.importOutgoing();
     this.executors = await this.step(() => this.kernel.listExecutors());
     this.ensureExecutor();
+    await this.welcome();
     for (const card of this.store.cards()) {
       if (card.type === "send") continue;
       if ((card.status !== "checking" && card.status !== "submitting") || !card.run_id || !card.client_request_id) {
@@ -345,6 +357,49 @@ export class PersonalAgent {
     await this.recoverFrontRuns();
     await this.continueProtocolAnswers();
     await this.pump();
+  }
+
+  /** First open: one introduction and three suggestions, without calling a model. */
+  private async welcome(): Promise<void> {
+    if (this.store.meta("welcomed") === "1" || this.store.bubble("welcome")) {
+      this.store.setMeta("welcomed", "1");
+      return;
+    }
+    let threads: Array<{ title: string }> = [];
+    try {
+      threads = await this.step(() => this.kernel.listRecentThreads());
+    } catch {
+      threads = [];
+    }
+    const lines = ["我是个人代理。在这里交代事情，我交给已安装的执行器去做。"];
+    if (!this.memory.page().about.trim()) {
+      this.memory.remember("about", `时区：${this.timeZone}`, this.now());
+      lines.push("", `我先记下了你在 ${this.timeZone}，有不对的直接告诉我。`);
+    }
+    const executor = selectExecutor(this.executors, this.store.meta("executor_id") ?? undefined);
+    if (!executor) {
+      lines.push("", "还没有能对话的执行器。去应用里装一个 Agent，你留下的话会在它就绪后接着处理。");
+      this.store.setMeta("executor_notice", "missing");
+    }
+    const suggestions = starterSuggestions(threads);
+    this.store.transaction(() => {
+      if (this.store.meta("welcomed") === "1" || this.store.bubble("welcome")) {
+        this.store.setMeta("welcomed", "1");
+        return;
+      }
+      const bubble = this.system("card", lines.join("\n"), null, "welcome");
+      this.store.insertCard({
+        id: "welcome-card",
+        bubble_id: bubble.id,
+        type: "starter",
+        status: "open",
+        run_id: null,
+        question_id: null,
+        client_request_id: null,
+        payload: JSON.stringify({ suggestions }),
+      });
+      this.store.setMeta("welcomed", "1");
+    });
   }
 
   private ensureExecutor(): void {
@@ -1274,6 +1329,21 @@ function chainDay(now: Date): string {
     month: "2-digit",
     day: "2-digit",
   }).format(shifted);
+}
+
+function starterSuggestions(threads: Array<{ title: string }>): string[] {
+  const title = threads.map((item) => cleanTitle(item.title)).find((item) => item);
+  return [
+    title ? `看看「${title}」最近在说什么` : "看看今天哪些会话在等你",
+    "记住我的时区和工作时间",
+    "有要发出去的消息，先给我确认",
+  ];
+}
+
+function cleanTitle(value: string): string {
+  const text = value.replace(/[「」\r\n]/g, " ").replace(/\s+/g, " ").trim();
+  if (!text) return "";
+  return text.length > 40 ? `${text.slice(0, 40)}…` : text;
 }
 
 function progressLine(items: RunItemView[]): string | undefined {

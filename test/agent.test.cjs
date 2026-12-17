@@ -1898,6 +1898,156 @@ describe("personal agent", () => {
       agent.close();
     }
   });
+
+  it("offers starter suggestions from a recent conversation, once", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    kernel.threads = [{ title: "财务群" }];
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      timeZone: "Asia/Shanghai",
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    try {
+      await agent.start();
+      const welcome = agent.snapshot().bubbles.find((bubble) => bubble.id === "welcome");
+      assert.match(welcome.body, /我是个人代理/);
+      assert.match(welcome.body, /Asia\/Shanghai/);
+      const card = agent.snapshot().cards.find((item) => item.type === "starter");
+      assert.equal(card.status, "open");
+      assert.deepEqual(card.payload.suggestions, [
+        "看看「财务群」最近在说什么",
+        "记住我的时区和工作时间",
+        "有要发出去的消息，先给我确认",
+      ]);
+      assert.match(readFileSync(join(dataDir, "about.md"), "utf8"), /时区：Asia\/Shanghai/);
+      await agent.poll();
+      assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.id === "welcome").length, 1);
+      await agent.dismissStarter(card.id);
+      assert.equal(agent.snapshot().cards.find((item) => item.id === card.id).status, "done");
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("says how to install an executor when none can chat", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    kernel.listExecutors = async () => [];
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      timeZone: "Asia/Shanghai",
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    try {
+      await agent.start();
+      const welcome = agent.snapshot().bubbles.find((bubble) => bubble.id === "welcome");
+      assert.match(welcome.body, /去应用里装一个 Agent/);
+      assert.equal(agent.snapshot().cards.find((item) => item.type === "starter").payload.suggestions[0], "看看今天哪些会话在等你");
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("sends a starter suggestion through the same outgoing queue", async () => {
+    const { createServer } = require("node:http");
+    const stored = [];
+    const dismissed = [];
+    const suggestions = ["看看「财务群」最近在说什么", "记住我的时区和工作时间", "有要发出去的消息，先给我确认"];
+    const pageServer = createServer((req, res) => {
+      if (req.method === "GET" && (req.url === "/" || req.url === "")) {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(agentPageHtml());
+        return;
+      }
+      if (req.method === "GET" && req.url === "/api/state") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          executor_id: "inst-a",
+          executors: [{ id: "inst-a", label: "DSH", interactive: true }],
+          bubbles: [{
+            id: "welcome",
+            role: "agent",
+            kind: "card",
+            body: "我是个人代理。",
+            client_id: null,
+            task_id: null,
+            turn_state: "done",
+            note: null,
+          }, ...stored.map((item) => ({
+            id: item.client_id,
+            role: "user",
+            kind: "text",
+            body: item.text,
+            client_id: item.client_id,
+            task_id: null,
+            turn_state: "pending",
+            note: null,
+          }))],
+          tasks: [],
+          cards: dismissed.includes("welcome-card") ? [] : [{
+            id: "welcome-card",
+            bubble_id: "welcome",
+            type: "starter",
+            status: "open",
+            payload: { suggestions },
+          }],
+          memory: { about: "时区：Asia/Shanghai", rules: "", log: "" },
+        }));
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/messages") {
+        const chunks = [];
+        req.on("data", (chunk) => chunks.push(chunk));
+        req.on("end", () => {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString() || "{}");
+          const messages = Array.isArray(parsed.messages) ? parsed.messages : [parsed];
+          for (const item of messages) {
+            if (!stored.some((saved) => saved.client_id === item.client_id)) stored.push(item);
+          }
+          res.writeHead(201, { "content-type": "application/json" });
+          res.end("{}");
+        });
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/cards/welcome-card/dismiss") {
+        dismissed.push("welcome-card");
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end("{}");
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((resolve) => pageServer.listen(0, "127.0.0.1", resolve));
+    const chrome = await openChrome(`http://127.0.0.1:${pageServer.address().port}/`);
+    try {
+      await chrome.evaluate(`new Promise((resolve, reject) => {
+        const started = Date.now();
+        const wait = () => {
+          const button = [...document.querySelectorAll("button")].find((item) => item.dataset.act === "suggest");
+          if (button) resolve(button.textContent);
+          else if (Date.now() - started > 8000) reject(new Error(document.body.innerText));
+          else setTimeout(wait, 20);
+        };
+        wait();
+      })`);
+      await chrome.evaluate(`(() => {
+        [...document.querySelectorAll("button")].find((item) => item.dataset.act === "suggest").click();
+        return "clicked";
+      })()`);
+      for (let i = 0; i < 50 && stored.length < 1; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.deepEqual(stored.map((item) => item.text), ["看看「财务群」最近在说什么"]);
+      assert.deepEqual(dismissed, ["welcome-card"]);
+    } finally {
+      await chrome.close();
+      await new Promise((resolve, reject) => pageServer.close((error) => error ? reject(error) : resolve()));
+    }
+  });
 });
 
 describe("question answers", () => {
@@ -2111,6 +2261,11 @@ class FakeKernel {
     this.runs = new Map();
     this.sequence = 0;
     this.holds = {};
+    this.threads = [];
+  }
+
+  async listRecentThreads() {
+    return this.threads;
   }
 
   async gate(name) {

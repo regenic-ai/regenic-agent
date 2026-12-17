@@ -64,6 +64,8 @@ export interface ReplyRequest {
 
 export interface KernelPort {
   listExecutors(): Promise<ExecutorChoice[]>;
+  /** Recent conversation titles. Empty when the directory cannot be read. */
+  listRecentThreads(): Promise<Array<{ title: string }>>;
   startRun(input: StartRunInput): Promise<RunSnapshot>;
   getRun(runId: string): Promise<RunSnapshot>;
   listItems(runId: string, after: number): Promise<{ items: RunItemView[]; cursor: number }>;
@@ -103,6 +105,28 @@ export function createHttpKernel(options: {
         const choice = choiceFrom(row);
         return choice ? [choice] : [];
       });
+    },
+    listRecentThreads: async () => {
+      try {
+        const body = await call(
+          request,
+          origin,
+          options.personalKey,
+          "GET",
+          "/v1/me/inbox/directory?list=shown&limit=8",
+        );
+        const rows = Array.isArray(body) ? body : [];
+        return rows.flatMap((row) => {
+          const record = asRecord(row);
+          if (record.hidden === true) return [];
+          const title = stringField(record.pref_title)
+            || stringField(record.display_name)
+            || stringField(record.catalog_label);
+          return title ? [{ title }] : [];
+        });
+      } catch {
+        return [];
+      }
     },
     startRun: async (input) => {
       const body = await call(request, origin, options.personalKey, "POST", "/v1/me/runs", {

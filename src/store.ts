@@ -50,7 +50,7 @@ export interface TaskRecord {
 export interface CardRecord {
   id: string;
   bubble_id: string;
-  type: "question" | "send";
+  type: "question" | "send" | "starter";
   status: string;
   run_id: string | null;
   question_id: string | null;
