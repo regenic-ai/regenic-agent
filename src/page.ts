@@ -230,7 +230,7 @@ export function agentPageHtml(): string {
       padding: 6px 10px;
     }
     button.quiet:hover { background: var(--wash-6); color: var(--text); }
-    button:not(.quiet):not(#send):not(.retry) {
+    .bubble.card:not(.is-starter) button:not(.quiet) {
       height: 32px;
       margin: 12px 8px 0 0;
       padding: 0 14px;
@@ -241,7 +241,7 @@ export function agentPageHtml(): string {
       font-size: 13px;
       font-weight: 500;
     }
-    button:not(.quiet):not(#send):not(.retry):hover:not(:disabled) { background: #000; }
+    .bubble.card:not(.is-starter) button:not(.quiet):hover:not(:disabled) { background: #000; }
     .bubble.card.is-starter button[data-act="suggest"] {
       display: flex;
       align-items: center;
@@ -423,7 +423,7 @@ export function agentPageHtml(): string {
       --chevron: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'><path d='M3 4.5 6 7.5 9 4.5' fill='none' stroke='%23f2f2f266' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/></svg>");
       --spark: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M8 2.2c.4 2.6 1.4 3.6 4 4-2.6.4-3.6 1.4-4 4-.4-2.6-1.4-3.6-4-4 2.6-.4 3.6-1.4 4-4Z' fill='none' stroke='%23f2f2f2' stroke-width='1.3' stroke-linejoin='round'/><path d='M12.6 10.6c.15.9.5 1.25 1.4 1.4-.9.15-1.25.5-1.4 1.4-.15-.9-.5-1.25-1.4-1.4.9-.15 1.25-.5 1.4-1.4Z' fill='%23f2f2f2'/></svg>");
     }
-    :root[data-theme="dark"] button:not(.quiet):not(#send):not(.retry):hover:not(:disabled),
+    :root[data-theme="dark"] .bubble.card:not(.is-starter) button:not(.quiet):hover:not(:disabled),
     :root[data-theme="dark"] #send:hover:not(:disabled) { background: #fff; color: #1c1c1c; }
   </style>
 </head>
@@ -468,16 +468,16 @@ export function agentPageHtml(): string {
     if (bridge && typeof bridge.onThemeChange === "function") bridge.onThemeChange(applyTheme);
     function fitDraft() {
       draft.style.height = "auto";
-      const next = Math.min(draft.scrollHeight, 200);
-      draft.style.height = next + "px";
-      draft.style.overflowY = draft.scrollHeight > 200 ? "auto" : "hidden";
+      const full = draft.scrollHeight;
+      draft.style.height = Math.min(full, 200) + "px";
+      draft.style.overflowY = full > 200 ? "auto" : "hidden";
     }
     draft.focus();
     fitDraft();
     draft.addEventListener("input", fitDraft);
     document.querySelector("#composer").addEventListener("click", (event) => {
-      const target = event.target;
-      if (target === event.currentTarget || target.classList.contains("composer-bottom") || target.classList.contains("composer-tools")) draft.focus();
+      if (event.target.closest("button, select, textarea, input, a")) return;
+      draft.focus();
     });
     draft.addEventListener("keydown", (event) => {
       if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {

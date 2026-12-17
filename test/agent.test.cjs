@@ -1155,8 +1155,8 @@ describe("personal agent", () => {
       await chrome.evaluate(`new Promise((resolve, reject) => {
         const started = Date.now();
         const wait = () => {
-          const retry = [...document.querySelectorAll("button")].some((button) => button.textContent === "没有发出去，重试");
-          if (retry) resolve("retry");
+          const retry = document.querySelector(".outgoing button.retry");
+          if (retry && retry.textContent === "没有发出去，重试") resolve("retry");
           else if (Date.now() - started > 8000) reject(new Error(document.body.innerText));
           else setTimeout(wait, 20);
         };
@@ -1233,8 +1233,8 @@ describe("personal agent", () => {
       await chrome.evaluate(`new Promise((resolve, reject) => {
         const started = Date.now();
         const wait = () => {
-          const retry = [...document.querySelectorAll("button")].some((button) => button.textContent === "没有发出去，重试");
-          if (retry) resolve("retry");
+          const retry = document.querySelector(".outgoing button.retry");
+          if (retry && retry.textContent === "没有发出去，重试") resolve("retry");
           else if (Date.now() - started > 8000) reject(new Error(document.body.innerText));
           else setTimeout(wait, 20);
         };
