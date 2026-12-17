@@ -1,5 +1,5 @@
 {
-  "name": "@regenicapi/regenic-agent",
+  "name": "@regenic-ai/regenic-agent",
   "version": "0.1.0",
   "description": "A personal agent app for Regenic, powered by installed executors.",
   "keywords": [
