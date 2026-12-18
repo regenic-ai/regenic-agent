@@ -446,7 +446,7 @@ export class PersonalAgent {
       // A finished run with a result stays sealed. An empty one may still receive
       // the kernel's own later result; that projection does not start a new run.
       if (TERMINAL.has(run.status) && run.applied) {
-        if (this.pendingEmptyNotice(run)) {
+        if (this.pendingEmptyRun(run) || this.store.meta(`recovering:${run.run_id}`) === "1") {
           try {
             await this.reconcileSealedEmpty(run);
           } catch (error) {
@@ -499,44 +499,16 @@ export class PersonalAgent {
       for (const message of page.messages) this.showSourceMessage(threadId, message);
       if (page.cursor) this.store.setMeta(sourceCursorKey(threadId), JSON.stringify(page.cursor));
     }
-    this.retireEmptyNotices();
-  }
-
-  /**
-   * A verified assistant message in this session replaces the stale empty notice.
-   * Ownership is the stored request on that session. One intermediate message
-   * does not retire the notice while another cited message is still missing.
-   * This does not start a run.
-   */
-  private retireEmptyNotices(): void {
+    // An attributed line can still be intermediate. Keep recovery active.
     for (const run of this.store.runs()) {
-      if (!this.store.bubble(`b-${run.run_id}-empty`)) continue;
-      const requestId = this.store.meta(`prompt_request:${run.run_id}`);
-      const threadId = run.source_thread_id?.trim();
-      if (!requestId || !threadId || !this.verifiedAnswer(requestId, threadId)) continue;
-      const cited = this.evidenceIds(run.run_id);
-      if (cited.some((id) => !this.store.bubble(sourceMessageId(id)))) continue;
-      this.clearEmptyResult(run.run_id);
-    }
-  }
-
-  /** Event ids cited by this run's result items. Distinct ids stay distinct. */
-  private evidenceIds(runId: string): string[] {
-    const raw = this.store.meta(`result_evidence:${runId}`);
-    if (!raw) return [];
-    try {
-      const parsed = JSON.parse(raw) as unknown;
-      if (!Array.isArray(parsed)) return [];
-      const ids: string[] = [];
-      for (const value of parsed) {
-        if (typeof value !== "string") continue;
-        const id = value.trim();
-        if (!id || ids.includes(id)) continue;
-        ids.push(id);
-      }
-      return ids;
-    } catch {
-      return [];
+      if (!this.pendingEmptyRun(run)) continue;
+      const thread = run.source_thread_id?.trim();
+      const request = this.store.meta(`prompt_request:${run.run_id}`);
+      if (!thread || !request || !this.verifiedAnswer(request, thread)) continue;
+      const id = `b-${run.run_id}-empty`;
+      const notice = this.store.bubble(id);
+      const text = "已收到这轮的消息，最终结果仍未确认。可以打开原会话查看。";
+      if (notice && notice.body !== text) this.store.updateBubble(id, { body: text });
     }
   }
 
@@ -789,40 +761,7 @@ export class PersonalAgent {
 
   /** Canonical entry for this run's verified result. Absent when the result cites no event. */
   private linkedEntryId(runId: string): string | null {
-    const raw = this.store.meta(`result_evidence:${runId}`);
-    if (!raw) return null;
-    try {
-      const parsed = JSON.parse(raw) as unknown;
-      return Array.isArray(parsed)
-        ? linkedMessageId(parsed.filter((item): item is string => typeof item === "string"))
-        : null;
-    } catch {
-      return null;
-    }
-  }
-
-  /**
-   * Remember each cited event. Distinct ids stay distinct messages.
-   * The same id is one message, including a later revision of its text.
-   */
-  private rememberEvidence(runId: string, ids: string[]): void {
-    const key = `result_evidence:${runId}`;
-    let previous: string[] = [];
-    try {
-      const parsed = JSON.parse(this.store.meta(key) || "[]") as unknown;
-      if (Array.isArray(parsed)) previous = parsed.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
-    } catch {
-      previous = [];
-    }
-    const merged = [...previous];
-    for (const id of ids) {
-      const trimmed = id.trim();
-      if (!trimmed || merged.includes(trimmed)) continue;
-      merged.push(trimmed);
-    }
-    if (merged.length === 0) return;
-    const next = JSON.stringify(merged);
-    if (this.store.meta(key) !== next) this.store.setMeta(key, next);
+    return this.store.meta(`summary_entry:${runId}`) || null;
   }
 
   /**
@@ -1126,13 +1065,6 @@ export class PersonalAgent {
     this.store.updateBubble(bubbleId, { turn_state: "held", note: CHECKING_NOTE });
   }
 
-  private pendingEmptyNotice(run: RunRecord): boolean {
-    return run.role === "front"
-      && run.status === "completed"
-      && run.applied === 1
-      && this.store.bubble(`b-${run.run_id}-empty`) !== null;
-  }
-
   /**
    * Project a result item appended after this run was sealed. The terminal
    * summary is not read again: changing it is not an append-only fact.
@@ -1148,24 +1080,31 @@ export class PersonalAgent {
     }
     if (snapshot.status !== "completed") return;
     this.rememberSource(run.run_id, snapshot.source_thread_id);
+    const priorThread = run.source_thread_id;
+    const key = `recovering:${run.run_id}`;
+    if (this.store.meta(key) !== "1") this.store.setMeta(key, "1");
     const caughtUp = await this.pullItems(run);
     const latest = this.store.runs().find((item) => item.run_id === run.run_id) ?? run;
-    const summary = latest.summary ?? "";
-    if (!summary.trim() || !caughtUp) {
-      this.showEmptyResult(latest);
+    const summary = latest.summary?.trim();
+    if (!summary || !caughtUp) {
+      if (!this.store.bubble(`b-${run.run_id}-empty`) || latest.source_thread_id !== priorThread) {
+        this.showEmptyResult(latest);
+      }
       return;
     }
-    if (latest.apply_cursor !== 0) this.store.updateRun(run.run_id, { apply_cursor: 0 });
-    const refreshed = this.store.runs().find((item) => item.run_id === run.run_id) ?? latest;
-    await this.applyText(refreshed, summary);
-    const visible = parseAgentText(summary).some((action) =>
-      action.type === "say" || action.type === "ask" || action.type === "send" || action.type === "task");
-    const cited = this.evidenceIds(run.run_id);
-    const waiting = cited.some((id) => !this.store.bubble(sourceMessageId(id)));
-    if (visible && !waiting) {
+    // Historical reconciliation is display-only. Do not replay sends or tasks.
+    const actions = latest.parser_version === 1 ? parseLegacyAgentText(summary) : parseAgentText(summary);
+    this.store.transaction(() => {
+      actions.forEach((action, index) => {
+        if (action.type !== "say") return;
+        const linked = index === 0 ? this.linkedEntryId(run.run_id) : null;
+        if (linked) this.adoptLinkedAnswer(latest, linked, action.text);
+        else this.system("text", action.text, null, `b-${run.run_id}-${index}`);
+      });
       this.clearEmptyResult(run.run_id);
       this.clearUnresolved(run.run_id);
-    }
+      this.store.setMeta(key, "0");
+    });
   }
 
   /**
@@ -1758,8 +1697,13 @@ export class PersonalAgent {
       const summary = resultItemSummary(item);
       return summary ? [summary] : [];
     });
-    const evidence = page.items.flatMap((item) => resultEvidenceIds(item));
-    if (evidence.length > 0) this.rememberEvidence(run.run_id, evidence);
+    // Only the summary's own citation can identify its display entry.
+    const result = page.items.find((item) => resultItemSummary(item));
+    if (result && !this.store.meta(`summary_entry:${run.run_id}`)) {
+      const ids = [...new Set(resultEvidenceIds(result))];
+      const entry = ids.length === 1 ? linkedMessageId(ids) : null;
+      if (entry) this.store.setMeta(`summary_entry:${run.run_id}`, entry);
+    }
     const summary = summaries[0];
     const source = page.items.map(sourceThreadId).find((item) => item);
     const boundRequest = [...page.items].reverse().map(sourceRequestId).find((item) => item);

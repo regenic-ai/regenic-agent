@@ -631,7 +631,7 @@ describe("personal agent", () => {
     agent.close();
   });
 
-  it("replaces a sealed empty notice when a later message copies the stored request id", async () => {
+  it("acknowledges an attributed message without claiming final delivery", async () => {
     const { agent, kernel } = await openAgent();
     await agent.postMessage("先看空结果", "sealed-link");
     const runId = kernel.starts[0].returned.run_id;
@@ -690,7 +690,6 @@ describe("personal agent", () => {
       body: { thread_id: "sess-two", output: "unresolved", request_id: "prompt-two" },
     });
     kernel.pushItem(runId, { seq: 2, kind: "result", body: { evidence_event_ids: ["evt-progress"] } });
-    kernel.pushItem(runId, { seq: 3, kind: "result", body: { evidence_event_ids: ["evt-final"] } });
     kernel.pushThreadEvent("sess-two", {
       record_class: "utterance",
       purpose: "message",
@@ -702,7 +701,7 @@ describe("personal agent", () => {
     });
     await agent.poll();
     assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-progress").body, "正在查资料");
-    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("没有收到可显示的结果")), true);
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("最终结果仍未确认")), true);
     kernel.pushThreadEvent("sess-two", {
       record_class: "utterance",
       purpose: "message",
@@ -713,6 +712,11 @@ describe("personal agent", () => {
       event: { id: "evt-final", ingested_at: "2026-12-18T05:11:00.000Z", occurred_at: "2026-12-18T05:11:00.000Z" },
     });
     await agent.poll();
+    // The earlier citation and message were delivered before a final item existed.
+    assert.match(agent.snapshot().bubbles.find((b) => b.id === `b-${runId}-empty`).body, /最终结果仍未确认/);
+    kernel.pushItem(runId, { seq: 3, kind: "result", body: { summary: "SAY\n完整回答", evidence_event_ids: ["evt-final"] } });
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.some((b) => b.id === `b-${runId}-empty`), false);
     const progress = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-progress");
     const finalAnswer = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-final");
     assert.equal(progress.body, "正在查资料");
@@ -764,7 +768,7 @@ describe("personal agent", () => {
     assert.equal(answer.created_at.startsWith(second.created_at), true);
     assert.equal(answer.created_at.startsWith(first.created_at), false);
     assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.id === `b-${runA}-empty`), true);
-    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.id === `b-${runB}-empty`), false);
+    assert.match(agent.snapshot().bubbles.find((bubble) => bubble.id === `b-${runB}-empty`).body, /最终结果仍未确认/);
     assert.equal(kernel.starts.length, starts);
     agent.close();
   });
@@ -1418,7 +1422,7 @@ describe("personal agent", () => {
     later.close();
   });
 
-  it("keeps two cited answers and leaves the notice until both are visible", async () => {
+  it("keeps two cited answers pending without final proof", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     await agent.postMessage("查资料", "two-answers");
     const user = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "two-answers");
@@ -1449,7 +1453,7 @@ describe("personal agent", () => {
     assert.equal(progress[0].kind, "text");
     assert.equal(full[0].role, "agent");
     assert.equal(progress[0].created_at.startsWith(user.created_at), true);
-    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.id === `b-${runId}-empty`), false);
+    assert.match(agent.snapshot().bubbles.find((bubble) => bubble.id === `b-${runId}-empty`).body, /最终结果仍未确认/);
     kernel.pushThreadEvent("sess-two", assistantLine("evt-e1", "正在查资料（修订）", "prompt-two", "2026-12-18T03:53:00.000Z"));
     kernel.pushThreadEvent("sess-two", assistantLine("evt-copy", "完整回答", "prompt-two", "2026-12-18T03:54:00.000Z"));
     await agent.poll();
@@ -1484,7 +1488,7 @@ describe("personal agent", () => {
     await later.poll();
     assert.equal(later.snapshot().bubbles.filter((bubble) => bubble.id === "b-src-evt-order-a" && bubble.body === "正在查资料").length, 1);
     assert.equal(later.snapshot().bubbles.filter((bubble) => bubble.id === "b-src-evt-order-b" && bubble.body === "完整回答").length, 1);
-    assert.equal(later.snapshot().bubbles.some((bubble) => bubble.id === `b-${run}-empty`), false);
+    assert.match(later.snapshot().bubbles.find((bubble) => bubble.id === `b-${run}-empty`).body, /最终结果仍未确认/);
     assert.equal(laterKernel.starts.length, 1);
     later.close();
   });
