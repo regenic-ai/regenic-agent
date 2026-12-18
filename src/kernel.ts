@@ -19,6 +19,8 @@ export interface RunSnapshot {
   status: string;
   remote_stop?: string;
   summary?: string;
+  /** Verified session the kernel attached to this run. Absent when it has none. */
+  source_thread_id?: string;
   questions: RunQuestion[];
 }
 
@@ -72,6 +74,21 @@ export function resultItemSummary(item: RunItemView): string | undefined {
   if (item.kind !== "result") return undefined;
   const summary = item.body.summary;
   return typeof summary === "string" && summary.trim() ? summary : undefined;
+}
+
+/** Session id carried on a source fact or a result. Transcript text is not a source. */
+export function sourceThreadId(item: RunItemView): string | undefined {
+  if (item.kind === "source") return threadIdOf(item.body.thread_id);
+  if (item.kind !== "result") return undefined;
+  const source = item.body.source;
+  if (!source || typeof source !== "object" || Array.isArray(source)) return undefined;
+  return threadIdOf((source as Record<string, unknown>).thread_id);
+}
+
+function threadIdOf(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const id = value.trim();
+  return id || undefined;
 }
 
 export interface ReplyRequest {
@@ -295,6 +312,9 @@ function snapshotFrom(value: unknown): RunSnapshot {
     status: stringField(record.status),
     ...(typeof record.remote_stop === "string" ? { remote_stop: record.remote_stop } : {}),
     ...(typeof result.summary === "string" ? { summary: result.summary } : {}),
+    ...(threadIdOf(asRecord(record.source).thread_id)
+      ? { source_thread_id: threadIdOf(asRecord(record.source).thread_id) }
+      : {}),
     questions: Array.isArray(record.questions)
       ? record.questions.flatMap((item) => {
           const question = questionFrom(item);

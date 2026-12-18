@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
-import { KernelRequestError, resultItemSummary, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput } from "./kernel";
+import { KernelRequestError, resultItemSummary, sourceThreadId, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput } from "./kernel";
 import { MemoryFiles } from "./memory";
 import { dropStoredOutgoing, readOutgoing, rememberOutgoing } from "./outbox";
 import { chatEnvelope, composeInstruction, parseAgentText, parseLegacyAgentText, parseRecentConversationContext, recentConversationContext, type AgentAction } from "./protocol";
@@ -97,20 +97,18 @@ export class PersonalAgent {
   }
 
   /**
-   * Interim notice for a sealed run that still has no kernel result.
-   * This is not recovered content. A later transcript is not a result.
-   * Follow-ups, which depend on the core and DSH contracts:
-   * a verified source-to-run mapping is projected once and never starts another run;
-   * independently triggered scheduled runs need their own persisted delivery
-   * subscription before offline recovery can show them here.
+   * Interim notice for a sealed run that still has no appended result.
+   * A changed terminal summary is not a new fact. Recovery is a later result
+   * item on this run, projected once, without startRun.
+   * Still open, and not implemented here: visible progress for a long run, and
+   * delivery of independently scheduled runs. Those need durable delivery facts.
+   * Their acceptance is offline delivery, restart, deduplication, stopping, and
+   * no notice when the run has nothing new.
    */
   private recoverEmptyResultNotices(): void {
     for (const run of this.store.runs()) {
-      if (run.role !== "front" || run.status !== "completed" || !run.applied || run.summary?.trim() || !run.bubble_id) continue;
-      const request = this.store.bubble(run.bubble_id);
-      if (!request) continue;
-      const label = request.body.length > 80 ? `${request.body.slice(0, 80)}…` : request.body;
-      this.system("text", `之前的任务「${label}」已结束，但没有收到可显示的结果。请到执行器的原会话中查看。`, null, `b-${run.run_id}-empty`);
+      if (!this.pendingEmptyRun(run)) continue;
+      this.showEmptyResult(run);
     }
   }
 
@@ -678,8 +676,9 @@ export class PersonalAgent {
   }
 
   /**
-   * Project a result the kernel attached to this sealed run. Transcript text
-   * is not that result, and this never calls startRun.
+   * Project a result item appended after this run was sealed. The terminal
+   * summary is not read again: changing it is not an append-only fact.
+   * This never calls startRun.
    */
   private async reconcileSealedEmpty(run: RunRecord): Promise<void> {
     let snapshot: RunSnapshot;
@@ -690,21 +689,66 @@ export class PersonalAgent {
       throw error;
     }
     if (snapshot.status !== "completed") return;
-    const before = run.summary ?? "";
+    this.rememberSource(run.run_id, snapshot.source_thread_id);
     const caughtUp = await this.pullItems(run);
     const latest = this.store.runs().find((item) => item.run_id === run.run_id) ?? run;
-    const summary = snapshot.summary?.trim() ? snapshot.summary : latest.summary ?? "";
-    if (!summary.trim()) return;
-    if (!snapshot.summary?.trim() && !caughtUp) return;
-    const cursor = before.trim() ? latest.apply_cursor : 0;
-    if (latest.summary !== summary || latest.apply_cursor !== cursor) {
-      this.store.updateRun(run.run_id, { summary, apply_cursor: cursor });
+    const summary = latest.summary ?? "";
+    if (!summary.trim() || !caughtUp) {
+      this.showEmptyResult(latest);
+      return;
     }
+    if (latest.apply_cursor !== 0) this.store.updateRun(run.run_id, { apply_cursor: 0 });
     const refreshed = this.store.runs().find((item) => item.run_id === run.run_id) ?? latest;
     await this.applyText(refreshed, summary);
     const visible = parseAgentText(summary).some((action) =>
       action.type === "say" || action.type === "ask" || action.type === "send" || action.type === "task");
-    if (visible) this.store.deleteBubble(`b-${run.run_id}-empty`);
+    if (visible) this.clearEmptyResult(run.run_id);
+  }
+
+  private pendingEmptyRun(run: RunRecord): boolean {
+    return run.role === "front" && run.status === "completed" && run.applied === 1 && !run.summary?.trim() && !!run.bubble_id;
+  }
+
+  private showEmptyResult(run: RunRecord): void {
+    const request = run.bubble_id ? this.store.bubble(run.bubble_id) : null;
+    if (!request) return;
+    const label = request.body.length > 80 ? `${request.body.slice(0, 80)}…` : request.body;
+    const thread = run.source_thread_id?.trim() || "";
+    const body = thread
+      ? `之前的任务「${label}」已结束，但没有收到可显示的结果。原会话是 ${thread}。结果仍未恢复，不会重新执行。`
+      : `之前的任务「${label}」已结束，但没有收到可显示的结果。运行 ${run.run_id} 还没有可打开的原会话。结果仍未恢复，不会重新执行。`;
+    const bubbleId = `b-${run.run_id}-empty`;
+    const bubble = this.system("card", body, null, bubbleId);
+    if (bubble.body !== body) this.store.updateBubble(bubble.id, { body });
+    const cardId = `card-${run.run_id}-empty`;
+    const payload = JSON.stringify({ thread_id: thread || null, run_id: run.run_id });
+    if (!this.store.card(cardId)) {
+      this.store.insertCard({
+        id: cardId,
+        bubble_id: bubble.id,
+        type: "source",
+        status: "open",
+        run_id: run.run_id,
+        question_id: null,
+        client_request_id: null,
+        payload,
+      });
+      return;
+    }
+    this.store.updateCard(cardId, { payload });
+  }
+
+  private clearEmptyResult(runId: string): void {
+    this.store.deleteCard(`card-${runId}-empty`);
+    this.store.deleteBubble(`b-${runId}-empty`);
+  }
+
+  private rememberSource(runId: string, threadId: string | undefined): void {
+    const thread = threadId?.trim();
+    if (!thread) return;
+    const current = this.store.runs().find((run) => run.run_id === runId);
+    if (!current || current.source_thread_id === thread) return;
+    this.store.updateRun(runId, { source_thread_id: thread });
   }
 
   /** A stopped task keeps the run record and drops every late product action. */
@@ -732,7 +776,9 @@ export class PersonalAgent {
     const latest = this.store.runs().find((run) => run.run_id === local.run_id) ?? local;
     const summary = snapshot.summary?.trim() ? snapshot.summary : latest.summary ?? "";
     if (!stopped && snapshot.status === "completed" && !summary.trim() && local.role === "front") {
-      this.system("text", "任务已结束，但没有收到可显示的结果。请到执行器的原会话中查看。", null, `b-${local.run_id}-empty`);
+      const current = this.store.runs().find((run) => run.run_id === local.run_id) ?? local;
+      this.rememberSource(local.run_id, snapshot.source_thread_id);
+      this.showEmptyResult(this.store.runs().find((run) => run.run_id === local.run_id) ?? current);
     }
     if (!stopped) await this.applyText(local, summary);
     const finished = this.store.runs().find((run) => run.run_id === local.run_id) ?? local;
@@ -975,6 +1021,7 @@ export class PersonalAgent {
       parser_version: 2,
       activity_seen: 0,
       summary: snapshot.summary ?? null,
+      source_thread_id: snapshot.source_thread_id ?? null,
       items_cursor: 0,
     });
   }
@@ -983,16 +1030,19 @@ export class PersonalAgent {
     const page = await this.step(() => this.kernel.listItems(run.run_id, run.items_cursor));
     if (page.items.length > 0 && page.cursor <= run.items_cursor) throw new Error("运行条目游标没有推进");
     const summary = [...page.items].reverse().map(resultItemSummary).find((item) => item);
+    const source = page.items.map(sourceThreadId).find((item) => item);
     const observed = page.items.some(transcriptShowsWork);
-    if (page.cursor !== run.items_cursor || (observed && !run.activity_seen) || (summary && !run.summary?.trim())) {
+    if (page.cursor !== run.items_cursor || (observed && !run.activity_seen) || (summary && !run.summary?.trim()) || (source && source !== run.source_thread_id)) {
       this.store.updateRun(run.run_id, {
         items_cursor: page.cursor,
         ...(summary && !run.summary?.trim() ? { summary } : {}),
+        ...(source && source !== run.source_thread_id ? { source_thread_id: source } : {}),
         ...(observed ? { activity_seen: 1 } : {}),
       });
       run.items_cursor = page.cursor;
       if (observed) run.activity_seen = 1;
       if (summary && !run.summary?.trim()) run.summary = summary;
+      if (source && source !== run.source_thread_id) run.source_thread_id = source;
     }
     const task = run.task_id ? this.store.tasks().find((item) => item.id === run.task_id) : undefined;
     if (task && task.status === "running") {

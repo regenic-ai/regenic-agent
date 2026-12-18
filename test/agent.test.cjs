@@ -318,7 +318,11 @@ describe("personal agent", () => {
     await agent.postMessage("帮我看看", "empty-result");
     kernel.complete(kernel.starts[0].returned.run_id, "");
     await agent.poll();
-    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body.includes("没有收到可显示的结果")).length, 1);
+    const notice = agent.snapshot().bubbles.find((bubble) => bubble.body.includes("没有收到可显示的结果"));
+    assert.equal(Boolean(notice), true);
+    assert.match(notice.body, /不会重新执行/);
+    assert.match(notice.body, /还没有可打开的原会话/);
+    assert.equal(agent.snapshot().cards.some((card) => card.type === "source" && card.payload.thread_id), false);
     agent.close();
     const restarted = new PersonalAgent({ dataDir, kernel });
     await restarted.start();
@@ -347,28 +351,51 @@ describe("personal agent", () => {
     assert.equal(kernel.starts.length, 1);
   });
 
-  it("projects a later kernel result for a sealed run once and does not rerun it", async () => {
+  it("projects an appended result once after restart and ignores a rewritten summary", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     await agent.postMessage("帮我看看", "late-result");
     const runId = kernel.starts[0].returned.run_id;
     kernel.complete(runId, "");
     await agent.poll();
-    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body.includes("没有收到可显示的结果")).length, 1);
+    kernel.runs.get(runId).summary = "SAY\n不该采用可变摘要";
     kernel.pushItem(runId, { seq: 1, kind: "transcript", body: { text: "不能当成结果的正文" } });
     await agent.poll();
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("不该采用可变摘要")), false);
     assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("不能当成结果的正文")), false);
-    assert.equal(kernel.starts.length, 1);
-    kernel.runs.get(runId).summary = "SAY\n补回的回答";
-    await agent.poll();
-    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body === "补回的回答").length, 1);
-    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("没有收到可显示的结果")), false);
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body.includes("没有收到可显示的结果")).length, 1);
     assert.equal(kernel.starts.length, 1);
     agent.close();
+    kernel.pushItem(runId, { seq: 2, kind: "result", body: { summary: "SAY\n补回的回答", source: { thread_id: "sess-9" } } });
     const restarted = new PersonalAgent({ dataDir, kernel });
     await restarted.start();
     assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body === "补回的回答").length, 1);
+    assert.equal(restarted.snapshot().bubbles.some((bubble) => bubble.body.includes("没有收到可显示的结果")), false);
     assert.equal(kernel.starts.length, 1);
     restarted.close();
+    const again = new PersonalAgent({ dataDir, kernel });
+    await again.start();
+    assert.equal(again.snapshot().bubbles.filter((bubble) => bubble.body === "补回的回答").length, 1);
+    assert.equal(kernel.starts.length, 1);
+    again.close();
+  });
+
+  it("keeps an unresolved empty result until the kernel names a session", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("帮我看看", "source-result");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.complete(runId, "");
+      await agent.poll();
+      assert.match(agent.snapshot().bubbles.find((bubble) => bubble.body.includes("没有收到可显示的结果")).body, new RegExp(runId));
+      kernel.runs.get(runId).source_thread_id = "sess-1";
+      await agent.poll();
+      const notice = agent.snapshot().bubbles.find((bubble) => bubble.body.includes("没有收到可显示的结果"));
+      assert.match(notice.body, /原会话是 sess-1/);
+      assert.match(notice.body, /不会重新执行/);
+      const card = agent.snapshot().cards.find((item) => item.type === "source");
+      assert.equal(card.payload.thread_id, "sess-1");
+      assert.equal(kernel.starts.length, 1);
+    } finally { agent.close(); }
   });
 
   it("does not start a new run when a finished task is opened again", async () => {
@@ -2422,6 +2449,7 @@ describe("kernel http client", () => {
         chain_id: "front-1",
         executor_id: "inst-http",
         status: "waiting_human",
+        source: { thread_id: "sess-http" },
         questions: [{
           question_id: "q_bbbbbbbbbbbbbbbbbbbbbbbb",
           prompt: {
@@ -2452,9 +2480,16 @@ describe("kernel http client", () => {
       assert.equal(run.questions[0].items[1].options.length, 0);
       assert.equal(run.questions[0].items[1].custom, true);
       assert.equal(run.questions[0].items[1].multi, false);
+      assert.equal(run.source_thread_id, "sess-http");
     } finally {
       server.close();
     }
+  });
+
+  it("renders an open action for a source card and not for an unresolved one", () => {
+    const html = agentPageHtml();
+    assert.match(html, /card\.type === "source"/);
+    assert.match(html, /打开原会话/);
   });
 
   it("posts recent conversation on the context field, not inside the task", async () => {

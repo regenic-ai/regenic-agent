@@ -789,6 +789,11 @@ export function agentPageHtml(): string {
           + escapeText(text) + "</button>"
         ).join(" ");
       }
+      if (card.type === "source") {
+        return card.payload && card.payload.thread_id
+          ? '<button class="quiet" data-act="thread" type="button">打开原会话</button>'
+          : "";
+      }
       const notice = card.payload && card.payload.notice
         ? '<div class="note">' + escapeText(card.payload.notice) + "</div>"
         : "";
