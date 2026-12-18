@@ -1055,12 +1055,22 @@ describe("personal agent", () => {
     assert.equal(snapshot.bubbles.filter((bubble) => bubble.body === "第一件" && bubble.role !== "user").length, 0);
     const order = snapshot.bubbles.map((bubble) => bubble.id);
     assert.ok(order.indexOf(first.id) < order.indexOf("b-act-evt-own"));
-    assert.ok(order.indexOf("b-act-evt-own") < order.indexOf("b-act-evt-out"));
-    assert.ok(order.indexOf("b-act-evt-out") < order.indexOf(second.id));
+    assert.ok(order.indexOf("b-act-evt-own") < order.indexOf(second.id));
+    const outside = snapshot.bubbles.find((bubble) => bubble.id === "b-act-evt-out");
+    assert.equal(outside.projection.association, "unbound");
+    assert.equal(outside.projection.source_thread_id, "sess-shared");
+    assert.equal(outside.projection.entry_kind, "activity");
+    assert.equal(outside.created_at.startsWith(first.created_at), false);
+    assert.equal(other.projection.association, "unbound");
+    assert.equal(other.projection.delivery, "unverified");
+    assert.equal(owned.projection.association, "bound");
+    assert.equal(owned.projection.entry_kind, "message");
     assert.equal(snapshot.bubbles.some((bubble) => bubble.body.includes("不该当标题")), false);
     assert.equal(snapshot.bubbles.find((bubble) => bubble.id === second.id).turn_state, "running");
     assert.equal(snapshot.cards.some((card) => card.payload.output === "unresolved"), true);
     assert.equal(snapshot.sessions.some((item) => item.bubble_id === first.id && item.thread_id === "sess-shared"), true);
+    assert.equal(snapshot.sessions.some((item) => item.bubble_id === "b-act-evt-out" && item.thread_id === "sess-shared"), true);
+    assert.equal(snapshot.sessions.some((item) => item.bubble_id === "b-src-evt-other-msg" && item.thread_id === "sess-shared"), true);
     assert.equal(kernel.starts.length, 2);
     await agent.poll();
     assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.id === "b-src-evt-owned-msg").length, 1);
@@ -1168,6 +1178,106 @@ describe("personal agent", () => {
     assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "late-bind").turn_state, "running");
     assert.equal(kernel.starts.length, 1);
     agent.close();
+  });
+
+  it("reconciles one answer from a result link in either order and leaves an identical line alone", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.postMessage("第一件", "link-a");
+    const first = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "link-a");
+    const runA = kernel.starts[0].returned.run_id;
+    kernel.pushItem(runA, { seq: 1, kind: "source", body: { thread_id: "sess-link", output: "unresolved" } });
+    kernel.complete(runA, "");
+    await agent.poll();
+    await agent.postMessage("第二件", "link-b");
+    const second = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "link-b");
+    const runB = kernel.starts[1].returned.run_id;
+    kernel.pushItem(runB, { seq: 1, kind: "source", body: { thread_id: "sess-link", output: "unresolved" } });
+    kernel.pushThreadEvent("sess-link", {
+      record_class: "utterance",
+      purpose: "message",
+      kind: "assistant",
+      direction: "inbound",
+      body_text: "同一句",
+      event: { id: "evt-linked", ingested_at: "2026-12-18T03:30:00.000Z", occurred_at: "2026-12-18T03:30:00.000Z" },
+    });
+    kernel.pushThreadEvent("sess-link", {
+      record_class: "utterance",
+      purpose: "message",
+      kind: "assistant",
+      direction: "inbound",
+      body_text: "同一句",
+      event: { id: "evt-same-text", ingested_at: "2026-12-18T03:31:00.000Z", occurred_at: "2026-12-18T03:31:00.000Z" },
+    });
+    await agent.poll();
+    const loose = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-linked");
+    assert.equal(loose.kind, "source");
+    assert.equal(loose.projection.association, "unbound");
+    assert.equal(loose.created_at.startsWith(first.created_at), false);
+    assert.equal(loose.created_at.startsWith(second.created_at), false);
+    kernel.runs.get(runA).summary = "";
+    kernel.pushItem(runA, {
+      seq: 2,
+      kind: "result",
+      body: { summary: "SAY\n同一句", evidence_event_ids: ["evt-linked", "evt-linked"] },
+    });
+    await agent.poll();
+    const shown = agent.snapshot().bubbles.filter((bubble) => bubble.body === "同一句");
+    assert.equal(shown.length, 2);
+    const answer = shown.find((bubble) => bubble.id === "b-src-evt-linked");
+    const twin = shown.find((bubble) => bubble.id === "b-src-evt-same-text");
+    assert.equal(answer.kind, "text");
+    assert.equal(answer.role, "agent");
+    assert.equal(answer.projection.association, "bound");
+    assert.equal(answer.projection.delivery, "shown");
+    assert.equal(answer.created_at.startsWith(first.created_at), true);
+    assert.equal(answer.created_at.startsWith(second.created_at), false);
+    assert.equal(twin.kind, "source");
+    assert.equal(twin.projection.association, "unbound");
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.id === `b-${runA}-0`), false);
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("没有收到可显示的结果")), false);
+    assert.equal(kernel.starts.length, 2);
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body === "同一句").length, 2);
+    agent.close();
+
+    const restarted = new PersonalAgent({ dataDir, kernel });
+    await restarted.start();
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.id === "b-src-evt-linked" && bubble.kind === "text").length, 1);
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.id === "b-src-evt-same-text" && bubble.kind === "source").length, 1);
+    assert.equal(kernel.starts.length, 2);
+    restarted.close();
+
+    const { agent: later, kernel: laterKernel } = await openAgent();
+    await later.postMessage("先出结果", "link-first");
+    const user = later.snapshot().bubbles.find((bubble) => bubble.client_id === "link-first");
+    const run = laterKernel.starts[0].returned.run_id;
+    laterKernel.pushItem(run, { seq: 1, kind: "source", body: { thread_id: "sess-first", output: "unresolved" } });
+    laterKernel.pushItem(run, {
+      seq: 2,
+      kind: "result",
+      body: { summary: "SAY\n先到的回答", evidence_event_ids: ["evt-early"] },
+    });
+    laterKernel.complete(run, "");
+    await later.poll();
+    laterKernel.runs.get(run).summary = "";
+    await later.poll();
+    const early = later.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-early");
+    assert.equal(early.kind, "text");
+    assert.equal(early.body, "先到的回答");
+    assert.equal(early.created_at.startsWith(user.created_at), true);
+    laterKernel.pushThreadEvent("sess-first", {
+      record_class: "utterance",
+      purpose: "message",
+      kind: "assistant",
+      direction: "inbound",
+      body_text: "先到的回答",
+      event: { id: "evt-early", ingested_at: "2026-12-18T03:40:00.000Z", occurred_at: "2026-12-18T03:40:00.000Z" },
+    });
+    await later.poll();
+    assert.equal(later.snapshot().bubbles.filter((bubble) => bubble.body === "先到的回答").length, 1);
+    assert.equal(later.snapshot().bubbles.some((bubble) => bubble.body.includes("没有收到可显示的结果")), false);
+    assert.equal(laterKernel.starts.length, 1);
+    later.close();
   });
 
   it("keeps an unresolved empty result until the kernel names a session", async () => {
@@ -3298,7 +3408,11 @@ describe("kernel http client", () => {
     assert.match(html, /bubble\.kind === "activity"/);
     assert.match(html, /class="activity-fact"/);
     assert.match(html, /<details><summary>/);
-    assert.match(html, /bubble\.kind === "source"/);
+    assert.match(html, /item\.kind === "source"/);
+    assert.match(html, /projection\.association === "unbound"/);
+    assert.match(html, /projection\.source_thread_id/);
+    assert.match(html, /source-section/);
+    assert.match(html, /data-association/);
     assert.match(html, /class="source-trail/);
     assert.match(html, /未归属到某一轮/);
     assert.match(html, /来源会话 · /);

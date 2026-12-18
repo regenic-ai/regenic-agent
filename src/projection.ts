@@ -1,0 +1,68 @@
+/**
+ * Maps a kernel fact to one conversation entry.
+ * Transport and cursors stay in the kernel client.
+ * The same source id is the same entry, whichever fact arrives first.
+ * Identical text is not an id.
+ */
+
+/** Conversation id for one saved source message. */
+export function sourceMessageId(eventId: string): string {
+  return `b-src-${eventId}`;
+}
+
+/** Conversation id for one saved activity fact. */
+export function activityFactId(eventId: string): string {
+  return `b-act-${eventId}`;
+}
+
+/**
+ * Entry shared by a verified result and the source events it cites.
+ * `evidence_event_ids` is the core's link. The first id is the entry.
+ */
+export function linkedMessageId(evidenceIds: readonly string[]): string | null {
+  const id = evidenceIds.map((item) => item.trim()).find((item) => item.length > 0);
+  return id ? sourceMessageId(id) : null;
+}
+
+export interface EntryProjection {
+  source_thread_id: string | null;
+  association: "bound" | "unbound";
+  entry_kind: "message" | "activity";
+  delivery: "shown" | "unverified";
+}
+
+/** Typed fields for one stored source entry. Ordinary chat bubbles have none. */
+export function projectEntry(input: {
+  id: string;
+  kind: string;
+  body: string;
+  threadId: string | null;
+  verified: boolean;
+}): EntryProjection | undefined {
+  if (input.kind === "source") {
+    return {
+      source_thread_id: input.threadId,
+      association: "unbound",
+      entry_kind: "message",
+      delivery: "unverified",
+    };
+  }
+  if (input.kind === "activity") {
+    const bound = input.verified || !input.body.startsWith("来源会话 · ");
+    return {
+      source_thread_id: input.threadId,
+      association: bound ? "bound" : "unbound",
+      entry_kind: "activity",
+      delivery: bound ? "shown" : "unverified",
+    };
+  }
+  if (input.kind === "text" && input.id.startsWith("b-src-")) {
+    return {
+      source_thread_id: input.threadId,
+      association: "bound",
+      entry_kind: "message",
+      delivery: "shown",
+    };
+  }
+  return undefined;
+}

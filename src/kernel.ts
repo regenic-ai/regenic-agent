@@ -97,6 +97,22 @@ export function resultItemSummary(item: RunItemView): string | undefined {
 }
 
 /**
+ * Source events a verified result cites.
+ * An ambiguous result has no link. Text is not a link.
+ */
+export function resultEvidenceIds(item: RunItemView): string[] {
+  if (item.kind !== "result" || item.body.identity === "ambiguous") return [];
+  if (!Array.isArray(item.body.evidence_event_ids)) return [];
+  const ids: string[] = [];
+  for (const value of item.body.evidence_event_ids) {
+    if (typeof value !== "string") continue;
+    const id = value.trim();
+    if (id) ids.push(id);
+  }
+  return ids;
+}
+
+/**
  * The kernel's own fact that this run's output is not proven yet.
  * Transcript text and a result summary are not this fact.
  */

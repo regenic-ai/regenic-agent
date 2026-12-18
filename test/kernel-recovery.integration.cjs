@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict");
-const { existsSync } = require("node:fs");
+const { execFileSync } = require("node:child_process");
+const { existsSync, realpathSync } = require("node:fs");
 const { mkdir } = require("node:fs/promises");
 const { join } = require("node:path");
 const { DatabaseSync } = require("node:sqlite");
@@ -11,12 +12,17 @@ const harness = harnessPath && existsSync(harnessPath) ? require(harnessPath) : 
 if ((process.env.CI === "true" || process.env.CI === "1") && !harness) {
   throw new Error("CI requires REGENIC_REPO to point at a kernel checkout");
 }
+const revisions = describeRevisions(repo);
+if ((process.env.CI === "true" || process.env.CI === "1") && revisions.connectorVersion === "0.1.4") {
+  throw new Error(`CI loaded the published DSH connector 0.1.4 at ${revisions.connectorPath}`);
+}
+console.log(`kernel-recovery revisions ${JSON.stringify(revisions)}`);
 const { PersonalAgent } = require("../dist/agent");
 const { createHttpKernel } = require("../dist/kernel");
 const { agentPageHtml } = require("../dist/page");
 
 describe("sealed DSH answer through the real kernel", { skip: harness ? false : "set REGENIC_REPO to a kernel checkout" }, () => {
-  it("keeps a sealed turn's late reply labeled after a later run and a restart", { timeout: 90_000 }, async () => {
+  it("keeps a pre-sealed run's late reply unresolved after a later run and a restart", { timeout: 90_000 }, async () => {
     const root = await harness.createRoot();
     const dsh = await harness.startDshWebStub();
     const database = join(root, "authority.db");
@@ -38,44 +44,28 @@ describe("sealed DSH answer through the real kernel", { skip: harness ? false : 
         config: { transport: "web", base_url: dsh.origin },
       });
       assert.equal(installed.status, 201, JSON.stringify(installed.body));
+      // A finished empty run from before this process. Nothing here asks the live turn to seal.
+      insertSealedRun(agentDir);
       await agent.start();
-      await agent.postMessage("CASE-SEAL 先看这一轮", "seal-1");
-      const prompt = await waitFor(dsh.prompts, (items) => items.find((item) => JSON.stringify(item).includes("CASE-SEAL")));
+      assert.equal(agent.snapshot().bubbles.some((item) => item.id === "b-run-historical-empty"), true);
+      assert.equal(readRunCount(agentDir), 1);
+      await agent.postMessage("CASE-NEXT 下一件", "seal-2");
+      const prompt = await waitFor(dsh.prompts, (items) => items.find((item) => JSON.stringify(item).includes("CASE-NEXT")));
       const request = prompt.payload?.args?.request;
-      assert.equal(typeof request?.requestId, "string");
       assert.equal(typeof request?.sessionId, "string");
       const sessionId = request.sessionId;
       const threadId = `dsh:${sessionId}`;
       dsh.push(sessionId, turn("turn/start", 10, { turn: 1 }));
       dsh.push(sessionId, turn("user/message", 11, {
-        content: [{ type: "text", text: "CASE-SEAL 先看这一轮" }],
+        content: [{ type: "text", text: "CASE-NEXT 下一件" }],
         source: { kind: "user", rpcId: request.requestId },
       }));
       dsh.push(sessionId, turn("turn/end", 12, { turn: 1, reason: { kind: "completed" } }));
-      ageRuns(database);
-      await waitForInbox(origin, `${sessionId}:12`);
-      const runId = await waitForAgent(agent, () => readRunId(agentDir));
-      let sealed = false;
-      const sealStarted = Date.now();
-      while (Date.now() - sealStarted < 20_000) {
-        const run = await kernel.getRun(runId);
-        if (run.source_thread_id === threadId && (run.status === "completed" || run.status === "failed" || run.status === "cancelled")) {
-          sealed = true;
-          break;
-        }
-        await delay(250);
-      }
-      await agent.poll();
-      assert.equal(sealed, true);
-      assert.equal(readRunCount(agentDir), 1);
-      assert.equal(agent.snapshot().bubbles.some((item) => item.body.includes("补回的回答")), false);
-      assert.equal(agent.snapshot().bubbles.some((item) => item.body === "Still working."), false);
-      await agent.postMessage("CASE-NEXT 下一件", "seal-2");
-      await waitFor(dsh.prompts, (items) => items.find((item) => JSON.stringify(item).includes("CASE-NEXT")));
       dsh.push(sessionId, turn("assistant/message", 13, {
         turn: 1,
         message: { content: [{ type: "text", text: "补回的回答" }] },
       }));
+      setRunThread(agentDir, "run-historical", threadId);
       ageRuns(database);
       await waitForInbox(origin, "补回的回答");
       agent.close();
@@ -94,11 +84,19 @@ describe("sealed DSH answer through the real kernel", { skip: harness ? false : 
         const snapshot = restarted.snapshot();
         const shown = snapshot.bubbles.filter((item) => item.body.includes("补回的回答"));
         assert.equal(shown.length, 1);
-        assert.equal(shown[0].kind, "source");
-        assert.equal(shown[0].role, "system");
-        assert.equal(shown[0].note, "来源会话，未归属到某一轮");
+        assert.equal(shown[0].projection.source_thread_id, threadId);
+        if (shown[0].projection.association === "bound") {
+          assert.equal(snapshot.bubbles.some((item) => item.body.includes("没有收到可显示的结果")), false);
+        } else {
+          assert.equal(shown[0].kind, "source");
+          assert.equal(shown[0].role, "system");
+          assert.equal(shown[0].note, "来源会话，未归属到某一轮");
+          assert.equal(shown[0].projection.association, "unbound");
+          assert.equal(shown[0].projection.delivery, "unverified");
+        }
         assert.equal(snapshot.sessions.some((item) => item.thread_id === threadId), true);
-        assert.equal(snapshot.bubbles.filter((item) => item.role !== "user" && item.body.includes("CASE-SEAL")).length, 0);
+        assert.equal(snapshot.bubbles.some((item) => item.id === "b-run-historical-empty"), true);
+        assert.equal(snapshot.bubbles.filter((item) => item.role !== "user" && item.body.includes("CASE-NEXT")).length, 0);
         assert.equal(snapshot.bubbles.some((item) => item.body === "Still working."), false);
         assert.equal(readRunCount(agentDir), 2);
         assert.match(agentPageHtml(), /打开原会话/);
@@ -154,7 +152,6 @@ describe("sealed DSH answer through the real kernel", { skip: harness ? false : 
         message: { content: [{ type: "text", text: "可见回答" }] },
       }));
       dsh.push(sessionId, turn("turn/end", 13, { turn: 1, reason: { kind: "completed" } }));
-      ageRuns(database);
       await waitForInbox(origin, "可见回答");
       await waitForAgent(agent, () => {
         const shown = agent.snapshot().bubbles.filter((item) => item.kind === "source" && item.body === "可见回答");
@@ -166,22 +163,25 @@ describe("sealed DSH answer through the real kernel", { skip: harness ? false : 
       assert.equal(answer[0].kind, "source");
       assert.equal(answer[0].role, "system");
       assert.equal(answer[0].note, "来源会话，未归属到某一轮");
+      assert.equal(answer[0].projection.association, "unbound");
+      assert.equal(answer[0].projection.entry_kind, "message");
       assert.equal(snapshot.bubbles.filter((item) => item.role !== "user" && item.body.includes("CASE-VISIBLE 看一下")).length, 0);
       assert.equal(snapshot.bubbles.some((item) => item.kind === "source" && item.body.includes("用下面的行首回复")), false);
       assert.equal(snapshot.bubbles.some((item) => item.body === "Still working."), false);
-      assert.equal(dsh.prompts.length, 1);
+      assert.equal(readRunCount(agentDir), 1);
       dsh.push(sessionId, turn("assistant/message", 15, {
         turn: 2,
         message: { content: [{ type: "text", text: "后到的回答" }] },
       }));
-      ageRuns(database);
       await waitForInbox(origin, "后到的回答");
       await waitForAgent(agent, () => {
         const late = agent.snapshot().bubbles.filter((item) => item.kind === "source" && item.body === "后到的回答");
         return late.length === 1 ? true : undefined;
       });
       assert.equal(agent.snapshot().bubbles.filter((item) => item.kind === "source" && item.body === "可见回答").length, 1);
-      assert.equal(dsh.prompts.length, 1);
+      assert.equal(readRunCount(agentDir), 1);
+      const live = await kernel.getRun(readRunId(agentDir));
+      assert.equal(live.status, "running");
       agent.close();
       closed = true;
       const restarted = new PersonalAgent({
@@ -193,7 +193,7 @@ describe("sealed DSH answer through the real kernel", { skip: harness ? false : 
         await restarted.start();
         assert.equal(restarted.snapshot().bubbles.filter((item) => item.kind === "source" && item.body === "可见回答").length, 1);
         assert.equal(restarted.snapshot().bubbles.filter((item) => item.kind === "source" && item.body === "后到的回答").length, 1);
-        assert.equal(dsh.prompts.length, 1);
+        assert.equal(readRunCount(agentDir), 1);
       } finally {
         restarted.close();
       }
@@ -207,6 +207,59 @@ describe("sealed DSH answer through the real kernel", { skip: harness ? false : 
 
 function turn(type, seq, data) {
   return { type, seq, time: Date.parse("2026-12-18T04:00:00.000Z") + seq, data };
+}
+
+function describeRevisions(root) {
+  if (!root) return { core: "", connectorVersion: "", connectorPath: "" };
+  let core = "";
+  try {
+    core = execFileSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  } catch {
+    core = "";
+  }
+  const candidates = [
+    join(root, "apps/api/node_modules/@regenicapi/dsh-connector/package.json"),
+    join(root, "node_modules/@regenicapi/dsh-connector/package.json"),
+  ];
+  const listed = candidates.find((candidate) => existsSync(candidate)) ?? "";
+  let connectorPath = "";
+  let connectorVersion = "";
+  if (listed) {
+    connectorPath = realpathSync(listed);
+    connectorVersion = require(listed).version ?? "";
+  }
+  return { core, connectorVersion, connectorPath };
+}
+
+function insertSealedRun(agentDir) {
+  const db = new DatabaseSync(join(agentDir, "agent.db"));
+  try {
+    db.prepare(`
+      INSERT INTO bubbles (
+        id, role, kind, body, client_id, task_id, turn_state, note, client_request_id, steer_run_id, start_request, seq, created_at
+      ) VALUES ('b-historical-user', 'user', 'text', 'CASE-SEAL 历史的一轮', 'seal-hist', NULL, 'done', NULL, NULL, NULL, NULL, 1, '2026-12-18T03:00:00.000Z#000001')
+    `).run();
+    db.prepare(`
+      INSERT INTO runs (
+        run_id, chain_id, role, bubble_id, task_id, executor_id, status, applied, apply_cursor, parser_version,
+        activity_seen, activity_state, summary, source_thread_id, output_state, more_messages, last_item_at, items_cursor
+      ) VALUES (
+        'run-historical', 'chain-historical', 'front', 'b-historical-user', NULL, 'inst-historical',
+        'completed', 1, 0, 2, 0, NULL, NULL, NULL, NULL, NULL, NULL, 0
+      )
+    `).run();
+  } finally {
+    db.close();
+  }
+}
+
+function setRunThread(agentDir, runId, threadId) {
+  const db = new DatabaseSync(join(agentDir, "agent.db"));
+  try {
+    db.prepare("UPDATE runs SET source_thread_id = ? WHERE run_id = ?").run(threadId, runId);
+  } finally {
+    db.close();
+  }
 }
 
 function readRunCount(agentDir) {

@@ -24,7 +24,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: regenic-ai/regenic
+          ref: fix/dsh-prompt-turn-binding
           path: regenic
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: regenic-ai/dsh-connector
+          ref: fix/dsh-prompt-turn-identity
+          path: dsh-connector
           persist-credentials: false
       - uses: pnpm/action-setup@v4
         with:
@@ -34,9 +41,43 @@ jobs:
           node-version: "22.14.0"
           cache: pnpm
           cache-dependency-path: regenic/pnpm-lock.yaml
-      - name: Build the kernel
+      - name: Build the kernel packages the connector compiles against
         working-directory: regenic
-        run: pnpm install --frozen-lockfile && pnpm --filter @regenic/api... build
+        run: pnpm install --frozen-lockfile && pnpm --filter @regenic/connector-contract... build
+      - name: Build the connector under test
+        working-directory: dsh-connector
+        env:
+          REGENIC_ROOT: ${{ github.workspace }}/regenic
+        run: pnpm install && pnpm build
+      - name: Build the kernel against that connector
+        working-directory: regenic
+        run: |
+          node --input-type=module -e '
+            import { readFileSync, writeFileSync } from "node:fs";
+            const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+            pkg.pnpm ??= {};
+            pkg.pnpm.overrides ??= {};
+            pkg.pnpm.overrides["@regenicapi/dsh-connector"] = "file:../dsh-connector";
+            writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+          '
+          pnpm install
+          pnpm --filter @regenic/api... build
+      - name: Print the resolved revisions
+        run: |
+          echo "core $(git -C regenic rev-parse HEAD)"
+          echo "connector $(git -C dsh-connector rev-parse HEAD)"
+          node --input-type=module -e '
+            import { createRequire } from "node:module";
+            import { realpathSync } from "node:fs";
+            const require = createRequire(process.cwd() + "/regenic/apps/api/package.json");
+            const file = require.resolve("@regenicapi/dsh-connector/package.json");
+            const pkg = require(file);
+            console.log("resolved", pkg.version, realpathSync(file));
+            if (pkg.version === "0.1.4") {
+              console.error("resolved the published connector instead of the checkout");
+              process.exit(1);
+            }
+          '
       - name: Install the assistant
         run: npm install
       - name: Run the cross-repository recovery test

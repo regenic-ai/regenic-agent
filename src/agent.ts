@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
-import { activityFactLabel, KernelRequestError, resultItemSummary, sourceClaim, sourceOutputUnresolved, sourceRequestId, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput, type ThreadActivityFact, type ThreadSourceMessage } from "./kernel";
+import { activityFactLabel, KernelRequestError, resultEvidenceIds, resultItemSummary, sourceClaim, sourceOutputUnresolved, sourceRequestId, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput, type ThreadActivityFact, type ThreadSourceMessage } from "./kernel";
+import { activityFactId, linkedMessageId, projectEntry, sourceMessageId, type EntryProjection } from "./projection";
 import { MemoryFiles } from "./memory";
 import { dropStoredOutgoing, readOutgoing, rememberOutgoing } from "./outbox";
 import { chatEnvelope, composeInstruction, parseAgentText, parseLegacyAgentText, parseRecentConversationContext, recentConversationContext, type AgentAction } from "./protocol";
@@ -42,7 +43,7 @@ export class AgentError extends Error {
 export interface AgentSnapshot {
   executor_id: string | null;
   executors: ExecutorChoice[];
-  bubbles: BubbleRecord[];
+  bubbles: Array<BubbleRecord & { projection?: EntryProjection }>;
   activities: Array<{
     bubble_id: string;
     state: "pending" | "working" | "waiting" | "unresolved" | "ended" | "failed";
@@ -372,10 +373,18 @@ export class PersonalAgent {
       if (run.role !== "front" || !run.bubble_id || !threadId) return [];
       return [{ bubble_id: run.bubble_id, thread_id: threadId }];
     });
+    for (const bubble of this.store.bubbles()) {
+      if (sessions.some((item) => item.bubble_id === bubble.id)) continue;
+      const threadId = this.factThreadId(bubble.id);
+      if (threadId) sessions.push({ bubble_id: bubble.id, thread_id: threadId });
+    }
     return {
       executor_id: this.store.meta("executor_id"),
       executors: this.executors,
-      bubbles: orderBubbles(this.store.bubbles()),
+      bubbles: orderBubbles(this.store.bubbles()).map((bubble) => {
+        const projection = this.entryProjection(bubble);
+        return projection ? { ...bubble, projection } : bubble;
+      }),
       activities,
       sessions,
       tasks: this.store.tasks(),
@@ -516,7 +525,8 @@ export class PersonalAgent {
     if (label === "activity" && !fact.payload) return;
     const owned = Boolean(fact.request_id && known.has(fact.request_id));
     const body = owned ? label : `来源会话 · ${label}`;
-    const id = `b-act-${fact.id}`;
+    const id = activityFactId(fact.id);
+    if (owned) this.store.setMeta(`fact_verified:${id}`, "1");
     this.rememberFact(id, threadId, fact.request_id, fact.occurred_at);
     const existing = this.store.bubble(id);
     const at = this.factAt(threadId, owned ? fact.request_id : undefined, fact.occurred_at, fact.id)
@@ -547,14 +557,16 @@ export class PersonalAgent {
 
   private showSourceMessage(threadId: string, message: ThreadSourceMessage, known: Set<string>): void {
     if (!message.id || !message.text.trim()) return;
-    const id = `b-src-${message.id}`;
+    const id = this.store.meta(`evidence_alias:${message.id}`) || sourceMessageId(message.id);
     const associated = message.speaker === "assistant" && Boolean(message.request_id && known.has(message.request_id));
     this.rememberFact(id, threadId, message.request_id, message.occurred_at, message.speaker);
+    if (this.store.meta(`fact_verified:${id}`) === "1") return;
     const existing = this.store.bubble(id);
     const at = this.factAt(threadId, associated ? message.request_id : undefined, message.occurred_at, message.id)
       ?? existing?.created_at
       ?? this.stamp();
     if (associated) {
+      this.store.setMeta(`fact_verified:${id}`, "1");
       if (existing) {
         if (existing.body !== message.text || existing.note !== null || existing.created_at !== at || existing.kind !== "text" || existing.role !== "agent") {
           this.store.updateBubble(id, { body: message.text, note: null, created_at: at, kind: "text", role: "agent" });
@@ -603,13 +615,14 @@ export class PersonalAgent {
   }
 
   /**
-   * Sit a fact just after the message it belongs to.
-   * The link is the run's source session, or a copied request id.
+   * Sit a verified fact just after the message whose request id it copied.
+   * An unbound fact has no anchor. A shared source session is not one:
+   * that would place a late reply under an unrelated question.
    * The event time only orders facts within that message.
    * Without that message yet, keep the previous place instead of inventing a new one.
    */
-  private factAt(threadId: string, requestId: string | undefined, occurredAt: string | undefined, eventId: string): string | null {
-    const anchor = (requestId ? this.bubbleForRequest(requestId) : null) ?? this.bubbleForThread(threadId);
+  private factAt(_threadId: string, requestId: string | undefined, occurredAt: string | undefined, eventId: string): string | null {
+    const anchor = requestId ? this.bubbleForRequest(requestId) : null;
     const when = occurredAt && Number.isFinite(Date.parse(occurredAt)) ? occurredAt : "";
     return anchor ? `${anchor.created_at}/${when}/${eventId}` : null;
   }
@@ -651,32 +664,123 @@ export class PersonalAgent {
       } catch {
         continue;
       }
-      const threadId = typeof bound.threadId === "string" ? bound.threadId : "";
       const requestId = typeof bound.requestId === "string" && bound.requestId ? bound.requestId : undefined;
       const occurredAt = typeof bound.occurredAt === "string" && bound.occurredAt ? bound.occurredAt : undefined;
       const speaker = typeof bound.speaker === "string" ? bound.speaker : "";
       const owned = Boolean(requestId && known.has(requestId));
-      const anchor = (owned && requestId ? this.bubbleForRequest(requestId) : null) ?? this.bubbleForThread(threadId);
-      if (!anchor) continue;
+      const anchor = owned && requestId ? this.bubbleForRequest(requestId) : null;
       const when = occurredAt && Number.isFinite(Date.parse(occurredAt)) ? occurredAt : "";
-      const at = `${anchor.created_at}/${when}/${eventId}`;
+      const at = anchor ? `${anchor.created_at}/${when}/${eventId}` : bubble.created_at;
       if (bubble.id.startsWith("b-act-")) {
         const bare = bubble.body.replace(/^来源会话 · /, "");
         const body = owned ? bare : `来源会话 · ${bare}`;
+        if (owned) this.store.setMeta(`fact_verified:${bubble.id}`, "1");
         if (bubble.body !== body || bubble.created_at !== at) this.store.updateBubble(bubble.id, { body, created_at: at });
         continue;
       }
       if (speaker !== "assistant" || !owned) continue;
+      this.store.setMeta(`fact_verified:${bubble.id}`, "1");
       if (bubble.kind !== "text" || bubble.role !== "agent" || bubble.note !== null || bubble.created_at !== at) {
         this.store.updateBubble(bubble.id, { kind: "text", role: "agent", note: null, created_at: at });
       }
     }
   }
 
-  private bubbleForThread(threadId: string): BubbleRecord | null {
-    const run = this.store.runs().find((item) =>
-      item.role === "front" && item.source_thread_id === threadId && item.bubble_id);
-    return run?.bubble_id ? this.store.bubble(run.bubble_id) ?? null : null;
+  private factThreadId(id: string): string | null {
+    const raw = this.store.meta(`fact_bind:${id}`);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as { threadId?: unknown };
+      return typeof parsed.threadId === "string" && parsed.threadId ? parsed.threadId : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private entryProjection(bubble: BubbleRecord): EntryProjection | undefined {
+    const threadId = this.factThreadId(bubble.id);
+    return projectEntry({
+      id: bubble.id,
+      kind: bubble.kind,
+      body: bubble.body,
+      threadId,
+      verified: this.store.meta(`fact_verified:${bubble.id}`) === "1",
+    });
+  }
+
+  /** Canonical entry for this run's verified result. Absent when the result cites no event. */
+  private linkedEntryId(runId: string): string | null {
+    const raw = this.store.meta(`result_evidence:${runId}`);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      return Array.isArray(parsed)
+        ? linkedMessageId(parsed.filter((item): item is string => typeof item === "string"))
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Remember the core's message link. Every cited event aliases the first entry. */
+  private rememberEvidence(runId: string, ids: string[]): void {
+    const key = `result_evidence:${runId}`;
+    let previous: string[] = [];
+    try {
+      const parsed = JSON.parse(this.store.meta(key) || "[]") as unknown;
+      if (Array.isArray(parsed)) previous = parsed.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+    } catch {
+      previous = [];
+    }
+    const merged = [...previous];
+    for (const id of ids) {
+      const trimmed = id.trim();
+      if (!trimmed || merged.includes(trimmed)) continue;
+      merged.push(trimmed);
+    }
+    const primary = linkedMessageId(merged);
+    if (!primary) return;
+    const next = JSON.stringify(merged);
+    if (this.store.meta(key) !== next) this.store.setMeta(key, next);
+    for (const id of merged) {
+      if (this.store.meta(`evidence_alias:${id}`) !== primary) this.store.setMeta(`evidence_alias:${id}`, primary);
+    }
+  }
+
+  /**
+   * Show a verified result on the source entry it cites.
+   * A source row that arrived earlier is updated in place.
+   * This does not create a second bubble and does not start a run.
+   */
+  private adoptLinkedAnswer(run: RunRecord, id: string, body: string): void {
+    const threadId = run.source_thread_id?.trim() ?? "";
+    const requestId = this.store.meta(`prompt_request:${run.run_id}`) || undefined;
+    this.rememberFact(id, threadId, requestId, undefined, "assistant");
+    this.store.setMeta(`fact_verified:${id}`, "1");
+    const anchor = run.bubble_id ? this.store.bubble(run.bubble_id) : null;
+    const existing = this.store.bubble(id);
+    const at = anchor ? `${anchor.created_at}//${id}` : existing?.created_at ?? this.stamp();
+    if (existing) {
+      if (existing.body !== body || existing.kind !== "text" || existing.role !== "agent" || existing.note !== null || existing.created_at !== at) {
+        this.store.updateBubble(id, { body, kind: "text", role: "agent", note: null, created_at: at });
+      }
+      return;
+    }
+    this.store.insertBubble({
+      id,
+      role: "agent",
+      kind: "text",
+      body,
+      client_id: null,
+      task_id: null,
+      turn_state: "done",
+      note: null,
+      client_request_id: null,
+      steer_run_id: null,
+      start_request: null,
+      seq: null,
+      created_at: at,
+    });
   }
 
   private bubbleForRequest(requestId: string): BubbleRecord | null {
@@ -1316,8 +1420,11 @@ export class PersonalAgent {
         ? this.store.bubbles().find((item) => item.id === task.origin_bubble_id)
         : undefined;
       const body = origin ? `${action.text}\n\n关于「${origin.body}」` : action.text;
+      const linked = index === 0 ? this.linkedEntryId(run.run_id) : null;
       this.store.transaction(() => {
-        this.system("text", body, task?.id ?? null, `b-${stepId}`);
+        if (linked) this.adoptLinkedAnswer(run, linked, body);
+        else this.system("text", body, task?.id ?? null, `b-${stepId}`);
+        if (linked) this.clearEmptyResult(run.run_id);
         this.advance(run.run_id, index);
       });
       return;
@@ -1497,6 +1604,8 @@ export class PersonalAgent {
       const summary = resultItemSummary(item);
       return summary ? [summary] : [];
     });
+    const evidence = page.items.flatMap((item) => resultEvidenceIds(item));
+    if (evidence.length > 0) this.rememberEvidence(run.run_id, evidence);
     const summary = summaries[0];
     const source = page.items.map(sourceThreadId).find((item) => item);
     const boundRequest = [...page.items].reverse().map(sourceRequestId).find((item) => item);

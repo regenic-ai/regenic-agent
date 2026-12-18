@@ -209,6 +209,7 @@ export function agentPageHtml(): string {
       box-shadow: inset 0 0 0 1px var(--line-8);
     }
     .source-trail.is-plain { padding: 0; border-radius: 0; box-shadow: none; gap: 2px; }
+    .source-trail.source-section { margin-top: 8px; }
     .bubble.agent:has(.activity) + .source-trail { margin-top: -12px; }
     .source-label { color: var(--subtle); font-size: 12px; line-height: 18px; }
     .source-body { max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); font-size: 14px; line-height: 22px; }
@@ -798,29 +799,50 @@ export function agentPageHtml(): string {
     }
     function renderConversation(bubbles, cards, activities, sessions) {
       let html = "";
-      let anchor = "";
+      const loose = [];
       for (let index = 0; index < bubbles.length; ) {
         const bubble = bubbles[index];
-        if (bubble.role === "user") anchor = bubble.id;
-        const quoted = bubble.kind === "source" || (bubble.kind === "activity" && bubble.body.indexOf("来源会话 · ") === 0);
-        const owned = bubble.kind === "activity" && !quoted;
-        if (quoted || owned) {
+        const projection = bubble.projection;
+        if (projection && projection.association === "unbound") {
+          loose.push(bubble);
+          index += 1;
+          continue;
+        }
+        const owned = bubble.kind === "activity" && projection && projection.association === "bound";
+        if (owned) {
           const group = [];
           while (index < bubbles.length) {
             const next = bubbles[index];
-            const nextQuoted = next.kind === "source" || (next.kind === "activity" && next.body.indexOf("来源会话 · ") === 0);
-            if (quoted ? !nextQuoted : next.kind !== "activity" || nextQuoted) break;
+            if (next.kind !== "activity" || !next.projection || next.projection.association !== "bound") break;
             group.push(next);
             index += 1;
           }
-          const session = quoted ? (sessions || []).find((item) => item.bubble_id === anchor) : null;
-          html += renderSourceTrail(group, quoted, session ? session.thread_id : "");
+          html += renderSourceTrail(group, false, "");
           continue;
         }
         html += renderBubble(bubble, cards, activities);
         index += 1;
       }
+      html += renderLooseSources(loose);
       return html;
+    }
+    function renderLooseSources(bubbles) {
+      const groups = [];
+      for (const bubble of bubbles) {
+        const threadId = bubble.projection && bubble.projection.source_thread_id
+          ? bubble.projection.source_thread_id
+          : "";
+        let group = null;
+        for (const item of groups) {
+          if (item.threadId === threadId) group = item;
+        }
+        if (!group) {
+          group = { threadId: threadId, bubbles: [] };
+          groups.push(group);
+        }
+        group.bubbles.push(bubble);
+      }
+      return groups.map((group) => renderSourceTrail(group.bubbles, true, group.threadId)).join("");
     }
     function renderSourceTrail(group, quoted, threadId) {
       const message = group.find((item) => item.kind === "source");
@@ -838,7 +860,8 @@ export function agentPageHtml(): string {
       const open = threadId
         ? '<button class="quiet source-open" data-act="thread" data-thread="' + escapeAttr(threadId) + '" type="button">打开原会话</button>'
         : "";
-      return '<div class="source-trail' + (message ? "" : " is-plain") + '">' + head + lines + open + '</div>';
+      const section = quoted ? " source-section" : "";
+      return '<div class="source-trail' + section + (message ? "" : " is-plain") + '" data-association="' + (quoted ? "unbound" : "bound") + '">' + head + lines + open + '</div>';
     }
     function renderBubble(bubble, cards, activities) {
       const card = cards.find((item) => item.bubble_id === bubble.id);
