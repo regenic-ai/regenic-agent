@@ -1784,6 +1784,101 @@ describe("personal agent", () => {
     }
   });
 
+  it("keeps parallel questions, a reused session, and one later answer apart", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.postMessage("第一件", "acc-a");
+    const first = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "acc-a");
+    const runA = kernel.starts[0].returned.run_id;
+    kernel.pushItem(runA, {
+      seq: 1,
+      kind: "source",
+      body: { thread_id: "sess-shared", output: "unresolved", request_id: "prompt-acc" },
+    });
+    await agent.poll();
+    kernel.complete(runA, "");
+    await agent.poll();
+    assert.match(
+      agent.snapshot().bubbles.find((bubble) => bubble.id === `b-${runA}-empty`).body,
+      /没有收到可显示的结果/,
+    );
+
+    await agent.postMessage("第二件", "acc-b");
+    const second = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "acc-b");
+    const runB = kernel.starts[1].returned.run_id;
+    kernel.pushItem(runB, { seq: 1, kind: "source", body: { thread_id: "sess-shared", output: "unresolved" } });
+    const live = kernel.runs.get(runB);
+    live.status = "waiting_human";
+    live.questions = [{
+      question_id: "q_acc",
+      prompt: "渠道？\n范围？",
+      options: ["文件", "今天"],
+      items: [
+        { id: "channel", prompt: "渠道？", options: ["文件"], multi: false, custom: false },
+        { id: "scope", prompt: "范围？", options: ["今天"], multi: false, custom: false },
+      ],
+    }];
+    await agent.poll();
+    const cards = agent.snapshot().cards.filter((card) => card.question_id === "q_acc");
+    assert.equal(cards.length, 2);
+    const channel = cards.find((card) => card.payload.items[0].id === "channel");
+    const scope = cards.find((card) => card.payload.items[0].id === "scope");
+    await agent.answer(channel.id, [{ id: "channel", selected: ["文件"] }]);
+    assert.equal(kernel.answers.length, 0);
+    assert.equal(agent.snapshot().cards.find((card) => card.id === scope.id).status, "open");
+
+    kernel.pushThreadEvent("sess-shared", {
+      record_class: "utterance",
+      purpose: "message",
+      kind: "assistant",
+      direction: "inbound",
+      body_text: "晚到且未归属",
+      event: { id: "evt-loose", ingested_at: "2026-12-18T05:00:00.000Z", occurred_at: "2026-12-18T05:00:00.000Z" },
+    });
+    kernel.pushThreadEvent("sess-shared", {
+      record_class: "utterance",
+      purpose: "message",
+      kind: "assistant",
+      direction: "inbound",
+      request_id: "prompt-acc",
+      body_text: "核对上的回答",
+      event: { id: "evt-acc", ingested_at: "2026-12-18T05:01:00.000Z", occurred_at: "2026-12-18T05:01:00.000Z" },
+    });
+    await agent.poll();
+    const loose = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-loose");
+    const answer = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-acc");
+    assert.equal(loose.kind, "source");
+    assert.equal(loose.projection.association, "unbound");
+    assert.equal(loose.projection.source_thread_id, "sess-shared");
+    assert.equal(loose.created_at.startsWith(first.created_at), false);
+    assert.equal(loose.created_at.startsWith(second.created_at), false);
+    assert.equal(answer.kind, "text");
+    assert.equal(answer.role, "agent");
+    assert.equal(answer.projection.association, "bound");
+    assert.equal(answer.projection.delivery, "shown");
+    assert.equal(answer.created_at.startsWith(first.created_at), true);
+    assert.equal(answer.created_at.startsWith(second.created_at), false);
+    assert.equal(
+      agent.snapshot().sessions.find((item) => item.bubble_id === loose.id).thread_id,
+      "sess-shared",
+    );
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body === "核对上的回答").length, 1);
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("没有收到可显示的结果")), false);
+    assert.equal(agent.snapshot().cards.find((card) => card.id === scope.id).status, "open");
+    assert.equal(kernel.starts.length, 2);
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body === "核对上的回答").length, 1);
+    assert.equal(kernel.starts.length, 2);
+    agent.close();
+
+    const restarted = new PersonalAgent({ dataDir, kernel });
+    await restarted.start();
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.id === "b-src-evt-acc" && bubble.kind === "text").length, 1);
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.id === "b-src-evt-loose" && bubble.kind === "source").length, 1);
+    assert.equal(restarted.snapshot().bubbles.some((bubble) => bubble.body.includes("没有收到可显示的结果")), false);
+    assert.equal(kernel.starts.length, 2);
+    restarted.close();
+  });
+
   it("continues each background task from its own question, including after a restart", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     await agent.postMessage("两件事", "c1");
