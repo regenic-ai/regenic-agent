@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
-import { KernelRequestError, resultItemSummary, sourceOutputUnresolved, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput } from "./kernel";
+import { KernelRequestError, resultItemSummary, sourceClaim, sourceOutputUnresolved, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput } from "./kernel";
 import { MemoryFiles } from "./memory";
 import { dropStoredOutgoing, readOutgoing, rememberOutgoing } from "./outbox";
 import { chatEnvelope, composeInstruction, parseAgentText, parseLegacyAgentText, parseRecentConversationContext, recentConversationContext, type AgentAction } from "./protocol";
@@ -1249,7 +1249,11 @@ export class PersonalAgent {
     const summary = summaries[0];
     const source = page.items.map(sourceThreadId).find((item) => item);
     const observed = page.items.some(transcriptShowsWork);
-    const activity = [...page.items].reverse().map(transcriptActivityState).find((item) => item);
+    const transcript = [...page.items].reverse().map(transcriptActivityState).find((item) => item);
+    const claim = [...page.items].reverse().map(sourceClaim).find((item) => item);
+    const activity = claim === "failed" && transcript !== "working" && transcript !== "awaiting_user"
+      ? "failed"
+      : transcript;
     const stored = this.store.runs().find((item) => item.run_id === run.run_id) ?? run;
     const unresolved = page.items.some(sourceOutputUnresolved)
       && !summary

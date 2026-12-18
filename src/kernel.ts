@@ -104,6 +104,18 @@ export function sourceOutputUnresolved(item: RunItemView): boolean {
   return item.kind === "source" && item.body.output === "unresolved";
 }
 
+/**
+ * Finish the executor claimed on a source fact.
+ * Absent when that fact does not name one. Transcript text is not a claim.
+ */
+export function sourceClaim(item: RunItemView): "completed" | "failed" | "none" | undefined {
+  if (!sourceOutputUnresolved(item)) return undefined;
+  if (item.body.claimed_status === "completed" || item.body.claimed_status === "failed") {
+    return item.body.claimed_status;
+  }
+  return "none";
+}
+
 /** Session id carried on a source fact or a result. Transcript text is not a source. */
 export function sourceThreadId(item: RunItemView): string | undefined {
   if (item.kind === "source") return threadIdOf(item.body.thread_id);

@@ -306,6 +306,49 @@ describe("personal agent", () => {
     restarted.close();
   });
 
+  it("reads an executor failure claim without starting another run", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.postMessage("看声称", "claim-fail");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.pushItem(runId, {
+      seq: 1,
+      kind: "source",
+      body: { thread_id: "sess-claim", output: "unresolved", claimed_status: "failed" },
+    });
+    await agent.poll();
+    assert.equal(agent.snapshot().activities[0].state, "failed");
+    const notice = agent.snapshot().bubbles.find((bubble) => bubble.body.includes("这一轮没有完成"));
+    assert.match(notice.body, /结果尚未确认/);
+    assert.match(notice.body, /原会话是 sess-claim/);
+    assert.match(notice.body, /不会重新执行/);
+    assert.equal(kernel.starts.length, 1);
+    kernel.pushItem(runId, { seq: 2, kind: "transcript", body: { activity: "working" } });
+    await agent.poll();
+    assert.equal(agent.snapshot().activities[0].state, "working");
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("这一轮没有完成")), false);
+    assert.equal(kernel.starts.length, 1);
+    agent.close();
+  });
+
+  it("does not turn an executor completion claim into an answer", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.postMessage("看完成声称", "claim-done");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.pushItem(runId, {
+      seq: 1,
+      kind: "source",
+      body: { thread_id: "sess-done", output: "unresolved", claimed_status: "completed" },
+    });
+    await agent.poll();
+    assert.equal(agent.snapshot().activities[0].state, "unresolved");
+    const notice = agent.snapshot().bubbles.find((bubble) => bubble.body.includes("结果尚未确认"));
+    assert.equal(notice.body.includes("没有完成"), false);
+    assert.match(notice.body, /原会话是 sess-done/);
+    assert.match(notice.body, /不会重新执行/);
+    assert.equal(kernel.starts.length, 1);
+    agent.close();
+  });
+
   it("shows a verified result once while the run stays open", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     await agent.postMessage("等结果", "live-result");
