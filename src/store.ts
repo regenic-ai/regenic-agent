@@ -33,6 +33,8 @@ export interface RunRecord {
   apply_cursor: number;
   /** Version of the action parser used for this run's durable cursor. */
   parser_version: number;
+  /** Whether the executor has reported an open or working turn. */
+  activity_seen: number;
   summary: string | null;
   items_cursor: number;
 }
@@ -99,6 +101,7 @@ export class AgentStore {
         applied INTEGER NOT NULL,
         apply_cursor INTEGER NOT NULL DEFAULT 0,
         parser_version INTEGER NOT NULL DEFAULT 1,
+        activity_seen INTEGER NOT NULL DEFAULT 0,
         summary TEXT,
         items_cursor INTEGER NOT NULL
       );
@@ -132,6 +135,11 @@ export class AgentStore {
       "runs",
       "parser_version",
       "ALTER TABLE runs ADD COLUMN parser_version INTEGER NOT NULL DEFAULT 1",
+    );
+    this.ensureColumn(
+      "runs",
+      "activity_seen",
+      "ALTER TABLE runs ADD COLUMN activity_seen INTEGER NOT NULL DEFAULT 0",
     );
     this.ensureColumn("tasks", "start_request", "ALTER TABLE tasks ADD COLUMN start_request TEXT");
     this.ensureColumn("bubbles", "start_request", "ALTER TABLE bubbles ADD COLUMN start_request TEXT");
@@ -262,11 +270,11 @@ export class AgentStore {
   insertRun(row: RunRecord): void {
     this.db.prepare(`
       INSERT INTO runs (
-        run_id, chain_id, role, bubble_id, task_id, executor_id, status, applied, apply_cursor, parser_version, summary, items_cursor
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        run_id, chain_id, role, bubble_id, task_id, executor_id, status, applied, apply_cursor, parser_version, activity_seen, summary, items_cursor
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       row.run_id, row.chain_id, row.role, row.bubble_id, row.task_id,
-      row.executor_id, row.status, row.applied, row.apply_cursor, row.parser_version, row.summary, row.items_cursor,
+      row.executor_id, row.status, row.applied, row.apply_cursor, row.parser_version, row.activity_seen, row.summary, row.items_cursor,
     );
   }
 
@@ -276,16 +284,17 @@ export class AgentStore {
 
   updateRun(
     runId: string,
-    patch: Partial<Pick<RunRecord, "status" | "applied" | "apply_cursor" | "summary" | "items_cursor">>,
+    patch: Partial<Pick<RunRecord, "status" | "applied" | "apply_cursor" | "activity_seen" | "summary" | "items_cursor">>,
   ): void {
     const current = this.one<RunRecord>(`SELECT * FROM runs WHERE run_id = ?`, runId);
     if (!current) return;
     this.db.prepare(`
-      UPDATE runs SET status = ?, applied = ?, apply_cursor = ?, summary = ?, items_cursor = ? WHERE run_id = ?
+      UPDATE runs SET status = ?, applied = ?, apply_cursor = ?, activity_seen = ?, summary = ?, items_cursor = ? WHERE run_id = ?
     `).run(
       patch.status ?? current.status,
       patch.applied ?? current.applied,
       patch.apply_cursor ?? current.apply_cursor,
+      patch.activity_seen ?? current.activity_seen,
       patch.summary === undefined ? current.summary : patch.summary,
       patch.items_cursor ?? current.items_cursor,
       runId,

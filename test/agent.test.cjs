@@ -154,6 +154,28 @@ describe("personal agent", () => {
       assert.equal(kernel.starts[2].continue, undefined);
       assert.notEqual(kernel.starts[2].chainId, kernel.starts[1].chainId);
       assert.equal(kernel.starts[2].task.includes("用下面的行首回复"), true);
+      assert.match(kernel.starts[2].task, /近期对话/);
+      assert.match(kernel.starts[2].task, /收到一/);
+      assert.match(kernel.starts[2].task, /收到二/);
+      assert.equal(kernel.starts[2].task.match(/三/g).length, 1);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("warms a non-resumable executor with bounded prior conversation, excluding later queued messages", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("上下文标记", "warm-1");
+      kernel.complete(kernel.starts[0].returned.run_id, "SAY\n先前回答");
+      await agent.poll();
+      await agent.acceptMessages([{ text: "当前问题", clientId: "warm-2" }, { text: "以后再问", clientId: "warm-3" }]);
+      await agent.poll();
+      const instruction = kernel.starts[1].task;
+      assert.match(instruction, /上下文标记/);
+      assert.match(instruction, /先前回答/);
+      assert.equal(instruction.includes("以后再问"), false);
+      assert.equal(instruction.match(/当前问题/g).length, 1);
     } finally {
       agent.close();
     }
@@ -196,7 +218,11 @@ describe("personal agent", () => {
       await agent.postMessage("帮我看看", "activity-1");
       const user = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "activity-1");
       const runId = kernel.starts[0].returned.run_id;
+      assert.deepEqual(agent.snapshot().activities, [{ bubble_id: user.id, state: "pending" }]);
+      kernel.pushItem(runId, { seq: 1, kind: "transcript", body: { activity: "working", text: "不应显示的内部内容" } });
+      await agent.poll();
       assert.deepEqual(agent.snapshot().activities, [{ bubble_id: user.id, state: "working" }]);
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("不应显示的内部内容")), false);
       kernel.setQuestions(runId, [{ question_id: "q-activity", prompt: "选哪一个？", options: ["一个"] }]);
       await agent.poll();
       assert.deepEqual(agent.snapshot().activities, [{ bubble_id: user.id, state: "waiting" }]);
@@ -207,6 +233,22 @@ describe("personal agent", () => {
     } finally {
       agent.close();
     }
+  });
+
+  it("keeps observed executor activity across restarts without exposing transcript text", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.postMessage("处理一下", "activity-restart");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.pushItem(runId, { seq: 1, kind: "transcript", body: { turn: { state: "open" }, text: "内部内容" } });
+    await agent.poll();
+    assert.equal(agent.snapshot().activities[0].state, "working");
+    agent.close();
+    const restarted = new PersonalAgent({ dataDir, kernel });
+    await restarted.start();
+    assert.equal(restarted.snapshot().activities[0].state, "working");
+    assert.equal(restarted.snapshot().bubbles.some((bubble) => bubble.body.includes("内部内容")), false);
+    assert.equal(kernel.itemReads.at(-1).after, 1);
+    restarted.close();
   });
 
   it("renders activity next to the message and clears it when the reply arrives", async () => {
@@ -236,7 +278,7 @@ describe("personal agent", () => {
         }
         assert.fail("activity did not update");
       };
-      await waitFor(`document.querySelector(".activity")?.textContent.includes("正在处理")`);
+      await waitFor(`document.querySelector(".activity")?.textContent.includes("执行器正在运行")`);
       state.activities[0].state = "waiting";
       await waitFor(`document.querySelector(".activity")?.textContent.includes("等待你的回答")`);
       state.activities = [];
@@ -247,6 +289,58 @@ describe("personal agent", () => {
       await chrome.close();
       await new Promise((resolve) => server.close(resolve));
     }
+  });
+
+  it("drains terminal run items before applying a result on a later page", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("查看结果", "paged-result");
+      const runId = kernel.starts[0].returned.run_id;
+      for (let seq = 1; seq <= 100; seq += 1) kernel.pushItem(runId, { seq, kind: "transcript", body: { activity: "working" } });
+      kernel.pushItem(runId, { seq: 101, kind: "result", body: { summary: "SAY\n完整结果" } });
+      kernel.complete(runId, "");
+      await agent.poll();
+      assert.equal(agent.snapshot().bubbles.some((item) => item.body.includes("没有收到可显示的结果")), false);
+      assert.equal(agent.snapshot().bubbles.find((item) => item.client_id === "paged-result").turn_state, "running");
+      await agent.poll();
+      assert.equal(agent.snapshot().bubbles.filter((item) => item.body === "完整结果").length, 1);
+      await agent.poll();
+      assert.equal(agent.snapshot().bubbles.filter((item) => item.body === "完整结果").length, 1);
+    } finally { agent.close(); }
+  });
+
+  it("shows a clear notice once when an interactive run completes without a result", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.postMessage("帮我看看", "empty-result");
+    kernel.complete(kernel.starts[0].returned.run_id, "");
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body.includes("没有收到可显示的结果")).length, 1);
+    agent.close();
+    const restarted = new PersonalAgent({ dataDir, kernel });
+    await restarted.start();
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body.includes("没有收到可显示的结果")).length, 1);
+    assert.equal(kernel.starts.length, 1);
+    restarted.close();
+  });
+
+  it("marks previously archived empty results without replaying the run", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.postMessage("历史任务", "old-empty");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.complete(runId, "");
+    await agent.poll();
+    agent.close();
+    const { DatabaseSync } = require("node:sqlite");
+    const db = new DatabaseSync(join(dataDir, "agent.db"));
+    db.prepare("DELETE FROM bubbles WHERE id = ?").run(`b-${runId}-empty`);
+    db.close();
+    for (let i = 0; i < 2; i += 1) {
+      const restarted = new PersonalAgent({ dataDir, kernel });
+      await restarted.start();
+      assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body.includes("没有收到可显示的结果")).length, 1);
+      restarted.close();
+    }
+    assert.equal(kernel.starts.length, 1);
   });
 
   it("shows executor progress on the task and leaves the chat bubble alone", async () => {
@@ -2519,7 +2613,7 @@ class FakeKernel {
 
   async listItems(runId, after) {
     this.itemReads.push({ runId, after });
-    const items = (this.itemLog.get(runId) ?? []).filter((item) => item.seq > after);
+    const items = (this.itemLog.get(runId) ?? []).filter((item) => item.seq > after).slice(0, 100);
     const cursor = items.length > 0 ? items[items.length - 1].seq : after;
     return { items, cursor };
   }

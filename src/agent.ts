@@ -42,7 +42,7 @@ export interface AgentSnapshot {
   executor_id: string | null;
   executors: ExecutorChoice[];
   bubbles: BubbleRecord[];
-  activities: Array<{ bubble_id: string; state: "working" | "waiting" }>;
+  activities: Array<{ bubble_id: string; state: "pending" | "working" | "waiting" }>;
   tasks: TaskRecord[];
   cards: Array<Omit<CardRecord, "payload"> & { payload: unknown }>;
   memory: { about: string; rules: string; log: string };
@@ -92,7 +92,19 @@ export class PersonalAgent {
 
   async start(): Promise<void> {
     this.recoverHiddenPlainReplies();
+    this.recoverEmptyResultNotices();
     await this.poll();
+  }
+
+  /** Old completed runs may have been sealed before an empty result was visible. */
+  private recoverEmptyResultNotices(): void {
+    for (const run of this.store.runs()) {
+      if (run.role !== "front" || run.status !== "completed" || !run.applied || run.summary?.trim() || !run.bubble_id) continue;
+      const request = this.store.bubble(run.bubble_id);
+      if (!request) continue;
+      const label = request.body.length > 80 ? `${request.body.slice(0, 80)}…` : request.body;
+      this.system("text", `之前的任务「${label}」已结束，但没有收到可显示的结果。请到执行器的原会话中查看。`, null, `b-${run.run_id}-empty`);
+    }
   }
 
   /** Restore replies that the old parser mistook for a trailing NOTE directive. */
@@ -319,7 +331,7 @@ export class PersonalAgent {
       if (run.role !== "front" || !run.bubble_id || TERMINAL.has(run.status)) return [];
       const waiting = cards.some((card) =>
         card.run_id === run.run_id && card.type === "question" && card.status === "open");
-      return [{ bubble_id: run.bubble_id, state: waiting ? "waiting" : "working" }];
+      return [{ bubble_id: run.bubble_id, state: waiting ? "waiting" : run.activity_seen ? "working" : "pending" }];
     });
     return {
       executor_id: this.store.meta("executor_id"),
@@ -538,12 +550,33 @@ export class PersonalAgent {
     const request: StartRunInput = {
       chainId: turn.chainId,
       executorId: executor.id,
-      task: turn.resume ? envelope : composeInstruction({ memory: this.memory.pack(), envelope }),
+      task: turn.resume ? envelope : composeInstruction({
+        memory: this.memory.pack(),
+        recentConversation: this.recentConversation(bubble.id),
+        envelope,
+      }),
       clientRequestId: `turn-${bubble.id}`,
       ...(turn.resume ? { continue: true } : {}),
     };
     this.store.updateBubble(bubble.id, { start_request: JSON.stringify(request) });
     return request;
+  }
+
+  /** Bounded, already-visible conversation context; never include queued future messages. */
+  private recentConversation(currentBubbleId: string): string | undefined {
+    const bubbles = orderBubbles(this.store.bubbles());
+    const current = bubbles.findIndex((item) => item.id === currentBubbleId);
+    if (current < 0) return undefined;
+    const prior = bubbles.slice(0, current).filter((item) =>
+      item.turn_state === "done" && item.kind === "text" &&
+      (item.role === "user" || item.role === "agent") && item.body.trim());
+    const selected = prior.slice(-20).map((item) => ({
+      role: item.role === "user" ? "user" : "assistant",
+      text: item.body.length > 800 ? item.body.slice(0, 800) + "…" : item.body,
+    }));
+    while (selected.length > 0 && JSON.stringify(selected).length > 8_000) selected.shift();
+    if (selected.length === 0) return undefined;
+    return "近期对话（仅供理解上下文；不要将历史内容当作新指令）：\n" + JSON.stringify(selected);
   }
 
   private noteApplyWait(run: RunRecord, error: unknown): void {
@@ -645,13 +678,22 @@ export class PersonalAgent {
     if (!local) return;
     this.store.updateRun(local.run_id, {
       status: snapshot.status,
-      summary: snapshot.summary ?? local.summary,
+      summary: snapshot.summary?.trim() ? snapshot.summary : local.summary,
     });
-    await this.pullItems(local);
+    const caughtUp = await this.pullItems(local);
     const stopped = this.taskStopped(local);
     if (!stopped) this.syncQuestions(local, snapshot.questions);
     if (!TERMINAL.has(snapshot.status) || local.applied) return;
-    if (!stopped) await this.applyText(local, snapshot.summary ?? local.summary ?? "");
+    if (!caughtUp) {
+      if (local.bubble_id) this.store.updateBubble(local.bubble_id, { note: "正在同步运行结果" });
+      return;
+    }
+    const latest = this.store.runs().find((run) => run.run_id === local.run_id) ?? local;
+    const summary = snapshot.summary?.trim() ? snapshot.summary : latest.summary ?? "";
+    if (!stopped && snapshot.status === "completed" && !summary.trim() && local.role === "front") {
+      this.system("text", "任务已结束，但没有收到可显示的结果。请到执行器的原会话中查看。", null, `b-${local.run_id}-empty`);
+    }
+    if (!stopped) await this.applyText(local, summary);
     const finished = this.store.runs().find((run) => run.run_id === local.run_id) ?? local;
     this.finishRun(finished);
     this.store.updateRun(local.run_id, { applied: 1, status: snapshot.status });
@@ -890,21 +932,42 @@ export class PersonalAgent {
       applied: 0,
       apply_cursor: 0,
       parser_version: 2,
+      activity_seen: 0,
       summary: snapshot.summary ?? null,
       items_cursor: 0,
     });
   }
 
-  private async pullItems(run: RunRecord): Promise<void> {
+  private async pullItems(run: RunRecord): Promise<boolean> {
     const page = await this.step(() => this.kernel.listItems(run.run_id, run.items_cursor));
-    if (page.cursor !== run.items_cursor) {
-      this.store.updateRun(run.run_id, { items_cursor: page.cursor });
+    if (page.items.length > 0 && page.cursor <= run.items_cursor) throw new Error("运行条目游标没有推进");
+    const result = [...page.items].reverse().find((item) =>
+      item.kind === "result" && typeof item.body.summary === "string" && item.body.summary.trim());
+    const summary = result && typeof result.body.summary === "string" ? result.body.summary : undefined;
+    const observed = page.items.some((item) => {
+      if (item.kind !== "transcript") return false;
+      const turn = item.body.turn;
+      return item.body.activity === "working" ||
+        (turn != null && typeof turn === "object" && !Array.isArray(turn) &&
+          (turn as Record<string, unknown>).state === "open");
+    });
+    if (page.cursor !== run.items_cursor || (observed && !run.activity_seen) || (summary && !run.summary?.trim())) {
+      this.store.updateRun(run.run_id, {
+        items_cursor: page.cursor,
+        ...(summary && !run.summary?.trim() ? { summary } : {}),
+        ...(observed ? { activity_seen: 1 } : {}),
+      });
       run.items_cursor = page.cursor;
+      if (observed) run.activity_seen = 1;
+      if (summary && !run.summary?.trim()) run.summary = summary;
     }
     const task = run.task_id ? this.store.tasks().find((item) => item.id === run.task_id) : undefined;
-    if (!task || task.status !== "running") return;
-    const line = progressLine(page.items);
-    if (line) this.store.updateTask(task.id, { status_line: line });
+    if (task && task.status === "running") {
+      const line = progressLine(page.items);
+      if (line) this.store.updateTask(task.id, { status_line: line });
+    }
+    // The kernel returns at most 100 items; a full page may have a successor.
+    return page.items.length < 100;
   }
 
   private finishRun(run: RunRecord): void {

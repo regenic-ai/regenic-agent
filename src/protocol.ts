@@ -71,8 +71,8 @@ export function parseLegacyAgentText(input: string): AgentAction[] {
   return blocks.flatMap(actionOf);
 }
 
-export function composeInstruction(input: { memory: string; envelope: string }): string {
-  return `${input.memory}\n\n${PROTOCOL_GUIDE}\n\n${input.envelope}`.trim();
+export function composeInstruction(input: { memory: string; envelope: string; recentConversation?: string }): string {
+  return [input.memory, PROTOCOL_GUIDE, input.recentConversation, input.envelope].filter(Boolean).join("\n\n").trim();
 }
 
 export function chatEnvelope(now: Date, text: string): string {

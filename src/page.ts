@@ -764,10 +764,10 @@ export function agentPageHtml(): string {
       const client = bubble.client_id ? ' data-client="' + escapeAttr(bubble.client_id) + '"' : "";
       if (!card) {
         const activity = activities.find((item) => item.bubble_id === bubble.id);
-        const state = activity && activity.state === "waiting" ? "waiting" : "working";
+        const state = activity && activity.state === "waiting" ? "waiting" : activity && activity.state === "working" ? "working" : "pending";
         const starting = bubble.turn_state === "pending" && bubble.start_request && !bubble.note;
         const showActivity = bubble.role === "user" && (bubble.turn_state === "running" || starting);
-        const label = starting ? "正在启动" : state === "waiting" ? "等待你的回答" : "正在处理";
+        const label = starting ? "正在启动" : state === "waiting" ? "等待你的回答" : state === "working" ? "执行器正在运行" : "等待执行器响应";
         const indicator = showActivity
           ? '<div class="bubble agent"><div class="activity ' + state + '" role="status"><span class="activity-dot" aria-hidden="true"></span>' + label + '</div></div>'
           : "";
