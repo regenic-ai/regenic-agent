@@ -38,6 +38,24 @@ export function retainCardChoices(
       texts.push({ card: cardId, question: questionId, value: input.value });
     }
   }
+  const open: string[] = [];
+  for (const details of chat.querySelectorAll("details[open]")) {
+    const key = details.getAttribute("data-progress");
+    if (key) open.push(key);
+  }
+  const doc = (chat as { ownerDocument?: RetainDocument }).ownerDocument;
+  const active = doc && doc.activeElement ? doc.activeElement : null;
+  const draft = doc && doc.getElementById ? doc.getElementById("draft") : null;
+  const draftFocused = Boolean(active && draft && active === draft);
+  const draftStart = draftFocused && active && typeof active.selectionStart === "number" ? active.selectionStart : null;
+  const draftEnd = draftFocused && active && typeof active.selectionEnd === "number" ? active.selectionEnd : null;
+  const customHost = active && active !== draft ? active : null;
+  const customQuestion = customHost && customHost.getAttribute("data-custom") != null ? customHost.closest("[data-question]") : null;
+  const customCard = customHost && customQuestion ? customHost.closest("[data-card]") : null;
+  const focusCustom = customCard && customQuestion
+    && customCard.getAttribute("data-card") && customQuestion.getAttribute("data-question")
+    ? { card: customCard.getAttribute("data-card") ?? "", question: customQuestion.getAttribute("data-question") ?? "" }
+    : null;
   if (chat.getAttribute("data-markup") === html) return;
   chat.setAttribute("data-markup", html);
   chat.innerHTML = html;
@@ -59,6 +77,36 @@ export function retainCardChoices(
     const field = question ? question.querySelector("input[data-custom]") : null;
     if (field) field.value = item.value;
   }
+  for (const key of open) {
+    const details = chat.querySelector('details[data-progress="' + quoted(key) + '"]') as { open?: boolean } | null;
+    if (details) details.open = true;
+  }
+  if (draftFocused && draft) {
+    if (typeof draft.focus === "function") draft.focus();
+    if (draftStart != null && draftEnd != null && typeof draft.setSelectionRange === "function") {
+      draft.setSelectionRange(draftStart, draftEnd);
+    }
+  }
+  if (focusCustom) {
+    const question = locate(focusCustom);
+    const field = question ? question.querySelector("input[data-custom]") as { focus?: () => void } | null : null;
+    if (field && typeof field.focus === "function") field.focus();
+  }
+}
+
+interface RetainDocument {
+  activeElement: null | {
+    selectionStart?: number | null;
+    selectionEnd?: number | null;
+    getAttribute(name: string): string | null;
+    closest(selector: string): { getAttribute(name: string): string | null } | null;
+    focus?: () => void;
+    setSelectionRange?: (start: number, end: number) => void;
+  };
+  getElementById(id: string): null | {
+    focus?: () => void;
+    setSelectionRange?: (start: number, end: number) => void;
+  };
 }
 
 export function agentPageHtml(): string {
@@ -731,6 +779,16 @@ export function agentPageHtml(): string {
         for (const item of group) item.disabled = true;
         return () => { for (const item of group) item.disabled = false; };
       };
+      if (button.dataset.act === "answer" && card.querySelector("[data-unnamed]")) {
+        let note = card.querySelector(".note");
+        if (!note) {
+          note = document.createElement("div");
+          note.className = "note";
+          card.insertBefore(note, card.firstChild);
+        }
+        note.textContent = "有一道题没有可提交的身份，不能提交其余回答";
+        return;
+      }
       if (button.dataset.act === "answer") {
         const problems = validateAnswers([...card.querySelectorAll("[data-question]")].map((item) => ({
           id: item.dataset.question,
@@ -863,15 +921,16 @@ export function agentPageHtml(): string {
         if (item.kind === "activity") {
           const text = caption && item.body.indexOf("来源会话 · ") === 0 ? item.body.slice("来源会话 · ".length) : item.body;
           facts.push(item.note
-            ? '<div class="activity-fact"><details><summary>' + escapeText(text) + '</summary><pre>' + escapeText(item.note) + '</pre></details></div>'
+            ? '<div class="activity-fact"><details data-progress="' + escapeAttr(item.id) + '"><summary>' + escapeText(text) + '</summary><pre>' + escapeText(item.note) + '</pre></details></div>'
             : '<div class="activity-fact">' + escapeText(text) + '</div>');
         } else {
           answers.push('<div class="source-body">' + escapeText(item.body) + '</div>');
         }
       }
       const factLines = facts.join("");
+      const progressKey = group.map((item) => item.id).join(" ");
       const progress = factLines
-        ? '<details class="activity-progress"><summary>进度</summary>' + factLines + '</details>'
+        ? '<details class="activity-progress" data-progress="' + escapeAttr(progressKey) + '"><summary>进度</summary>' + factLines + '</details>'
         : "";
       const head = caption ? '<div class="source-label">' + escapeText(caption) + '</div>' : "";
       const open = threadId
@@ -1012,6 +1071,10 @@ export function agentPageHtml(): string {
         const field = custom
           ? '<input data-custom type="text" value="" placeholder="' + (options.length ? "其他" : "填写回答") + '">'
           : "";
+        if (!item.id) {
+          return '<div data-unnamed="1"><div>' + escapeText(item.prompt || "")
+            + '</div><div class="note">这道题没有可提交的身份，不能在这里回答。</div></div>';
+        }
         return '<div data-question="' + escapeAttr(item.id) + '"><div>' + escapeText(item.prompt || "")
           + "</div>" + choices + field + "</div>";
       }).join("") + '<button data-act="answer" type="button">回答</button>';

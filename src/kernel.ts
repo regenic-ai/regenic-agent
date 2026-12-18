@@ -468,11 +468,12 @@ function questionFrom(value: unknown): RunQuestion | null {
   const items = Array.isArray(prompt.questions) ? prompt.questions.flatMap((item) => {
     const question = asRecord(item);
     const id = stringField(question.id);
-    if (!id) return [];
+    const prompt = stringField(question.prompt);
+    if (!id && !prompt) return [];
     const options = optionLabels(question.options);
     return [{
       id,
-      prompt: stringField(question.prompt),
+      prompt,
       options,
       multi: question.multi_select === true,
       custom: question.allow_custom === true || options.length === 0,

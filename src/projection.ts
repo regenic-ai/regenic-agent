@@ -16,12 +16,13 @@ export function activityFactId(eventId: string): string {
 }
 
 /**
- * Entry shared by a verified result and the source events it cites.
- * `evidence_event_ids` is the core's link. The first id is the entry.
+ * Entry for one cited event.
+ * Several ids are several messages. The first id is only the entry when a
+ * result summary has to land on a single already-cited message.
  */
 export function linkedMessageId(evidenceIds: readonly string[]): string | null {
-  const id = evidenceIds.map((item) => item.trim()).find((item) => item.length > 0);
-  return id ? sourceMessageId(id) : null;
+  const ids = [...new Set(evidenceIds.map((item) => item.trim()).filter((item) => item.length > 0))];
+  return ids.length === 1 ? sourceMessageId(ids[0]) : null;
 }
 
 export interface EntryProjection {
@@ -48,12 +49,11 @@ export function projectEntry(input: {
     };
   }
   if (input.kind === "activity") {
-    const bound = input.verified || !input.body.startsWith("来源会话 · ");
     return {
       source_thread_id: input.threadId,
-      association: bound ? "bound" : "unbound",
+      association: input.verified ? "bound" : "unbound",
       entry_kind: "activity",
-      delivery: bound ? "shown" : "unverified",
+      delivery: input.verified ? "shown" : "unverified",
     };
   }
   if (input.kind === "text" && input.id.startsWith("b-src-")) {

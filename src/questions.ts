@@ -33,11 +33,12 @@ export function questionItems(payload: {
   if (supplied.length > 0) {
     return supplied.flatMap((item) => {
       const id = typeof item.id === "string" ? item.id : "";
-      if (!id) return [];
+      const prompt = item.prompt ?? "";
+      if (!id && !prompt) return [];
       const options = [...(item.options ?? [])].filter((option) => option.length > 0);
       return [{
         id,
-        prompt: item.prompt ?? "",
+        prompt,
         options,
         multi: item.multi === true,
         custom: item.custom === true || options.length === 0,
@@ -84,6 +85,10 @@ export function validateAnswers(
 ): string[] {
   const notes: string[] = [];
   for (const item of items) {
+    if (!item.id) {
+      notes.push("有一道题没有可提交的身份，不能提交其余回答");
+      continue;
+    }
     const answer = answers.find((entry) => entry.id === item.id);
     const selected = answer && answer.selected ? answer.selected : [];
     const custom = answer && answer.custom ? String(answer.custom).trim() : "";

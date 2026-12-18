@@ -486,8 +486,7 @@ export class PersonalAgent {
       const threadId = run.source_thread_id?.trim();
       if (run.role === "front" && threadId) threads.add(threadId);
     }
-    const known = this.knownRequestIds();
-    this.reconcileBoundFacts(known);
+    this.reconcileBoundFacts();
     if (threads.size === 0) return;
     for (const threadId of threads) {
       let page;
@@ -496,35 +495,59 @@ export class PersonalAgent {
       } catch {
         continue;
       }
-      for (const fact of page.facts) this.showActivityFact(threadId, fact, known);
-      for (const message of page.messages) this.showSourceMessage(threadId, message, known);
+      for (const fact of page.facts) this.showActivityFact(threadId, fact);
+      for (const message of page.messages) this.showSourceMessage(threadId, message);
       if (page.cursor) this.store.setMeta(sourceCursorKey(threadId), JSON.stringify(page.cursor));
     }
     this.retireEmptyNotices();
   }
 
   /**
-   * A verified assistant message replaces the stale empty-result notice.
-   * The link is the request id both sides already stored. This does not
-   * start a run, and an unlabeled line leaves the notice in place.
+   * A verified assistant message in this session replaces the stale empty notice.
+   * Ownership is the stored request on that session. One intermediate message
+   * does not retire the notice while another cited message is still missing.
+   * This does not start a run.
    */
   private retireEmptyNotices(): void {
     for (const run of this.store.runs()) {
       if (!this.store.bubble(`b-${run.run_id}-empty`)) continue;
       const requestId = this.store.meta(`prompt_request:${run.run_id}`);
-      if (!requestId || !this.verifiedAnswer(requestId)) continue;
+      const threadId = run.source_thread_id?.trim();
+      if (!requestId || !threadId || !this.verifiedAnswer(requestId, threadId)) continue;
+      const cited = this.evidenceIds(run.run_id);
+      if (cited.some((id) => !this.store.bubble(sourceMessageId(id)))) continue;
       this.clearEmptyResult(run.run_id);
     }
   }
 
-  private verifiedAnswer(requestId: string): boolean {
+  /** Event ids cited by this run's result items. Distinct ids stay distinct. */
+  private evidenceIds(runId: string): string[] {
+    const raw = this.store.meta(`result_evidence:${runId}`);
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return [];
+      const ids: string[] = [];
+      for (const value of parsed) {
+        if (typeof value !== "string") continue;
+        const id = value.trim();
+        if (!id || ids.includes(id)) continue;
+        ids.push(id);
+      }
+      return ids;
+    } catch {
+      return [];
+    }
+  }
+
+  private verifiedAnswer(requestId: string, threadId: string): boolean {
     for (const bubble of this.store.bubbles()) {
       if (bubble.kind !== "text" || this.store.meta(`fact_verified:${bubble.id}`) !== "1") continue;
       const raw = this.store.meta(`fact_bind:${bubble.id}`);
       if (!raw) continue;
       try {
-        const bound = JSON.parse(raw) as { requestId?: unknown; speaker?: unknown };
-        if (bound.requestId === requestId && bound.speaker === "assistant") return true;
+        const bound = JSON.parse(raw) as { requestId?: unknown; speaker?: unknown; threadId?: unknown };
+        if (bound.requestId === requestId && bound.speaker === "assistant" && bound.threadId === threadId) return true;
       } catch {
         continue;
       }
@@ -547,28 +570,34 @@ export class PersonalAgent {
   }
 
   /**
-   * Request ids this assistant stored before sending, plus the id the kernel
-   * stored on the run before the prompt left. A source event must copy one of these.
+   * The stored request belongs to this session when exactly one run there copied it.
+   * The same id on another session does not own a fact from this session.
+   * Text is not a match.
    */
-  private knownRequestIds(): Set<string> {
-    const ids = new Set<string>();
-    for (const bubble of this.store.bubbles()) {
-      if (bubble.client_request_id) ids.add(bubble.client_request_id);
-      const saved = bubble.start_request ? parseStartRequest(bubble.start_request) : null;
-      if (saved?.clientRequestId) ids.add(saved.clientRequestId);
-    }
+  private requestOwned(threadId: string, requestId: string | undefined): boolean {
+    if (!requestId || !threadId) return false;
+    let count = 0;
     for (const run of this.store.runs()) {
-      const stored = this.store.meta(`prompt_request:${run.run_id}`);
-      if (stored) ids.add(stored);
+      if ((run.source_thread_id?.trim() ?? "") !== threadId) continue;
+      if (this.runOwnsRequest(run, requestId)) count += 1;
     }
-    return ids;
+    return count === 1;
   }
 
-  private showActivityFact(threadId: string, fact: ThreadActivityFact, known: Set<string>): void {
+  private runOwnsRequest(run: RunRecord, requestId: string): boolean {
+    if (this.store.meta(`prompt_request:${run.run_id}`) === requestId) return true;
+    const bubble = run.bubble_id ? this.store.bubble(run.bubble_id) : null;
+    if (!bubble) return false;
+    if (bubble.client_request_id === requestId) return true;
+    const saved = bubble.start_request ? parseStartRequest(bubble.start_request) : null;
+    return saved?.clientRequestId === requestId;
+  }
+
+  private showActivityFact(threadId: string, fact: ThreadActivityFact): void {
     if (!fact.id) return;
     const label = activityFactLabel(fact);
     if (label === "activity" && !fact.payload) return;
-    const owned = Boolean(fact.request_id && known.has(fact.request_id));
+    const owned = this.requestOwned(threadId, fact.request_id);
     const body = owned ? label : `来源会话 · ${label}`;
     const id = activityFactId(fact.id);
     if (owned) this.store.setMeta(`fact_verified:${id}`, "1");
@@ -600,12 +629,16 @@ export class PersonalAgent {
     });
   }
 
-  private showSourceMessage(threadId: string, message: ThreadSourceMessage, known: Set<string>): void {
+  private showSourceMessage(threadId: string, message: ThreadSourceMessage): void {
     if (!message.id || !message.text.trim()) return;
-    const id = this.store.meta(`evidence_alias:${message.id}`) || sourceMessageId(message.id);
-    const associated = message.speaker === "assistant" && Boolean(message.request_id && known.has(message.request_id));
+    const id = sourceMessageId(message.id);
+    const associated = message.speaker === "assistant" && this.requestOwned(threadId, message.request_id);
     this.rememberFact(id, threadId, message.request_id, message.occurred_at, message.speaker);
-    if (this.store.meta(`fact_verified:${id}`) === "1") return;
+    if (this.store.meta(`fact_verified:${id}`) === "1") {
+      const verified = this.store.bubble(id);
+      if (verified && verified.body !== message.text) this.store.updateBubble(id, { body: message.text });
+      return;
+    }
     const existing = this.store.bubble(id);
     const at = this.factAt(threadId, associated ? message.request_id : undefined, message.occurred_at, message.id)
       ?? existing?.created_at
@@ -666,8 +699,8 @@ export class PersonalAgent {
    * The event time only orders facts within that message.
    * Without that message yet, keep the previous place instead of inventing a new one.
    */
-  private factAt(_threadId: string, requestId: string | undefined, occurredAt: string | undefined, eventId: string): string | null {
-    const anchor = requestId ? this.bubbleForRequest(requestId) : null;
+  private factAt(threadId: string, requestId: string | undefined, occurredAt: string | undefined, eventId: string): string | null {
+    const anchor = requestId ? this.bubbleForRequest(requestId, threadId) : null;
     const when = occurredAt && Number.isFinite(Date.parse(occurredAt)) ? occurredAt : "";
     return anchor ? `${anchor.created_at}/${when}/${eventId}` : null;
   }
@@ -693,7 +726,7 @@ export class PersonalAgent {
    * A fact may arrive before the run item that copies its request id.
    * Attach it once that id is one this assistant stored. Do not use the text to decide.
    */
-  private reconcileBoundFacts(known: Set<string>): void {
+  private reconcileBoundFacts(): void {
     for (const bubble of this.store.bubbles()) {
       const eventId = bubble.id.startsWith("b-src-")
         ? bubble.id.slice("b-src-".length)
@@ -712,8 +745,9 @@ export class PersonalAgent {
       const requestId = typeof bound.requestId === "string" && bound.requestId ? bound.requestId : undefined;
       const occurredAt = typeof bound.occurredAt === "string" && bound.occurredAt ? bound.occurredAt : undefined;
       const speaker = typeof bound.speaker === "string" ? bound.speaker : "";
-      const owned = Boolean(requestId && known.has(requestId));
-      const anchor = owned && requestId ? this.bubbleForRequest(requestId) : null;
+      const thread = typeof bound.threadId === "string" ? bound.threadId : "";
+      const owned = this.requestOwned(thread, requestId);
+      const anchor = owned && requestId ? this.bubbleForRequest(requestId, thread) : null;
       const when = occurredAt && Number.isFinite(Date.parse(occurredAt)) ? occurredAt : "";
       const at = anchor ? `${anchor.created_at}/${when}/${eventId}` : bubble.created_at;
       if (bubble.id.startsWith("b-act-")) {
@@ -767,7 +801,10 @@ export class PersonalAgent {
     }
   }
 
-  /** Remember the core's message link. Every cited event aliases the first entry. */
+  /**
+   * Remember each cited event. Distinct ids stay distinct messages.
+   * The same id is one message, including a later revision of its text.
+   */
   private rememberEvidence(runId: string, ids: string[]): void {
     const key = `result_evidence:${runId}`;
     let previous: string[] = [];
@@ -783,13 +820,9 @@ export class PersonalAgent {
       if (!trimmed || merged.includes(trimmed)) continue;
       merged.push(trimmed);
     }
-    const primary = linkedMessageId(merged);
-    if (!primary) return;
+    if (merged.length === 0) return;
     const next = JSON.stringify(merged);
     if (this.store.meta(key) !== next) this.store.setMeta(key, next);
-    for (const id of merged) {
-      if (this.store.meta(`evidence_alias:${id}`) !== primary) this.store.setMeta(`evidence_alias:${id}`, primary);
-    }
   }
 
   /**
@@ -828,14 +861,11 @@ export class PersonalAgent {
     });
   }
 
-  private bubbleForRequest(requestId: string): BubbleRecord | null {
-    for (const bubble of this.store.bubbles()) {
-      if (bubble.client_request_id === requestId) return bubble;
-      const saved = bubble.start_request ? parseStartRequest(bubble.start_request) : null;
-      if (saved?.clientRequestId === requestId) return bubble;
-    }
+  private bubbleForRequest(requestId: string, threadId: string): BubbleRecord | null {
+    if (!this.requestOwned(threadId, requestId)) return null;
     for (const run of this.store.runs()) {
-      if (this.store.meta(`prompt_request:${run.run_id}`) !== requestId || !run.bubble_id) continue;
+      if ((run.source_thread_id?.trim() ?? "") !== threadId || !run.bubble_id) continue;
+      if (!this.runOwnsRequest(run, requestId)) continue;
       return this.store.bubble(run.bubble_id);
     }
     return null;
@@ -1130,7 +1160,9 @@ export class PersonalAgent {
     await this.applyText(refreshed, summary);
     const visible = parseAgentText(summary).some((action) =>
       action.type === "say" || action.type === "ask" || action.type === "send" || action.type === "task");
-    if (visible) {
+    const cited = this.evidenceIds(run.run_id);
+    const waiting = cited.some((id) => !this.store.bubble(sourceMessageId(id)));
+    if (visible && !waiting) {
       this.clearEmptyResult(run.run_id);
       this.clearUnresolved(run.run_id);
     }
@@ -1407,7 +1439,8 @@ export class PersonalAgent {
         card.type === "question" && card.run_id === run.run_id && card.question_id === question.question_id
       );
       const bundled = existing.some((card) => this.readQuestion(card).items.length > 1);
-      if (bundled || items.length <= 1) {
+      const unnamed = items.some((item) => !item.id);
+      if (bundled || unnamed || items.length <= 1) {
         if (existing.length > 0) continue;
         this.openQuestionCard(
           run,

@@ -203,6 +203,85 @@ describe("sealed DSH answer through the real kernel", { skip: harness ? false : 
       await dsh.close();
     }
   });
+
+  it("shows two assistant lines that copy one stored request, each once", { timeout: 60_000 }, async () => {
+    const root = await harness.createRoot();
+    const dsh = await harness.startDshWebStub();
+    const database = join(root, "authority.db");
+    const { app, origin } = await harness.startPersonalApi(database, join(root, "blobs"), {
+      REGENIC_CONNECTOR_PULL_MS: "400",
+    });
+    const agentDir = join(root, "agent");
+    await mkdir(agentDir, { recursive: true });
+    const kernel = createHttpKernel({ origin, personalKey: harness.PERSONAL_API_KEY });
+    let closed = false;
+    const agent = new PersonalAgent({
+      dataDir: agentDir,
+      kernel,
+      now: () => new Date("2026-12-18T06:00:00.000Z"),
+    });
+    try {
+      const installed = await post(origin, "/v1/me/connectors", {
+        connector_type: "dsh-session",
+        config: { transport: "web", base_url: dsh.origin },
+      });
+      assert.equal(installed.status, 201, JSON.stringify(installed.body));
+      await agent.start();
+      await agent.postMessage("CASE-BOTH 两句", "both-1");
+      const prompt = await waitFor(dsh.prompts, (items) => items.find((item) => JSON.stringify(item).includes("CASE-BOTH")));
+      const request = prompt.payload?.args?.request;
+      assert.equal(typeof request?.sessionId, "string");
+      assert.equal(typeof request?.requestId, "string");
+      const sessionId = request.sessionId;
+      dsh.push(sessionId, turn("assistant/message", 12, {
+        turn: 1,
+        message: { content: [{ type: "text", text: "正在查资料" }] },
+        source: { kind: "assistant", rpcId: request.requestId },
+      }));
+      dsh.push(sessionId, turn("assistant/message", 13, {
+        turn: 1,
+        message: { content: [{ type: "text", text: "完整回答" }] },
+        source: { kind: "assistant", rpcId: request.requestId },
+      }));
+      await waitForInbox(origin, "正在查资料");
+      await waitForInbox(origin, "完整回答");
+      await waitForAgent(agent, () => {
+        const progress = agent.snapshot().bubbles.filter((item) => item.body === "正在查资料");
+        const full = agent.snapshot().bubbles.filter((item) => item.body === "完整回答");
+        return progress.length === 1 && full.length === 1 ? true : undefined;
+      });
+      const snapshot = agent.snapshot();
+      const progress = snapshot.bubbles.filter((item) => item.body === "正在查资料");
+      const full = snapshot.bubbles.filter((item) => item.body === "完整回答");
+      assert.equal(progress.length, 1);
+      assert.equal(full.length, 1);
+      assert.notEqual(progress[0].id, full[0].id);
+      assert.equal(progress[0].projection.entry_kind, "message");
+      assert.equal(full[0].projection.entry_kind, "message");
+      assert.equal(snapshot.bubbles.find((item) => item.client_id === "both-1").body, "CASE-BOTH 两句");
+      assert.equal(snapshot.bubbles.some((item) => item.body === "Still working."), false);
+      assert.equal(readRunCount(agentDir), 1);
+      agent.close();
+      closed = true;
+      const restarted = new PersonalAgent({
+        dataDir: agentDir,
+        kernel,
+        now: () => new Date("2026-12-18T06:05:00.000Z"),
+      });
+      try {
+        await restarted.start();
+        assert.equal(restarted.snapshot().bubbles.filter((item) => item.body === "正在查资料").length, 1);
+        assert.equal(restarted.snapshot().bubbles.filter((item) => item.body === "完整回答").length, 1);
+        assert.equal(readRunCount(agentDir), 1);
+      } finally {
+        restarted.close();
+      }
+    } finally {
+      if (!closed) agent.close();
+      await app.close();
+      await dsh.close();
+    }
+  });
 });
 
 function turn(type, seq, data) {

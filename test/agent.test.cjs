@@ -677,6 +677,98 @@ describe("personal agent", () => {
     agent.close();
   });
 
+  it("keeps two cited messages and does not treat the first as the final result", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.postMessage("先看空结果", "two-messages");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.complete(runId, "");
+    await agent.poll();
+    const starts = kernel.starts.length;
+    kernel.pushItem(runId, {
+      seq: 1,
+      kind: "source",
+      body: { thread_id: "sess-two", output: "unresolved", request_id: "prompt-two" },
+    });
+    kernel.pushItem(runId, { seq: 2, kind: "result", body: { evidence_event_ids: ["evt-progress"] } });
+    kernel.pushItem(runId, { seq: 3, kind: "result", body: { evidence_event_ids: ["evt-final"] } });
+    kernel.pushThreadEvent("sess-two", {
+      record_class: "utterance",
+      purpose: "message",
+      kind: "assistant",
+      direction: "inbound",
+      request_id: "prompt-two",
+      body_text: "正在查资料",
+      event: { id: "evt-progress", ingested_at: "2026-12-18T05:10:00.000Z", occurred_at: "2026-12-18T05:10:00.000Z" },
+    });
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-progress").body, "正在查资料");
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("没有收到可显示的结果")), true);
+    kernel.pushThreadEvent("sess-two", {
+      record_class: "utterance",
+      purpose: "message",
+      kind: "assistant",
+      direction: "inbound",
+      request_id: "prompt-two",
+      body_text: "完整回答",
+      event: { id: "evt-final", ingested_at: "2026-12-18T05:11:00.000Z", occurred_at: "2026-12-18T05:11:00.000Z" },
+    });
+    await agent.poll();
+    const progress = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-progress");
+    const finalAnswer = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-final");
+    assert.equal(progress.body, "正在查资料");
+    assert.equal(finalAnswer.body, "完整回答");
+    assert.equal(finalAnswer.kind, "text");
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body === "正在查资料" || bubble.body === "完整回答").length, 2);
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("没有收到可显示的结果")), false);
+    assert.equal(kernel.starts.length, starts);
+    agent.close();
+  });
+
+  it("keeps the same request id inside the session that received it", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.postMessage("第一件", "scope-a");
+    const runA = kernel.starts[0].returned.run_id;
+    kernel.complete(runA, "");
+    await agent.poll();
+    await agent.postMessage("第二件", "scope-b");
+    const runB = kernel.starts[1].returned.run_id;
+    kernel.complete(runB, "");
+    await agent.poll();
+    const starts = kernel.starts.length;
+    kernel.pushItem(runA, {
+      seq: 1,
+      kind: "source",
+      body: { thread_id: "sess-a", output: "unresolved", request_id: "prompt-shared" },
+    });
+    kernel.pushItem(runB, {
+      seq: 1,
+      kind: "source",
+      body: { thread_id: "sess-b", output: "unresolved", request_id: "prompt-shared" },
+    });
+    kernel.pushItem(runB, { seq: 2, kind: "result", body: { evidence_event_ids: ["evt-b"], association: "bound", request_id: "prompt-shared", thread_id: "sess-b" } });
+    kernel.pushThreadEvent("sess-b", {
+      record_class: "utterance",
+      purpose: "message",
+      kind: "assistant",
+      direction: "inbound",
+      request_id: "prompt-shared",
+      body_text: "只属于第二件",
+      event: { id: "evt-b", ingested_at: "2026-12-18T05:20:00.000Z", occurred_at: "2026-12-18T05:20:00.000Z" },
+    });
+    await agent.poll();
+    const answer = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-b");
+    const first = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "scope-a");
+    const second = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "scope-b");
+    assert.equal(answer.kind, "text");
+    assert.equal(answer.projection.association, "bound");
+    assert.equal(answer.created_at.startsWith(second.created_at), true);
+    assert.equal(answer.created_at.startsWith(first.created_at), false);
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.id === `b-${runA}-empty`), true);
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.id === `b-${runB}-empty`), false);
+    assert.equal(kernel.starts.length, starts);
+    agent.close();
+  });
+
   it("projects an unproven source as unresolved and continues without rerunning", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     await agent.postMessage("去看一下", "unproven");
@@ -1326,6 +1418,124 @@ describe("personal agent", () => {
     later.close();
   });
 
+  it("keeps two cited answers and leaves the notice until both are visible", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.postMessage("查资料", "two-answers");
+    const user = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "two-answers");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.pushItem(runId, {
+      seq: 1,
+      kind: "source",
+      body: { thread_id: "sess-two", output: "unresolved", request_id: "prompt-two" },
+    });
+    kernel.complete(runId, "");
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.id === `b-${runId}-empty`), true);
+    kernel.pushItem(runId, { seq: 2, kind: "result", body: { evidence_event_ids: ["evt-e1"] } });
+    kernel.pushItem(runId, { seq: 3, kind: "result", body: { evidence_event_ids: ["evt-e2"] } });
+    kernel.pushThreadEvent("sess-two", assistantLine("evt-e1", "正在查资料", "prompt-two", "2026-12-18T03:50:00.000Z"));
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body === "正在查资料").length, 1);
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.id === `b-${runId}-empty`), true);
+    kernel.pushThreadEvent("sess-two", assistantLine("evt-e2", "完整回答", "prompt-two", "2026-12-18T03:51:00.000Z"));
+    kernel.pushThreadEvent("sess-two", assistantLine("evt-e1", "正在查资料", "prompt-two", "2026-12-18T03:52:00.000Z"));
+    await agent.poll();
+    const progress = agent.snapshot().bubbles.filter((bubble) => bubble.body === "正在查资料");
+    const full = agent.snapshot().bubbles.filter((bubble) => bubble.body === "完整回答");
+    assert.equal(progress.length, 1);
+    assert.equal(full.length, 1);
+    assert.equal(progress[0].id, "b-src-evt-e1");
+    assert.equal(full[0].id, "b-src-evt-e2");
+    assert.equal(progress[0].kind, "text");
+    assert.equal(full[0].role, "agent");
+    assert.equal(progress[0].created_at.startsWith(user.created_at), true);
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.id === `b-${runId}-empty`), false);
+    kernel.pushThreadEvent("sess-two", assistantLine("evt-e1", "正在查资料（修订）", "prompt-two", "2026-12-18T03:53:00.000Z"));
+    kernel.pushThreadEvent("sess-two", assistantLine("evt-copy", "完整回答", "prompt-two", "2026-12-18T03:54:00.000Z"));
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.id === "b-src-evt-e1" && bubble.body === "正在查资料（修订）").length, 1);
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body === "完整回答").length, 2);
+    assert.equal(kernel.starts.length, 1);
+    agent.close();
+    const restarted = new PersonalAgent({ dataDir, kernel });
+    await restarted.start();
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.id === "b-src-evt-e1").length, 1);
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.id === "b-src-evt-e2").length, 1);
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.id === "b-src-evt-copy").length, 1);
+    assert.equal(kernel.starts.length, 1);
+    restarted.close();
+
+    const { agent: later, kernel: laterKernel } = await openAgent();
+    await later.postMessage("先出引用", "two-first");
+    const run = laterKernel.starts[0].returned.run_id;
+    laterKernel.pushItem(run, {
+      seq: 1,
+      kind: "source",
+      body: { thread_id: "sess-order", output: "unresolved", request_id: "prompt-order" },
+    });
+    laterKernel.complete(run, "");
+    await later.poll();
+    laterKernel.pushItem(run, { seq: 2, kind: "result", body: { evidence_event_ids: ["evt-order-a"] } });
+    laterKernel.pushItem(run, { seq: 3, kind: "result", body: { evidence_event_ids: ["evt-order-b"] } });
+    await later.poll();
+    assert.equal(later.snapshot().bubbles.some((bubble) => bubble.id === `b-${run}-empty`), true);
+    laterKernel.pushThreadEvent("sess-order", assistantLine("evt-order-b", "完整回答", "prompt-order", "2026-12-18T03:56:00.000Z"));
+    laterKernel.pushThreadEvent("sess-order", assistantLine("evt-order-a", "正在查资料", "prompt-order", "2026-12-18T03:55:00.000Z"));
+    await later.poll();
+    assert.equal(later.snapshot().bubbles.filter((bubble) => bubble.id === "b-src-evt-order-a" && bubble.body === "正在查资料").length, 1);
+    assert.equal(later.snapshot().bubbles.filter((bubble) => bubble.id === "b-src-evt-order-b" && bubble.body === "完整回答").length, 1);
+    assert.equal(later.snapshot().bubbles.some((bubble) => bubble.id === `b-${run}-empty`), false);
+    assert.equal(laterKernel.starts.length, 1);
+    later.close();
+  });
+
+  it("keeps each shared request inside the session that received it", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("第一轮", "scope-a");
+      const first = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "scope-a");
+      const runA = kernel.starts[0].returned.run_id;
+      kernel.pushItem(runA, {
+        seq: 1,
+        kind: "source",
+        body: { thread_id: "sess-a", output: "unresolved", request_id: "req-shared" },
+      });
+      await agent.poll();
+      kernel.complete(runA, "");
+      await agent.poll();
+      await agent.postMessage("第二轮", "scope-b");
+      const second = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "scope-b");
+      const runB = kernel.starts[1].returned.run_id;
+      kernel.pushItem(runB, {
+        seq: 1,
+        kind: "source",
+        body: { thread_id: "sess-b", output: "unresolved", request_id: "req-shared" },
+      });
+      await agent.poll();
+      kernel.pushItem(runA, { seq: 2, kind: "result", body: { evidence_event_ids: ["evt-a"] } });
+      kernel.pushThreadEvent("sess-a", assistantLine("evt-a", "给第一轮", "req-shared", "2026-12-18T04:10:00.000Z"));
+      kernel.pushThreadEvent("sess-b", assistantLine("evt-b", "不该贴过来", "req-shared", "2026-12-18T04:11:00.000Z"));
+      await agent.poll();
+      const answer = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-a");
+      const other = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-b");
+      assert.equal(answer.kind, "text");
+      assert.equal(answer.role, "agent");
+      assert.equal(answer.body, "给第一轮");
+      assert.equal(answer.created_at.startsWith(first.created_at), true);
+      assert.equal(answer.created_at.startsWith(second.created_at), false);
+      assert.equal(other.kind, "text");
+      assert.equal(other.role, "agent");
+      assert.equal(other.body, "不该贴过来");
+      assert.equal(other.created_at.startsWith(second.created_at), true);
+      assert.equal(other.created_at.startsWith(first.created_at), false);
+      assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "scope-a").body, "第一轮");
+      assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "scope-b").body, "第二轮");
+      assert.equal(kernel.starts.length, 2);
+    } finally {
+      agent.close();
+    }
+  });
+
   it("keeps an unresolved empty result until the kernel names a session", async () => {
     const { agent, kernel } = await openAgent();
     try {
@@ -1587,6 +1797,112 @@ describe("personal agent", () => {
     assert.equal(note.value, "补充");
   });
 
+  it("keeps expanded progress, focus, and drafts across two open questions", () => {
+    const page = agentPageHtml();
+    assert.match(page, /data-unnamed/);
+    assert.match(page, /data-progress/);
+    assert.match(page, /没有可提交的身份/);
+    const progress = {
+      open: true,
+      getAttribute(name) {
+        return name === "data-progress" ? "b-act-1" : null;
+      },
+    };
+    let focused = null;
+    const draft = {
+      id: "draft",
+      value: "还没发出去",
+      selectionStart: 2,
+      selectionEnd: 4,
+      focus() { focused = "draft"; },
+      setSelectionRange(start, end) {
+        this.selectionStart = start;
+        this.selectionEnd = end;
+      },
+    };
+    const field = {
+      value: "草稿答案",
+      getAttribute(name) {
+        return name === "data-custom" ? "" : null;
+      },
+      focus() { focused = "field"; },
+      closest(selector) {
+        if (selector === "[data-card]") return card;
+        if (selector === "[data-question]") return question;
+        return null;
+      },
+    };
+    const question = {
+      getAttribute(name) {
+        return name === "data-question" ? "q-ok" : null;
+      },
+      querySelector(selector) {
+        return selector === "input[data-custom]" ? field : null;
+      },
+      querySelectorAll() {
+        return [];
+      },
+    };
+    const card = {
+      getAttribute(name) {
+        return name === "data-card" ? "card-1" : null;
+      },
+      querySelector(selector) {
+        return selector === '[data-question="q-ok"]' ? question : null;
+      },
+    };
+    const doc = {
+      activeElement: field,
+      getElementById(id) {
+        return id === "draft" ? draft : null;
+      },
+    };
+    let html = "";
+    const chat = {
+      markup: null,
+      ownerDocument: doc,
+      getAttribute(name) {
+        return name === "data-markup" ? this.markup : null;
+      },
+      setAttribute(name, value) {
+        if (name === "data-markup") this.markup = value;
+      },
+      querySelectorAll(selector) {
+        if (selector === "input") return [field];
+        if (selector === "details[open]") return [progress];
+        return [];
+      },
+      querySelector(selector) {
+        if (selector === '[data-card="card-1"]') return card;
+        if (selector === 'details[data-progress="b-act-1"]') return progress;
+        return null;
+      },
+      set innerHTML(value) {
+        html = value;
+        progress.open = false;
+        field.value = "";
+        focused = null;
+      },
+      get innerHTML() {
+        return html;
+      },
+    };
+    const next = '<div data-card="card-1"><div data-question="q-ok"></div><div data-unnamed="1">这道不能提交</div><details data-progress="b-act-1"></details></div>';
+    retainCardChoices(chat, next);
+    assert.equal(progress.open, true);
+    assert.equal(field.value, "草稿答案");
+    assert.equal(focused, "field");
+    assert.equal(draft.value, "还没发出去");
+    assert.match(html, /这道不能提交/);
+    doc.activeElement = draft;
+    retainCardChoices(chat, `${next}<span>更新</span>`);
+    assert.equal(focused, "draft");
+    assert.equal(draft.selectionStart, 2);
+    assert.equal(draft.selectionEnd, 4);
+    assert.equal(draft.value, "还没发出去");
+    assert.equal(progress.open, true);
+  });
+
   it("serves the page only to the extension host", async () => {
     const { agent } = await openAgent();
     const server = await startAgentServer({ agent, pageSecret: "page-secret", port: 0, pollMs: 60_000 });
@@ -1639,6 +1955,36 @@ describe("personal agent", () => {
       assert.equal(kernel.answers.length, 1);
       assert.equal(kernel.answers[0].input.answers[0].selected[0], "对");
       assert.equal(agent.snapshot().cards.find((item) => item.id === card.id).status, "done");
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("keeps a question without a submit id and refuses the rest of the card", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("两道题", "ask-two");
+      const run = kernel.runs.get(kernel.starts[0].returned.run_id);
+      run.status = "waiting_human";
+      run.questions = [{
+        question_id: "q_bbbbbbbbbbbbbbbbbbbbbbbb",
+        prompt: "两道题",
+        options: [],
+        items: [
+          { id: "q-ok", prompt: "可以答", options: [], multi: false, custom: true },
+          { id: "", prompt: "这道不能提交", options: ["甲"], multi: false, custom: false },
+        ],
+      }];
+      await agent.poll();
+      const cards = agent.snapshot().cards.filter((item) => item.type === "question");
+      assert.equal(cards.length, 1);
+      assert.equal(cards[0].payload.items.some((item) => item.id === "" && item.prompt === "这道不能提交"), true);
+      await assert.rejects(
+        () => agent.answer(cards[0].id, [{ id: "q-ok", selected: [], custom: "好" }]),
+        /没有可提交的身份/,
+      );
+      assert.equal(kernel.answers.length, 0);
+      assert.equal(agent.snapshot().cards.find((item) => item.id === cards[0].id).status, "open");
     } finally {
       agent.close();
     }
@@ -3516,6 +3862,13 @@ describe("question answers", () => {
       validateAnswers([{ id: "q", options: ["对"], custom: true }], [{ id: "q", selected: [], custom: "改成 300" }]),
       [],
     );
+    assert.deepEqual(
+      validateAnswers(
+        [{ id: "q", options: [], custom: true }, { id: "", prompt: "不能提交" }],
+        [{ id: "q", selected: [], custom: "好" }],
+      ),
+      ["有一道题没有可提交的身份，不能提交其余回答"],
+    );
   });
 });
 
@@ -3544,6 +3897,7 @@ describe("kernel http client", () => {
             questions: [
               { id: "q", prompt: "继续吗？", multi_select: true, allow_custom: true, options: [{ label: "继续" }] },
               { id: "note", prompt: "补充" },
+              { prompt: "不能提交的题", options: [{ label: "甲" }] },
             ],
           },
         }],
@@ -3567,6 +3921,8 @@ describe("kernel http client", () => {
       assert.equal(run.questions[0].items[1].options.length, 0);
       assert.equal(run.questions[0].items[1].custom, true);
       assert.equal(run.questions[0].items[1].multi, false);
+      assert.equal(run.questions[0].items[2].id, "");
+      assert.equal(run.questions[0].items[2].prompt, "不能提交的题");
       assert.equal(run.source_thread_id, "sess-http");
     } finally {
       server.close();
@@ -3593,7 +3949,7 @@ describe("kernel http client", () => {
     assert.match(html, /item\.disabled = true/);
     assert.match(html, /bubble\.kind === "activity"/);
     assert.match(html, /class="activity-fact"/);
-    assert.match(html, /<details><summary>/);
+    assert.match(html, /<details data-progress="[^"]+"><summary>/);
     assert.match(html, /activity-progress/);
     assert.match(html, /<summary>进度<\/summary>/);
     assert.match(html, /isShownAnswer/);
@@ -3891,6 +4247,18 @@ async function openSend(agent, kernel) {
   kernel.complete(kernel.starts[0].returned.run_id, "SEND demo:room\n本周合计 200");
   await agent.poll();
   return agent.snapshot().cards.find((card) => card.type === "send");
+}
+
+function assistantLine(id, text, requestId, at) {
+  return {
+    record_class: "utterance",
+    purpose: "message",
+    kind: "assistant",
+    direction: "inbound",
+    request_id: requestId,
+    body_text: text,
+    event: { id, ingested_at: at, occurred_at: at },
+  };
 }
 
 async function openAgent() {
