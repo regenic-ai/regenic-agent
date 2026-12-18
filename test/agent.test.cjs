@@ -154,9 +154,10 @@ describe("personal agent", () => {
       assert.equal(kernel.starts[2].continue, undefined);
       assert.notEqual(kernel.starts[2].chainId, kernel.starts[1].chainId);
       assert.equal(kernel.starts[2].task.includes("用下面的行首回复"), true);
-      assert.match(kernel.starts[2].task, /近期对话/);
-      assert.match(kernel.starts[2].task, /收到一/);
-      assert.match(kernel.starts[2].task, /收到二/);
+      assert.equal(kernel.starts[1].context, undefined);
+      assert.equal(kernel.starts[2].context.type, "recent_conversation");
+      assert.deepEqual(kernel.starts[2].context.messages.map((item) => item.text), ["一", "收到一", "二", "收到二"]);
+      assert.equal(kernel.starts[2].task.includes("收到一"), false);
       assert.equal(kernel.starts[2].task.match(/三/g).length, 1);
     } finally {
       agent.close();
@@ -172,9 +173,12 @@ describe("personal agent", () => {
       await agent.acceptMessages([{ text: "当前问题", clientId: "warm-2" }, { text: "以后再问", clientId: "warm-3" }]);
       await agent.poll();
       const instruction = kernel.starts[1].task;
-      assert.match(instruction, /上下文标记/);
-      assert.match(instruction, /先前回答/);
+      const messages = kernel.starts[1].context.messages.map((item) => item.text);
+      assert.deepEqual(messages, ["上下文标记", "先前回答"]);
+      assert.equal(instruction.includes("上下文标记"), false);
+      assert.equal(instruction.includes("先前回答"), false);
       assert.equal(instruction.includes("以后再问"), false);
+      assert.equal(JSON.stringify(kernel.starts[1].context).includes("以后再问"), false);
       assert.equal(instruction.match(/当前问题/g).length, 1);
     } finally {
       agent.close();
@@ -2412,6 +2416,48 @@ describe("kernel http client", () => {
       server.close();
     }
   });
+
+  it("posts recent conversation on the context field, not inside the task", async () => {
+    const { createServer } = require("node:http");
+    let posted = null;
+    const server = createServer((request, response) => {
+      const chunks = [];
+      request.on("data", (chunk) => chunks.push(chunk));
+      request.on("end", () => {
+        posted = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        response.end(JSON.stringify({
+          run_id: "run-ctx",
+          chain_id: posted.chain_id,
+          executor_id: posted.executor_id,
+          status: "running",
+          questions: [],
+        }));
+      });
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const kernel = createHttpKernel({
+        origin: `http://127.0.0.1:${server.address().port}`,
+        personalKey: "key",
+      });
+      const context = {
+        type: "recent_conversation",
+        messages: [{ role: "user", text: "上一句" }, { role: "assistant", text: "先前回答" }],
+      };
+      await kernel.startRun({
+        chainId: "front-1",
+        executorId: "inst-http",
+        task: "当前问题",
+        clientRequestId: "turn-1",
+        context,
+      });
+      assert.equal(posted.task, "当前问题");
+      assert.deepEqual(posted.context, context);
+      assert.equal(posted.task.includes("上一句"), false);
+    } finally {
+      server.close();
+    }
+  });
 });
 
 function chromeBinary() {
@@ -2590,7 +2636,8 @@ class FakeKernel {
     }
     const prior = this.starts.find((item) => item.clientRequestId === input.clientRequestId);
     if (prior) {
-      if (prior.task !== input.task || prior.chainId !== input.chainId || prior.executorId !== input.executorId) {
+      if (prior.task !== input.task || prior.chainId !== input.chainId || prior.executorId !== input.executorId
+        || JSON.stringify(prior.context ?? null) !== JSON.stringify(input.context ?? null)) {
         throw new KernelRequestError(409, "request_conflict", "conflict");
       }
       return prior.returned;

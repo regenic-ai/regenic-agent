@@ -27,6 +27,8 @@ export interface StartRunInput {
   executorId: string;
   task: string;
   clientRequestId: string;
+  /** Structured recent conversation. The kernel places it after the task as CONTEXT. */
+  context?: { type: "recent_conversation"; messages: Array<{ role: "user" | "assistant"; text: string }> };
   /** Ask the kernel to reuse the previous agent session on this chain. */
   continue?: boolean;
 }
@@ -54,6 +56,22 @@ export interface RunItemView {
   seq: number;
   kind: string;
   body: Record<string, unknown>;
+}
+
+/** Transcript activity or an open turn on this run. Transcript text is not a signal. */
+export function transcriptShowsWork(item: RunItemView): boolean {
+  if (item.kind !== "transcript") return false;
+  if (item.body.activity === "working") return true;
+  const turn = item.body.turn;
+  if (!turn || typeof turn !== "object" || Array.isArray(turn)) return false;
+  return (turn as Record<string, unknown>).state === "open";
+}
+
+/** Result item summary. An empty string is not a result. */
+export function resultItemSummary(item: RunItemView): string | undefined {
+  if (item.kind !== "result") return undefined;
+  const summary = item.body.summary;
+  return typeof summary === "string" && summary.trim() ? summary : undefined;
 }
 
 export interface ReplyRequest {
@@ -137,6 +155,7 @@ export function createHttpKernel(options: {
         task: input.task,
         deliver: { kind: "none" },
         client_request_id: input.clientRequestId,
+        ...(input.context ? { context: input.context } : {}),
         ...(input.continue ? { continue: true } : {}),
       });
       return snapshotFrom(body);

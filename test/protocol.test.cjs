@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { describe, it } = require("node:test");
-const { parseAgentText, composeInstruction } = require("../dist/protocol");
+const { parseAgentText, composeInstruction, recentConversationContext } = require("../dist/protocol");
 
 describe("agent text protocol", () => {
   it("keeps a plain reply as one say", () => {
@@ -63,7 +63,24 @@ describe("agent text protocol", () => {
   it("puts the protocol in the instruction and not an executor name", () => {
     const text = composeInstruction({ memory: "# 规则\n（空）", envelope: "[时间 · 主聊天]\n你好" });
     assert.match(text, /SAY/);
+    assert.match(text, /CONTEXT/);
     assert.match(text, /你好/);
     assert.equal(/dsh|cursor/i.test(text), false);
+  });
+
+  it("builds recent conversation as context and leaves the current message out", () => {
+    const bubbles = [
+      { id: "u1", role: "user", kind: "text", turn_state: "done", body: "上下文标记" },
+      { id: "a1", role: "agent", kind: "text", turn_state: "done", body: "先前回答" },
+      { id: "card", role: "agent", kind: "card", turn_state: "done", body: "不要带上卡片" },
+      { id: "u2", role: "user", kind: "text", turn_state: "pending", body: "当前问题" },
+      { id: "u3", role: "user", kind: "text", turn_state: "pending", body: "以后再问" },
+    ];
+    const context = recentConversationContext(bubbles, "u2");
+    assert.deepEqual(context.messages, [
+      { role: "user", text: "上下文标记" },
+      { role: "assistant", text: "先前回答" },
+    ]);
+    assert.equal(recentConversationContext(bubbles, "missing"), undefined);
   });
 });

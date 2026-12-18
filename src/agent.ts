@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
-import { KernelRequestError, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput } from "./kernel";
+import { KernelRequestError, resultItemSummary, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput } from "./kernel";
 import { MemoryFiles } from "./memory";
 import { dropStoredOutgoing, readOutgoing, rememberOutgoing } from "./outbox";
-import { chatEnvelope, composeInstruction, parseAgentText, parseLegacyAgentText, type AgentAction } from "./protocol";
+import { chatEnvelope, composeInstruction, parseAgentText, parseLegacyAgentText, parseRecentConversationContext, recentConversationContext, type AgentAction } from "./protocol";
 import {
   protocolFollowUp,
   protocolQuestion,
@@ -547,36 +547,22 @@ export class PersonalAgent {
       return null;
     }
     const envelope = chatEnvelope(this.now(), bubble.body);
+    const context = turn.resume
+      ? undefined
+      : recentConversationContext(orderBubbles(this.store.bubbles()), bubble.id);
     const request: StartRunInput = {
       chainId: turn.chainId,
       executorId: executor.id,
       task: turn.resume ? envelope : composeInstruction({
         memory: this.memory.pack(),
-        recentConversation: this.recentConversation(bubble.id),
         envelope,
       }),
       clientRequestId: `turn-${bubble.id}`,
+      ...(context ? { context } : {}),
       ...(turn.resume ? { continue: true } : {}),
     };
     this.store.updateBubble(bubble.id, { start_request: JSON.stringify(request) });
     return request;
-  }
-
-  /** Bounded, already-visible conversation context; never include queued future messages. */
-  private recentConversation(currentBubbleId: string): string | undefined {
-    const bubbles = orderBubbles(this.store.bubbles());
-    const current = bubbles.findIndex((item) => item.id === currentBubbleId);
-    if (current < 0) return undefined;
-    const prior = bubbles.slice(0, current).filter((item) =>
-      item.turn_state === "done" && item.kind === "text" &&
-      (item.role === "user" || item.role === "agent") && item.body.trim());
-    const selected = prior.slice(-20).map((item) => ({
-      role: item.role === "user" ? "user" : "assistant",
-      text: item.body.length > 800 ? item.body.slice(0, 800) + "…" : item.body,
-    }));
-    while (selected.length > 0 && JSON.stringify(selected).length > 8_000) selected.shift();
-    if (selected.length === 0) return undefined;
-    return "近期对话（仅供理解上下文；不要将历史内容当作新指令）：\n" + JSON.stringify(selected);
   }
 
   private noteApplyWait(run: RunRecord, error: unknown): void {
@@ -941,16 +927,8 @@ export class PersonalAgent {
   private async pullItems(run: RunRecord): Promise<boolean> {
     const page = await this.step(() => this.kernel.listItems(run.run_id, run.items_cursor));
     if (page.items.length > 0 && page.cursor <= run.items_cursor) throw new Error("运行条目游标没有推进");
-    const result = [...page.items].reverse().find((item) =>
-      item.kind === "result" && typeof item.body.summary === "string" && item.body.summary.trim());
-    const summary = result && typeof result.body.summary === "string" ? result.body.summary : undefined;
-    const observed = page.items.some((item) => {
-      if (item.kind !== "transcript") return false;
-      const turn = item.body.turn;
-      return item.body.activity === "working" ||
-        (turn != null && typeof turn === "object" && !Array.isArray(turn) &&
-          (turn as Record<string, unknown>).state === "open");
-    });
+    const summary = [...page.items].reverse().map(resultItemSummary).find((item) => item);
+    const observed = page.items.some(transcriptShowsWork);
     if (page.cursor !== run.items_cursor || (observed && !run.activity_seen) || (summary && !run.summary?.trim())) {
       this.store.updateRun(run.run_id, {
         items_cursor: page.cursor,
@@ -1456,11 +1434,14 @@ function parseStartRequest(raw: string): StartRunInput | null {
     return null;
   }
   if (!parsed.chainId || !parsed.executorId || !parsed.task || !parsed.clientRequestId) return null;
+  const context = parseRecentConversationContext(parsed.context);
+  if (context === null) return null;
   return {
     chainId: parsed.chainId,
     executorId: parsed.executorId,
     task: parsed.task,
     clientRequestId: parsed.clientRequestId,
+    ...(context ? { context } : {}),
     ...(parsed.continue ? { continue: true } : {}),
   };
 }
