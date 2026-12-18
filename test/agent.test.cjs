@@ -1739,6 +1739,51 @@ describe("personal agent", () => {
     }
   });
 
+  it("shows one card per open question and submits the group once", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("两问", "parallel-q");
+      const run = kernel.runs.get(kernel.starts[0].returned.run_id);
+      run.status = "waiting_human";
+      run.questions = [{
+        question_id: "q_parallel",
+        prompt: "渠道？\n范围？",
+        options: ["文件", "今天"],
+        items: [
+          { id: "channel", prompt: "渠道？", options: ["文件", "邮件"], multi: false, custom: false },
+          { id: "scope", prompt: "范围？", options: ["今天", "本周"], multi: false, custom: false },
+        ],
+      }];
+      await agent.poll();
+      const cards = agent.snapshot().cards.filter((card) => card.question_id === "q_parallel");
+      assert.equal(cards.length, 2);
+      assert.deepEqual(cards.map((card) => card.payload.items.map((item) => item.id)).sort(), [["channel"], ["scope"]]);
+      const channel = cards.find((card) => card.payload.items[0].id === "channel");
+      const scope = cards.find((card) => card.payload.items[0].id === "scope");
+      await agent.answer(channel.id, [{ id: "channel", selected: ["文件"] }]);
+      assert.equal(kernel.answers.length, 0);
+      assert.equal(kernel.starts.length, 1);
+      const held = agent.snapshot().cards.find((card) => card.id === channel.id);
+      assert.equal(held.status, "open");
+      assert.match(held.payload.notice, /其余问题/);
+      assert.equal(agent.snapshot().cards.find((card) => card.id === scope.id).status, "open");
+      await agent.answer(scope.id, [{ id: "scope", selected: ["今天"] }]);
+      assert.equal(kernel.answers.length, 1);
+      assert.equal(kernel.answers[0].input.questionId, "q_parallel");
+      assert.deepEqual(
+        kernel.answers[0].input.answers.map((item) => [item.id, item.selected[0]]),
+        [["channel", "文件"], ["scope", "今天"]],
+      );
+      assert.equal(kernel.starts.length, 1);
+      assert.equal(
+        agent.snapshot().cards.filter((card) => card.question_id === "q_parallel" && card.status === "done").length,
+        2,
+      );
+    } finally {
+      agent.close();
+    }
+  });
+
   it("continues each background task from its own question, including after a restart", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     await agent.postMessage("两件事", "c1");

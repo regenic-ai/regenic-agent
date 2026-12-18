@@ -202,6 +202,15 @@ export class PersonalAgent {
         return;
       }
       const payload = this.readQuestion(card);
+      const group = this.orderedQuestionGroup(card);
+      if (group.some((item) => item.id !== card.id && (
+        item.status === "done" || item.status === "submitting" || item.status === "checking" || item.status === "continuing"
+      ))) {
+        if (group.some((item) => item.status === "done")) {
+          this.store.updateCard(card.id, { status: "done" });
+        }
+        return;
+      }
       const problems = validateAnswers(payload.items, answers);
       if (problems.length > 0) {
         this.saveQuestion(card.id, { notice: problems.join("；") });
@@ -213,6 +222,12 @@ export class PersonalAgent {
         ...(item.custom?.trim() ? { custom: item.custom.trim() } : {}),
       }));
       this.saveQuestion(card.id, { notice: null, answer: clean });
+      const unmet = group.filter((item) => item.id !== card.id && !this.readQuestion(item).answer);
+      if (unmet.length > 0) {
+        this.saveQuestion(card.id, { notice: "已记下，还差其余问题" });
+        return;
+      }
+      const combined = group.flatMap((item) => item.id === card.id ? clean : (this.readQuestion(item).answer ?? []));
       if (payload.source === "protocol") {
         const requestId = `follow-${card.id}-${this.createId()}`;
         this.store.updateCard(card.id, { status: "continuing", client_request_id: requestId });
@@ -228,7 +243,7 @@ export class PersonalAgent {
         const receipt = await this.step(() => this.kernel.answerRun(runId, {
           questionId,
           clientRequestId: requestId,
-          answers: clean,
+          answers: combined,
         }));
         this.applyReceipt(card.id, receipt);
       } catch (error) {
@@ -1383,38 +1398,95 @@ export class PersonalAgent {
 
   private syncQuestions(run: RunRecord, questions: RunQuestion[]): void {
     const open = new Set(questions.map((question) => question.question_id));
+    const liveItems = new Map<string, Set<string>>();
     const task = run.task_id ? this.store.tasks().find((item) => item.id === run.task_id) : undefined;
     for (const question of questions) {
-      if (this.store.cardByQuestion(run.run_id, question.question_id)) continue;
       const items = questionItems({ items: question.items, prompt: question.prompt, options: question.options });
-      const bubble = this.system(
-        "card",
-        task ? `${task.title}需要你确认` : (question.prompt || "需要你回答"),
-        task?.id ?? null,
+      liveItems.set(question.question_id, new Set(items.map((item) => item.id)));
+      const existing = this.store.cards().filter((card) =>
+        card.type === "question" && card.run_id === run.run_id && card.question_id === question.question_id
       );
-      this.store.insertCard({
-        id: `card-${this.createId()}`,
-        bubble_id: bubble.id,
-        type: "question",
-        status: "open",
-        run_id: run.run_id,
-        question_id: question.question_id,
-        client_request_id: null,
-        payload: JSON.stringify({
-          source: "run",
-          task_id: task?.id ?? null,
-          chain_id: run.chain_id,
-          notice: null,
-          prompt: question.prompt,
-          options: question.options,
+      const bundled = existing.some((card) => this.readQuestion(card).items.length > 1);
+      if (bundled || items.length <= 1) {
+        if (existing.length > 0) continue;
+        this.openQuestionCard(
+          run,
+          task,
+          question,
           items,
-        }),
+          task ? `${task.title}需要你确认` : (question.prompt || "需要你回答"),
+        );
+        continue;
+      }
+      items.forEach((item, index) => {
+        if (existing.some((card) => this.readQuestion(card).items[0]?.id === item.id)) return;
+        this.openQuestionCard(
+          run,
+          task,
+          question,
+          [item],
+          task ? `${task.title}需要你确认` : (item.prompt || "需要你回答"),
+          index,
+        );
       });
     }
     for (const card of this.store.cards()) {
       if (card.run_id !== run.run_id || card.status !== "open" || !card.question_id) continue;
-      if (!open.has(card.question_id)) this.store.updateCard(card.id, { status: "expired" });
+      if (!open.has(card.question_id)) {
+        this.store.updateCard(card.id, { status: "expired" });
+        continue;
+      }
+      const items = this.readQuestion(card).items;
+      const live = liveItems.get(card.question_id);
+      if (items.length === 1 && live && !live.has(items[0]?.id ?? "")) {
+        this.store.updateCard(card.id, { status: "expired" });
+      }
     }
+  }
+
+  private openQuestionCard(
+    run: RunRecord,
+    task: { id: string; title: string } | undefined,
+    question: RunQuestion,
+    items: ReturnType<typeof questionItems>,
+    body: string,
+    ordinal?: number,
+  ): void {
+    const bubble = this.system("card", body, task?.id ?? null);
+    this.store.insertCard({
+      id: `card-${this.createId()}`,
+      bubble_id: bubble.id,
+      type: "question",
+      status: "open",
+      run_id: run.run_id,
+      question_id: question.question_id,
+      client_request_id: null,
+      payload: JSON.stringify({
+        source: "run",
+        task_id: task?.id ?? null,
+        chain_id: run.chain_id,
+        notice: null,
+        prompt: question.prompt,
+        options: question.options,
+        items,
+        ...(ordinal !== undefined ? { ordinal } : {}),
+      }),
+    });
+  }
+
+  /** Cards that share one host question. A single card stays a group of one. */
+  private orderedQuestionGroup(card: CardRecord): CardRecord[] {
+    if (!card.run_id || !card.question_id) return [card];
+    const group = this.store.cards().filter((item) =>
+      item.type === "question" && item.run_id === card.run_id && item.question_id === card.question_id
+    );
+    const cards = group.length > 0 ? group : [card];
+    return [...cards].sort((left, right) => this.cardOrdinal(left) - this.cardOrdinal(right) || left.id.localeCompare(right.id));
+  }
+
+  private cardOrdinal(card: CardRecord): number {
+    const raw = JSON.parse(card.payload) as { ordinal?: unknown };
+    return typeof raw.ordinal === "number" ? raw.ordinal : 0;
   }
 
   private async applyText(run: RunRecord, summary: string): Promise<void> {
@@ -1836,8 +1908,12 @@ export class PersonalAgent {
 
   private applyReceipt(cardId: string, receipt: AnswerReceipt): void {
     if (receipt.status === "accepted") {
-      this.store.updateCard(cardId, { status: "done" });
-      this.saveQuestion(cardId, { notice: null });
+      const card = this.store.card(cardId);
+      const group = card ? this.orderedQuestionGroup(card) : [];
+      for (const item of group.length > 0 ? group : [{ id: cardId }]) {
+        this.store.updateCard(item.id, { status: "done" });
+        this.saveQuestion(item.id, { notice: null });
+      }
       return;
     }
     if (receipt.status === "rejected") {
