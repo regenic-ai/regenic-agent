@@ -34,7 +34,7 @@
     "build": "tsc -p tsconfig.json",
     "prepublishOnly": "npm run build",
     "start": "node --experimental-sqlite dist/main.js",
-    "test": "tsc -p tsconfig.json && node --experimental-sqlite --test --test-concurrency=1 test/*.test.cjs",
+    "test": "tsc -p tsconfig.json && node --experimental-sqlite --test --test-concurrency=1 test/*.test.cjs test/*.integration.cjs",
     "test:kernel": "tsc -p tsconfig.json && node --experimental-sqlite --test test/kernel-questions.integration.cjs",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },

@@ -923,6 +923,7 @@ describe("personal agent", () => {
     assert.equal(snapshot.bubbles.some((bubble) => bubble.body.includes("不该当标题")), false);
     assert.equal(snapshot.bubbles.find((bubble) => bubble.id === second.id).turn_state, "running");
     assert.equal(snapshot.cards.some((card) => card.payload.output === "unresolved"), true);
+    assert.equal(snapshot.sessions.some((item) => item.bubble_id === first.id && item.thread_id === "sess-shared"), true);
     assert.equal(kernel.starts.length, 2);
     await agent.poll();
     assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.id === "b-src-evt-owned-msg").length, 1);
@@ -3143,6 +3144,8 @@ describe("kernel http client", () => {
     const html = agentPageHtml();
     assert.match(html, /card\.type === "source"/);
     assert.match(html, /打开原会话/);
+    assert.match(html, /button\.dataset\.thread/);
+    assert.match(html, /source-open/);
     assert.match(html, /payload\.output === "unresolved"/);
     assert.match(html, /data-act="release"[^>]*>先继续/);
     assert.match(html, /data-act="leave"[^>]*>结束这一轮/);

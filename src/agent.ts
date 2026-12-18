@@ -49,6 +49,8 @@ export interface AgentSnapshot {
     /** Kernel time of the newest item on this run. Not proof of output. */
     updated_at?: string;
   }>;
+  /** Source session the kernel attached to a front message. Not inferred from time. */
+  sessions: Array<{ bubble_id: string; thread_id: string }>;
   tasks: TaskRecord[];
   cards: Array<Omit<CardRecord, "payload"> & { payload: unknown }>;
   memory: { about: string; rules: string; log: string };
@@ -365,11 +367,17 @@ export class PersonalAgent {
         ...(run.last_item_at ? { updated_at: run.last_item_at } : {}),
       }];
     });
+    const sessions = this.store.runs().flatMap((run) => {
+      const threadId = run.source_thread_id?.trim();
+      if (run.role !== "front" || !run.bubble_id || !threadId) return [];
+      return [{ bubble_id: run.bubble_id, thread_id: threadId }];
+    });
     return {
       executor_id: this.store.meta("executor_id"),
       executors: this.executors,
       bubbles: orderBubbles(this.store.bubbles()),
       activities,
+      sessions,
       tasks: this.store.tasks(),
       cards: cards.map((card) => ({
         ...card,

@@ -215,6 +215,7 @@ export function agentPageHtml(): string {
     .source-trail .source-body + .source-body,
     .source-trail .activity-fact + .source-body,
     .source-trail .source-body + .activity-fact { padding-top: 6px; box-shadow: inset 0 1px 0 var(--line-8); }
+    .source-trail .source-open { align-self: flex-start; margin: 2px 0 0; padding: 0; }
     .bubble.card.unresolved { box-shadow: var(--shadow-inline), inset 3px 0 0 var(--orange); }
     .bubble.card.settled { background: transparent; box-shadow: inset 0 0 0 1px var(--line-8); color: var(--muted); }
     .card-title { display: block; margin-bottom: 2px; color: var(--text); font-size: 14px; font-weight: 600; }
@@ -705,7 +706,7 @@ export function agentPageHtml(): string {
         return;
       }
       if (button.dataset.act === "thread") {
-        const threadId = card.dataset.thread || "";
+        const threadId = button.dataset.thread || (card && card.dataset.thread) || "";
         const bridge = window.regenic;
         if (threadId && bridge && typeof bridge.openRecord === "function") {
           bridge.openRecord({ target: "thread", record_id: threadId, thread_id: threadId });
@@ -783,7 +784,7 @@ export function agentPageHtml(): string {
           ? ' <button class="quiet" data-act="stop" data-task="' + escapeAttr(task.id) + '" type="button">停止</button>'
           : "";
         return '<div class="task">' + escapeText(task.title) + " · " + escapeText(task.status_line || task.status) + stop + "</div>";
-      }).join("") + renderConversation(state.bubbles, state.cards, state.activities || []));
+      }).join("") + renderConversation(state.bubbles, state.cards, state.activities || [], state.sessions || []));
       outgoing = outgoing.filter((item) => !state.bubbles.some((bubble) => bubble.client_id === item.clientId));
       renderOutgoing();
       if (nearBottom) conversation.scrollTop = conversation.scrollHeight;
@@ -795,10 +796,12 @@ export function agentPageHtml(): string {
         memory.setAttribute("data-markup", nextMemory);
       }
     }
-    function renderConversation(bubbles, cards, activities) {
+    function renderConversation(bubbles, cards, activities, sessions) {
       let html = "";
+      let anchor = "";
       for (let index = 0; index < bubbles.length; ) {
         const bubble = bubbles[index];
+        if (bubble.role === "user") anchor = bubble.id;
         const quoted = bubble.kind === "source" || (bubble.kind === "activity" && bubble.body.indexOf("来源会话 · ") === 0);
         const owned = bubble.kind === "activity" && !quoted;
         if (quoted || owned) {
@@ -810,7 +813,8 @@ export function agentPageHtml(): string {
             group.push(next);
             index += 1;
           }
-          html += renderSourceTrail(group, quoted);
+          const session = quoted ? (sessions || []).find((item) => item.bubble_id === anchor) : null;
+          html += renderSourceTrail(group, quoted, session ? session.thread_id : "");
           continue;
         }
         html += renderBubble(bubble, cards, activities);
@@ -818,7 +822,7 @@ export function agentPageHtml(): string {
       }
       return html;
     }
-    function renderSourceTrail(group, quoted) {
+    function renderSourceTrail(group, quoted, threadId) {
       const message = group.find((item) => item.kind === "source");
       const caption = message ? (message.note || "来源会话，未归属到某一轮") : (quoted ? "来源会话" : "");
       const lines = group.map((item) => {
@@ -831,7 +835,10 @@ export function agentPageHtml(): string {
         return '<div class="source-body">' + escapeText(item.body) + '</div>';
       }).join("");
       const head = caption ? '<div class="source-label">' + escapeText(caption) + '</div>' : "";
-      return '<div class="source-trail' + (message ? "" : " is-plain") + '">' + head + lines + '</div>';
+      const open = threadId
+        ? '<button class="quiet source-open" data-act="thread" data-thread="' + escapeAttr(threadId) + '" type="button">打开原会话</button>'
+        : "";
+      return '<div class="source-trail' + (message ? "" : " is-plain") + '">' + head + lines + open + '</div>';
     }
     function renderBubble(bubble, cards, activities) {
       const card = cards.find((item) => item.bubble_id === bubble.id);

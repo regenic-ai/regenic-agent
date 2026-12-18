@@ -1,0 +1,46 @@
+name: Kernel recovery
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-recovery-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  recovery:
+    name: Connector, kernel, and assistant
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: regenic-ai/regenic
+          path: regenic
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.14.0"
+          cache: pnpm
+          cache-dependency-path: regenic/pnpm-lock.yaml
+      - name: Build the kernel
+        working-directory: regenic
+        run: pnpm install --frozen-lockfile && pnpm --filter @regenic/api... build
+      - name: Install the assistant
+        run: npm install
+      - name: Run the cross-repository recovery test
+        run: npx tsc -p tsconfig.json && node --experimental-sqlite --test --test-concurrency=1 --test-timeout=120000 test/kernel-recovery.integration.cjs
+        env:
+          REGENIC_REPO: ${{ github.workspace }}/regenic
+          CI: "true"

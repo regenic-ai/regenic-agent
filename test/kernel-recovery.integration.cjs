@@ -8,12 +8,15 @@ const { describe, it } = require("node:test");
 const repo = process.env.REGENIC_REPO;
 const harnessPath = repo ? join(repo, "apps/api/test/personal-api-harness.cjs") : "";
 const harness = harnessPath && existsSync(harnessPath) ? require(harnessPath) : null;
+if ((process.env.CI === "true" || process.env.CI === "1") && !harness) {
+  throw new Error("CI requires REGENIC_REPO to point at a kernel checkout");
+}
 const { PersonalAgent } = require("../dist/agent");
 const { createHttpKernel } = require("../dist/kernel");
 const { agentPageHtml } = require("../dist/page");
 
 describe("sealed DSH answer through the real kernel", { skip: harness ? false : "set REGENIC_REPO to a kernel checkout" }, () => {
-  it("shows a later turn answer once after restart and opens the kernel session", { timeout: 60_000 }, async () => {
+  it("keeps a sealed turn's late reply labeled after a later run and a restart", { timeout: 90_000 }, async () => {
     const root = await harness.createRoot();
     const dsh = await harness.startDshWebStub();
     const database = join(root, "authority.db");
@@ -36,8 +39,8 @@ describe("sealed DSH answer through the real kernel", { skip: harness ? false : 
       });
       assert.equal(installed.status, 201, JSON.stringify(installed.body));
       await agent.start();
-      await agent.postMessage("CASE-LATE 看一下结果", "late-1");
-      const prompt = await waitFor(dsh.prompts, (items) => items.find((item) => JSON.stringify(item).includes("CASE-LATE")));
+      await agent.postMessage("CASE-SEAL 先看这一轮", "seal-1");
+      const prompt = await waitFor(dsh.prompts, (items) => items.find((item) => JSON.stringify(item).includes("CASE-SEAL")));
       const request = prompt.payload?.args?.request;
       assert.equal(typeof request?.requestId, "string");
       assert.equal(typeof request?.sessionId, "string");
@@ -45,31 +48,38 @@ describe("sealed DSH answer through the real kernel", { skip: harness ? false : 
       const threadId = `dsh:${sessionId}`;
       dsh.push(sessionId, turn("turn/start", 10, { turn: 1 }));
       dsh.push(sessionId, turn("user/message", 11, {
-        content: [{ type: "text", text: "CASE-LATE 看一下结果" }],
+        content: [{ type: "text", text: "CASE-SEAL 先看这一轮" }],
         source: { kind: "user", rpcId: request.requestId },
       }));
       dsh.push(sessionId, turn("turn/end", 12, { turn: 1, reason: { kind: "completed" } }));
       ageRuns(database);
-      const runId = await waitForAgent(agent, () => readRunId(agentDir));
       await waitForInbox(origin, `${sessionId}:12`);
-      await delay(4_000);
+      const runId = await waitForAgent(agent, () => readRunId(agentDir));
+      let sealed = false;
+      const sealStarted = Date.now();
+      while (Date.now() - sealStarted < 20_000) {
+        const run = await kernel.getRun(runId);
+        if (run.source_thread_id === threadId && (run.status === "completed" || run.status === "failed" || run.status === "cancelled")) {
+          sealed = true;
+          break;
+        }
+        await delay(250);
+      }
       await agent.poll();
-      const before = await kernel.getRun(runId);
-      assert.equal(before.source_thread_id, threadId);
-      assert.notEqual(before.status, "completed");
+      assert.equal(sealed, true);
+      assert.equal(readRunCount(agentDir), 1);
       assert.equal(agent.snapshot().bubbles.some((item) => item.body.includes("补回的回答")), false);
-      assert.equal(readSource(agentDir), threadId);
-      assert.match(agentPageHtml(), /data-act="thread"/);
-      assert.match(agentPageHtml(), /打开原会话/);
-      assert.equal(dsh.prompts.length, 1);
-      agent.close();
-      closed = true;
-
+      assert.equal(agent.snapshot().bubbles.some((item) => item.body === "Still working."), false);
+      await agent.postMessage("CASE-NEXT 下一件", "seal-2");
+      await waitFor(dsh.prompts, (items) => items.find((item) => JSON.stringify(item).includes("CASE-NEXT")));
       dsh.push(sessionId, turn("assistant/message", 13, {
         turn: 1,
-        message: { content: [{ type: "text", text: "SAY\n补回的回答" }] },
+        message: { content: [{ type: "text", text: "补回的回答" }] },
       }));
       ageRuns(database);
+      await waitForInbox(origin, "补回的回答");
+      agent.close();
+      closed = true;
       const restarted = new PersonalAgent({
         dataDir: agentDir,
         kernel,
@@ -78,22 +88,27 @@ describe("sealed DSH answer through the real kernel", { skip: harness ? false : 
       try {
         await restarted.start();
         await waitForAgent(restarted, () => {
-          const bubbles = restarted.snapshot().bubbles;
-          return bubbles.some((item) => item.body.includes("补回的回答")) ? true : undefined;
+          const shown = restarted.snapshot().bubbles.filter((item) => item.body.includes("补回的回答"));
+          return shown.length === 1 ? true : undefined;
         });
-        const shown = restarted.snapshot().bubbles.filter((item) => item.body.includes("补回的回答"));
+        const snapshot = restarted.snapshot();
+        const shown = snapshot.bubbles.filter((item) => item.body.includes("补回的回答"));
         assert.equal(shown.length, 1);
-        assert.equal(restarted.snapshot().bubbles.some((item) => item.id.endsWith("-empty")), false);
-        assert.equal(dsh.prompts.length, 1);
+        assert.equal(shown[0].kind, "source");
+        assert.equal(shown[0].role, "system");
+        assert.equal(shown[0].note, "来源会话，未归属到某一轮");
+        assert.equal(snapshot.sessions.some((item) => item.thread_id === threadId), true);
+        assert.equal(snapshot.bubbles.filter((item) => item.role !== "user" && item.body.includes("CASE-SEAL")).length, 0);
+        assert.equal(snapshot.bubbles.some((item) => item.body === "Still working."), false);
+        assert.equal(readRunCount(agentDir), 2);
+        assert.match(agentPageHtml(), /打开原会话/);
+        assert.match(agentPageHtml(), /data-thread/);
         await restarted.poll();
         assert.equal(restarted.snapshot().bubbles.filter((item) => item.body.includes("补回的回答")).length, 1);
-        assert.equal(dsh.prompts.length, 1);
+        assert.equal(readRunCount(agentDir), 2);
       } finally {
         restarted.close();
       }
-    } catch (error) {
-      console.error(error);
-      throw error;
     } finally {
       if (!closed) agent.close();
       await app.close();
@@ -192,6 +207,16 @@ describe("sealed DSH answer through the real kernel", { skip: harness ? false : 
 
 function turn(type, seq, data) {
   return { type, seq, time: Date.parse("2026-12-18T04:00:00.000Z") + seq, data };
+}
+
+function readRunCount(agentDir) {
+  const db = new DatabaseSync(join(agentDir, "agent.db"));
+  try {
+    const row = db.prepare("SELECT COUNT(*) AS n FROM runs WHERE role = 'front'").get();
+    return row?.n ?? 0;
+  } finally {
+    db.close();
+  }
 }
 
 function readRunId(agentDir) {
