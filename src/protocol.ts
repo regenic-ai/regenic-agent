@@ -152,6 +152,20 @@ export function chatEnvelope(now: Date, text: string): string {
   return `[${stamp} Asia/Shanghai · 主聊天]\n${text}`;
 }
 
+/**
+ * Visible answer of a protocol reply. Parsing does not send, create a task, or write memory.
+ * A plain sentence is returned as itself. A reply with directives keeps only SAY text;
+ * the original record is the detail.
+ */
+export function displayReply(input: string): { body: string; detail: string | null } {
+  const trimmed = input.replace(/\r\n/g, "\n").trim();
+  const actions = parseAgentText(trimmed);
+  const body = actions.flatMap((action) => action.type === "say" ? [action.text] : []).join("\n\n");
+  const structured = actions.some((action) => action.type !== "say" && action.type !== "quiet") || body !== trimmed;
+  if (!structured) return { body: trimmed, detail: null };
+  return { body, detail: trimmed };
+}
+
 function actionOf(block: { name: string; rest: string; body: string[] }): AgentAction[] {
   const body = block.body.join("\n").trim();
   if (block.name === "QUIET") return [{ type: "quiet" }];

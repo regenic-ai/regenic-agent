@@ -244,10 +244,10 @@ export function agentPageHtml(): string {
     .activity-meta { color: var(--subtle); font-size: 12px; }
     .activity-meta::before { content: "·"; margin-right: 9px; }
     .activity-fact { margin: 0; color: var(--muted); font-size: 12px; line-height: 18px; }
-    .activity-fact summary, .activity-progress > summary, .card-hint summary { cursor: pointer; }
-    .activity-progress > summary, .card-hint summary { color: var(--subtle); font-size: 12px; }
+    .activity-fact summary, .activity-progress > summary, .card-hint summary, .raw-record > summary { cursor: pointer; }
+    .activity-progress > summary, .card-hint summary, .raw-record > summary { color: var(--subtle); font-size: 12px; }
     .bubble.answer { font-size: 15px; }
-    .activity-fact pre { margin: 6px 0 0; max-height: 160px; overflow: auto; white-space: pre-wrap; word-break: break-word; color: var(--subtle); font: 12px/18px ui-monospace, monospace; }
+    .activity-fact pre, .raw-record pre { margin: 6px 0 0; max-height: 160px; overflow: auto; white-space: pre-wrap; word-break: break-word; color: var(--subtle); font: 12px/18px ui-monospace, monospace; }
     .source-trail {
       align-self: stretch;
       display: flex;
@@ -948,7 +948,10 @@ export function agentPageHtml(): string {
       const shownAnswer = bubble.projection && bubble.projection.entry_kind === "message" && bubble.projection.delivery === "shown";
       const klass = bubble.role === "user" ? "user" : (shownAnswer ? "agent answer" : "agent");
       const status = bubble.note || "";
-      const note = status ? '<span class="note">' + escapeText(status) + "</span>" : "";
+      const raw = status && /(^|\\n)(?:SAY|NOTE|QUIET|ASK|SEND|TASK|REMEMBER)(?:\\n| )/.test(status);
+      const note = raw
+        ? '<details class="raw-record" data-progress="' + escapeAttr(bubble.id) + '"><summary>原始记录</summary><pre>' + escapeText(status) + "</pre></details>"
+        : (status ? '<span class="note">' + escapeText(status) + "</span>" : "");
       const client = bubble.client_id ? ' data-client="' + escapeAttr(bubble.client_id) + '"' : "";
       if (!card) {
         const activity = activities.find((item) => item.bubble_id === bubble.id);

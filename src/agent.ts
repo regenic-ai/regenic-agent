@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
+import { keepFollowingSealedItems } from "./conversation-sync";
 import { KernelRequestError, sourceClaim, sourceOutputUnresolved, sourceRequestId, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput } from "./kernel";
 import type { EntryProjection } from "./projection";
 import { MessageProjector, collectResults } from "./message-projector";
@@ -804,26 +805,42 @@ export class PersonalAgent {
     const priorThread = run.source_thread_id;
     const key = `recovering:${run.run_id}`;
     if (this.store.meta(key) !== "1") this.store.setMeta(key, "1");
+    const before = run.items_cursor;
     const caughtUp = await this.pullItems(run);
     const latest = this.store.runs().find((item) => item.run_id === run.run_id) ?? run;
-    const summary = latest.summary?.trim();
-    if (!summary || !caughtUp) {
+    const summary = latest.summary?.trim() ?? "";
+    const listed = this.messages.usesResultList(latest);
+    if ((!summary && !listed) || !caughtUp) {
       if (!this.store.bubble(`b-${run.run_id}-empty`) || latest.source_thread_id !== priorThread) {
         this.showEmptyResult(latest);
       }
       return;
     }
     // Historical reconciliation is display-only. Do not replay sends or tasks.
-    const actions = latest.parser_version === 1 ? parseLegacyAgentText(summary) : parseAgentText(summary);
     this.store.transaction(() => {
-      actions.forEach((action, index) => {
-        if (action.type === "say") this.messages.showPrimary(latest, index, action.text, null);
-      });
-      this.messages.showAdditional(latest);
+      this.projectSealedReplies(latest, summary);
       this.clearEmptyResult(run.run_id);
       this.clearUnresolved(run.run_id);
-      this.store.setMeta(key, "0");
+      if (!keepFollowingSealedItems({
+        beforeCursor: before,
+        afterCursor: latest.items_cursor,
+        caughtUp,
+        hasSummary: !!summary || listed,
+      })) {
+        this.store.setMeta(key, "0");
+      }
     });
+  }
+
+  /** Saved result messages, or the summary when no result list exists. Display only. */
+  private projectSealedReplies(run: RunRecord, summary: string): void {
+    if (!this.messages.usesResultList(run)) {
+      const actions = run.parser_version === 1 ? parseLegacyAgentText(summary) : parseAgentText(summary);
+      actions.forEach((action, index) => {
+        if (action.type === "say") this.messages.showPrimary(run, index, action.text, null);
+      });
+    }
+    this.messages.showAdditional(run);
   }
 
   /**
@@ -1067,7 +1084,8 @@ export class PersonalAgent {
       this.rememberSource(local.run_id, snapshot.source_thread_id);
       this.showEmptyResult(this.store.runs().find((run) => run.run_id === local.run_id) ?? current);
     }
-    if (!stopped) await this.applyText(local, summary);
+    const fresh = this.store.runs().find((run) => run.run_id === local.run_id) ?? local;
+    if (!stopped) await this.applyText(fresh, summary, { skipSay: this.messages.usesResultList(fresh) });
     if (parseAgentText(summary).some((action) =>
       action.type === "say" || action.type === "ask" || action.type === "send" || action.type === "task")) {
       this.clearUnresolved(local.run_id);
@@ -1076,6 +1094,9 @@ export class PersonalAgent {
     const finished = this.store.runs().find((run) => run.run_id === local.run_id) ?? local;
     this.finishRun(finished);
     this.store.updateRun(local.run_id, { applied: 1, status: snapshot.status });
+    if (local.role === "front" && snapshot.status === "completed") {
+      this.store.setMeta(`recovering:${local.run_id}`, "1");
+    }
     if (local.parser_version === 1 && snapshot.status === "completed") this.recoverHiddenPlainReplies();
   }
 
@@ -1190,12 +1211,16 @@ export class PersonalAgent {
     return typeof raw.ordinal === "number" ? raw.ordinal : 0;
   }
 
-  private async applyText(run: RunRecord, summary: string): Promise<void> {
+  private async applyText(run: RunRecord, summary: string, options?: { skipSay?: boolean }): Promise<void> {
     const actions = run.parser_version === 1 ? parseLegacyAgentText(summary) : parseAgentText(summary);
     for (let index = 0; index < actions.length; index += 1) {
       const current = this.store.runs().find((item) => item.run_id === run.run_id);
       if (!current || current.apply_cursor > index) continue;
       const action = actions[index];
+      if (options?.skipSay && action?.type === "say") {
+        this.advance(run.run_id, index);
+        continue;
+      }
       if (action) await this.applyAction(run, action, index);
     }
   }

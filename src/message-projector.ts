@@ -1,6 +1,6 @@
 import { activityFactLabel, resultEvidenceIds, resultItemSummary, type RunItemView, type ThreadActivityFact, type ThreadSourceMessage } from "./kernel";
 import { activityFactId, linkedMessageId, projectEntry, sourceMessageId, type EntryProjection } from "./projection";
-import { parseAgentText } from "./protocol";
+import { displayReply, parseAgentText } from "./protocol";
 import { parseStartRequest } from "./start-request";
 import type { AgentStore, BubbleRecord, RunRecord } from "./store";
 
@@ -12,6 +12,14 @@ interface Reply {
 interface ResultPlan {
   primary: string | null;
   later: Reply[];
+  /** Result items are the message list. A terminal summary is not one of them. */
+  messages?: Reply[];
+}
+
+function validReplies(value: unknown): value is Reply[] {
+  return Array.isArray(value) && value.every((reply: Reply) =>
+    typeof reply?.text === "string" && (reply.entry === null || typeof reply.entry === "string")
+  );
 }
 
 function readPlan(raw: string | null): ResultPlan {
@@ -22,14 +30,47 @@ function readPlan(raw: string | null): ResultPlan {
       if (Array.isArray(saved)) {
         return { primary: null, later: saved.filter(text => typeof text === "string").map(text => ({ text, entry: null })) };
       }
-      if (Array.isArray(saved?.later) && saved.later.every((reply: Reply) =>
-        typeof reply?.text === "string" && (reply.entry === null || typeof reply.entry === "string")
-      )) return saved;
+      if (validReplies(saved?.later)) {
+        const plan: ResultPlan = {
+          primary: typeof saved.primary === "string" || saved.primary === null ? saved.primary : null,
+          later: saved.later,
+        };
+        if (validReplies(saved.messages)) plan.messages = saved.messages;
+        return plan;
+      }
     } catch {
       // Ignore malformed legacy state.
     }
   }
   return { primary: null, later: [] };
+}
+
+function visibleKey(text: string): string {
+  return parseAgentText(text).flatMap((action) => action.type === "say" ? [action.text] : []).join("\n");
+}
+
+function repliesFrom(text: string, entry: string | null): Reply[] {
+  return parseAgentText(text).flatMap((action) => action.type === "say" ? [action.text] : [])
+    .map((say, index) => ({ text: say, entry: index === 0 ? entry : null }));
+}
+
+/** Same entry updates one reply. The same text with another entry stays. Unlinked copies collapse. */
+function mergeReplies(existing: Reply[], incoming: Reply[]): Reply[] {
+  const merged = existing.map((reply) => ({ ...reply }));
+  for (const reply of incoming) {
+    if (reply.entry) {
+      const previous = merged.find((item) => item.entry === reply.entry);
+      if (previous) {
+        previous.text = reply.text;
+        continue;
+      }
+      merged.push(reply);
+      continue;
+    }
+    if (merged.some((item) => item.entry === null && item.text === reply.text)) continue;
+    merged.push(reply);
+  }
+  return merged;
 }
 
 /** Persist each summary's own identity alongside the page cursor, including an unlinked first reply. */
@@ -40,13 +81,30 @@ export function collectResults(run: RunRecord, items: RunItemView[]): { summary?
   });
   if (!results.length) return {};
   const plan = readPlan(run.more_messages);
-  const summary = results[0].text;
-  const first = run.summary?.trim() || summary;
-  if (!run.summary?.trim() || (!run.more_messages && first === summary.trim())) {
-    plan.primary = results.shift()!.entry;
+  const incoming = results.flatMap((result) => repliesFrom(result.text, result.entry));
+  if (!incoming.length) return {};
+  // A result list already replaced the terminal summary. Later pages append by id.
+  if (plan.messages) {
+    plan.messages = mergeReplies(plan.messages, incoming);
+    const more = JSON.stringify(plan);
+    return { more: more === run.more_messages ? undefined : more };
   }
+  const stored = run.summary?.trim() ?? "";
+  const storedKey = stored ? visibleKey(stored) : "";
+  const firstKey = visibleKey(results[0].text);
+  // The summary arrived first and is a different message. It is only a fallback.
+  if (stored && !run.more_messages && storedKey !== firstKey) {
+    plan.messages = mergeReplies([], incoming);
+    const more = JSON.stringify(plan);
+    return { more: more === run.more_messages ? undefined : more };
+  }
+  const summary = results[0].text;
+  const adoptFirst = !stored || (!run.more_messages && storedKey === firstKey);
+  if (adoptFirst) plan.primary = results.shift()!.entry;
   const known = new Set(plan.later.map(reply => reply.text));
-  for (const action of parseAgentText(first)) if (action.type === "say") known.add(action.text);
+  for (const action of parseAgentText(adoptFirst ? summary : stored || summary)) {
+    if (action.type === "say") known.add(action.text);
+  }
   for (const result of results) {
     const actions = parseAgentText(result.text);
     actions.forEach((action, index) => {
@@ -83,8 +141,22 @@ export class MessageProjector {
     this.showReply(run, entry, body, taskId, `b-${run.run_id}-${index}`, "0", index);
   }
 
+  /** Result items already name the messages, so the terminal summary is not shown again. */
+  usesResultList(run: RunRecord): boolean {
+    return !!readPlan(run.more_messages).messages;
+  }
+
   showAdditional(run: RunRecord): void {
-    readPlan(run.more_messages).later.forEach(({ text, entry }, index) => {
+    const plan = readPlan(run.more_messages);
+    if (plan.messages) {
+      const prefix = `b-${run.run_id}-`;
+      for (const bubble of this.store.bubbles()) {
+        const rest = bubble.id.startsWith(prefix) ? bubble.id.slice(prefix.length) : "";
+        if (/^\d+$/.test(rest)) this.store.deleteBubble(bubble.id);
+      }
+    }
+    const replies = plan.messages ?? plan.later;
+    replies.forEach(({ text, entry }, index) => {
       this.showReply(run, entry, text, null, `b-${run.run_id}-m${index}`, "1", index);
     });
   }
@@ -184,24 +256,36 @@ export class MessageProjector {
   showSourceMessage(threadId: string, message: ThreadSourceMessage): void {
     if (!message.id || !message.text.trim()) return;
     const id = sourceMessageId(message.id);
+    const shown = displayReply(message.text);
+    const existing = this.store.bubble(id);
     // Source replay cannot downgrade a rendered answer to its raw protocol body.
-    if (this.store.meta(`rendered:${id}`) === "1") return;
-    const associated = message.speaker === "assistant" && this.requestOwned(threadId, message.request_id);
-    this.rememberFact(id, threadId, message.request_id, message.occurred_at, message.speaker);
-    if (this.store.meta(`fact_verified:${id}`) === "1") {
-      const verified = this.store.bubble(id);
-      if (verified && verified.body !== message.text) this.store.updateBubble(id, { body: message.text });
+    if (this.store.meta(`rendered:${id}`) === "1") {
+      if (existing && shown.detail && shown.body === existing.body && existing.note !== shown.detail) {
+        this.store.updateBubble(id, { note: shown.detail });
+      }
       return;
     }
-    const existing = this.store.bubble(id);
+    const associated = message.speaker === "assistant" && this.requestOwned(threadId, message.request_id);
+    this.rememberFact(id, threadId, message.request_id, message.occurred_at, message.speaker);
+    // A visible SAY is the bubble. Directives without one stay text and are not executed.
+    const visible = associated && shown.body && shown.detail
+      ? shown
+      : { body: message.text, detail: null as string | null };
+    if (this.store.meta(`fact_verified:${id}`) === "1") {
+      const verified = this.store.bubble(id);
+      if (verified && (verified.body !== visible.body || verified.note !== visible.detail)) {
+        this.store.updateBubble(id, { body: visible.body, note: visible.detail });
+      }
+      return;
+    }
     const at = this.factAt(threadId, associated ? message.request_id : undefined, message.occurred_at, message.id)
       ?? existing?.created_at
       ?? this.stamp();
     if (associated) {
       this.store.setMeta(`fact_verified:${id}`, "1");
       if (existing) {
-        if (existing.body !== message.text || existing.note !== null || existing.created_at !== at || existing.kind !== "text" || existing.role !== "agent") {
-          this.store.updateBubble(id, { body: message.text, note: null, created_at: at, kind: "text", role: "agent" });
+        if (existing.body !== visible.body || existing.note !== visible.detail || existing.created_at !== at || existing.kind !== "text" || existing.role !== "agent") {
+          this.store.updateBubble(id, { body: visible.body, note: visible.detail, created_at: at, kind: "text", role: "agent" });
         }
         return;
       }
@@ -209,11 +293,11 @@ export class MessageProjector {
         id,
         role: "agent",
         kind: "text",
-        body: message.text,
+        body: visible.body,
         client_id: null,
         task_id: null,
         turn_state: "done",
-        note: null,
+        note: visible.detail,
         client_request_id: null,
         steer_run_id: null,
         start_request: null,
@@ -312,9 +396,12 @@ export class MessageProjector {
         continue;
       }
       if (speaker !== "assistant" || !owned) continue;
+      const record = bubble.note ? displayReply(bubble.note) : null;
+      if (record?.detail && !record.body) continue;
+      const note = record?.detail ? record.detail : null;
       this.store.setMeta(`fact_verified:${bubble.id}`, "1");
-      if (bubble.kind !== "text" || bubble.role !== "agent" || bubble.note !== null || bubble.created_at !== at) {
-        this.store.updateBubble(bubble.id, { kind: "text", role: "agent", note: null, created_at: at });
+      if (bubble.kind !== "text" || bubble.role !== "agent" || bubble.note !== note || bubble.created_at !== at) {
+        this.store.updateBubble(bubble.id, { kind: "text", role: "agent", note, created_at: at });
       }
     }
   }
@@ -354,9 +441,11 @@ export class MessageProjector {
     this.store.setMeta(`fact_verified:${id}`, "1");
     const existing = this.store.bubble(id);
     const at = position ?? existing?.created_at ?? this.stamp();
+    const kept = existing?.note ? displayReply(existing.note) : null;
+    const note = kept?.detail && kept.body === body ? kept.detail : null;
     if (existing) {
-      if (existing.body !== body || existing.kind !== "text" || existing.role !== "agent" || existing.note !== null || existing.created_at !== at) {
-        this.store.updateBubble(id, { body, kind: "text", role: "agent", note: null, created_at: at });
+      if (existing.body !== body || existing.kind !== "text" || existing.role !== "agent" || existing.note !== note || existing.created_at !== at) {
+        this.store.updateBubble(id, { body, kind: "text", role: "agent", note, created_at: at });
       }
       return;
     }

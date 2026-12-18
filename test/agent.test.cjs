@@ -458,6 +458,58 @@ describe("personal agent", () => {
     }
   });
 
+  it("keeps a protocol record folded beside the visible answer", async () => {
+    const { createServer } = require("node:http");
+    const state = {
+      executor_id: "inst-a", executors: [{ id: "inst-a", label: "DSH", interactive: true }],
+      bubbles: [{
+        id: "a-proto", role: "agent", kind: "text", body: "完整回答", turn_state: "done",
+        note: "SAY\n完整回答\nNOTE\n内部记录",
+        projection: { entry_kind: "message", delivery: "shown", association: "bound" },
+      }],
+      activities: [], tasks: [], cards: [],
+      memory: { about: "", rules: "", log: "" },
+    };
+    const server = createServer((req, res) => {
+      if (req.url === "/api/state") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(state));
+      } else {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(agentPageHtml());
+      }
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const chrome = await openChrome(`http://127.0.0.1:${server.address().port}/`);
+    try {
+      const seen = await chrome.evaluate(`
+        new Promise((resolve) => {
+          const read = () => {
+            const bubble = document.querySelector(".bubble.agent");
+            const details = bubble && bubble.querySelector("details.raw-record");
+            if (!bubble || !details) return;
+            resolve(JSON.stringify({
+              answer: bubble.childNodes[0] && bubble.childNodes[0].textContent,
+              summary: details.querySelector("summary") && details.querySelector("summary").textContent,
+              open: details.open,
+              record: details.querySelector("pre") && details.querySelector("pre").textContent,
+            }));
+          };
+          const timer = setInterval(read, 50);
+          setTimeout(() => { clearInterval(timer); resolve(""); }, 4000);
+        })
+      `);
+      const page = JSON.parse(seen);
+      assert.equal(page.answer, "完整回答");
+      assert.equal(page.summary, "原始记录");
+      assert.equal(page.open, false);
+      assert.match(page.record, /NOTE\n内部记录/);
+    } finally {
+      await chrome.close();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
   it("drains terminal run items before applying a result on a later page", async () => {
     const { agent, kernel } = await openAgent();
     try {
@@ -729,6 +781,122 @@ describe("personal agent", () => {
       }
     });
   }
+
+  it("reads a result that arrives on the next poll and keeps the same order", async () => {
+    const expected = ["正式回答", "补充说明"];
+    const deliver = async (split) => {
+      const { agent, kernel, dataDir } = await openAgent();
+      let current = agent;
+      try {
+        await agent.postMessage("check", "split-results");
+        const id = kernel.starts[0].returned.run_id;
+        kernel.complete(id, "");
+        await agent.poll();
+        kernel.pushItem(id, { seq: 1, kind: "result", body: { summary: "SAY\n正式回答", evidence_event_ids: ["m1"] } });
+        if (!split) {
+          kernel.pushItem(id, { seq: 2, kind: "result", body: { summary: "SAY\n补充说明", evidence_event_ids: ["m2"] } });
+        }
+        await agent.poll();
+        if (split) {
+          kernel.pushItem(id, { seq: 2, kind: "result", body: { summary: "SAY\n补充说明", evidence_event_ids: ["m2"] } });
+          await agent.poll();
+        }
+        kernel.pushItem(id, { seq: 3, kind: "result", body: { summary: "SAY\n补充说明", evidence_event_ids: ["m2"] } });
+        await agent.poll();
+        const answers = () => current.snapshot().bubbles.filter((bubble) => bubble.role === "agent" && bubble.kind === "text" && bubble.id !== "welcome");
+        assert.deepEqual(answers().map((bubble) => bubble.body), expected);
+        assert.deepEqual(answers().map((bubble) => bubble.id), ["b-src-m1", "b-src-m2"]);
+        assert.equal(kernel.starts.length, 1);
+        current.close();
+        current = new PersonalAgent({ dataDir, kernel });
+        await current.start();
+        assert.deepEqual(answers().map((bubble) => bubble.body), expected);
+        assert.deepEqual(answers().map((bubble) => bubble.id), ["b-src-m1", "b-src-m2"]);
+        assert.equal(kernel.starts.length, 1);
+      } finally {
+        current.close();
+      }
+    };
+    await deliver(false);
+    await deliver(true);
+  });
+
+  it("does not show a terminal summary again when result messages already name it", async () => {
+    const orders = ["together", "summary already shown"];
+    const seen = [];
+    for (const order of orders) {
+      const { agent, kernel } = await openAgent();
+      try {
+        await agent.postMessage("check", "summary-" + order);
+        const id = kernel.starts[0].returned.run_id;
+        const results = () => {
+          kernel.pushItem(id, { seq: 1, kind: "result", body: { summary: "SAY\n正式回答", evidence_event_ids: ["m1"] } });
+          kernel.pushItem(id, { seq: 2, kind: "result", body: { summary: "SAY\n补充说明", evidence_event_ids: ["m2"] } });
+          kernel.pushItem(id, { seq: 3, kind: "result", body: { summary: "SAY\n补充说明", evidence_event_ids: ["m-copy"] } });
+        };
+        kernel.complete(id, "补充说明");
+        if (order === "summary already shown") {
+          await agent.poll();
+          assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body === "补充说明").length, 1);
+        }
+        results();
+        await agent.poll();
+        const answers = agent.snapshot().bubbles.filter((bubble) => bubble.role === "agent" && bubble.kind === "text" && bubble.id !== "welcome");
+        seen.push(answers.map((bubble) => bubble.body + "@" + bubble.id));
+        assert.equal(kernel.starts.length, 1);
+        assert.equal(agent.snapshot().tasks.length, 0);
+      } finally {
+        agent.close();
+      }
+    }
+    assert.deepEqual(seen[0], ["正式回答@b-src-m1", "补充说明@b-src-m2", "补充说明@b-src-m-copy"]);
+    assert.deepEqual(seen[0], seen[1]);
+  });
+
+  it("shows the visible answer of a bound protocol reply and keeps the raw record", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    let current = agent;
+    try {
+      await agent.postMessage("看协议", "proto");
+      const id = kernel.starts[0].returned.run_id;
+      kernel.complete(id, "");
+      await agent.poll();
+      const starts = kernel.starts.length;
+      const memory = agent.snapshot().memory;
+      kernel.pushItem(id, { seq: 1, kind: "source", body: { thread_id: "sess-proto", request_id: "prompt-proto" } });
+      kernel.pushThreadEvent("sess-proto", assistantLine(
+        "evt-proto",
+        "SAY\n完整回答\nNOTE\n内部记录\nSEND demo:room\n不要发出\nTASK 不要建\n不要做",
+        "prompt-proto",
+        "2026-12-18T06:00:00.000Z",
+      ));
+      await agent.poll();
+      const answer = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-proto");
+      assert.equal(answer.kind, "text");
+      assert.equal(answer.role, "agent");
+      assert.equal(answer.body, "完整回答");
+      assert.equal(answer.note, "SAY\n完整回答\nNOTE\n内部记录\nSEND demo:room\n不要发出\nTASK 不要建\n不要做");
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("内部记录") || bubble.body.includes("不要发出")), false);
+      assert.equal(agent.snapshot().cards.some((card) => card.type === "send"), false);
+      assert.equal(agent.snapshot().tasks.length, 0);
+      assert.deepEqual(agent.snapshot().memory, memory);
+      assert.match(agent.snapshot().bubbles.find((bubble) => bubble.id === `b-${id}-empty`).body, /最终结果仍未确认/);
+      assert.equal(kernel.starts.length, starts);
+      assert.equal(kernel.replies.length, 0);
+      await agent.poll();
+      assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body === "完整回答").length, 1);
+      assert.equal(kernel.starts.length, starts);
+      current.close();
+      current = new PersonalAgent({ dataDir, kernel });
+      await current.start();
+      const restored = current.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-proto");
+      assert.equal(restored.body, "完整回答");
+      assert.equal(restored.note, answer.note);
+      assert.equal(kernel.starts.length, starts);
+    } finally {
+      current.close();
+    }
+  });
 
   it("keeps two cited messages and does not treat the first as the final result", async () => {
     const { agent, kernel } = await openAgent();
