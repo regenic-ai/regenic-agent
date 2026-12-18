@@ -485,6 +485,36 @@ export class PersonalAgent {
       for (const message of page.messages) this.showSourceMessage(threadId, message, known);
       if (page.cursor) this.store.setMeta(sourceCursorKey(threadId), JSON.stringify(page.cursor));
     }
+    this.retireEmptyNotices();
+  }
+
+  /**
+   * A verified assistant message replaces the stale empty-result notice.
+   * The link is the request id both sides already stored. This does not
+   * start a run, and an unlabeled line leaves the notice in place.
+   */
+  private retireEmptyNotices(): void {
+    for (const run of this.store.runs()) {
+      if (!this.store.bubble(`b-${run.run_id}-empty`)) continue;
+      const requestId = this.store.meta(`prompt_request:${run.run_id}`);
+      if (!requestId || !this.verifiedAnswer(requestId)) continue;
+      this.clearEmptyResult(run.run_id);
+    }
+  }
+
+  private verifiedAnswer(requestId: string): boolean {
+    for (const bubble of this.store.bubbles()) {
+      if (bubble.kind !== "text" || this.store.meta(`fact_verified:${bubble.id}`) !== "1") continue;
+      const raw = this.store.meta(`fact_bind:${bubble.id}`);
+      if (!raw) continue;
+      try {
+        const bound = JSON.parse(raw) as { requestId?: unknown; speaker?: unknown };
+        if (bound.requestId === requestId && bound.speaker === "assistant") return true;
+      } catch {
+        continue;
+      }
+    }
+    return false;
   }
 
   private activityCursor(threadId: string): { at: string; id: string } | undefined {

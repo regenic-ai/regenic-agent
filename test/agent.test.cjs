@@ -631,6 +631,52 @@ describe("personal agent", () => {
     agent.close();
   });
 
+  it("replaces a sealed empty notice when a later message copies the stored request id", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.postMessage("先看空结果", "sealed-link");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.complete(runId, "");
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body.includes("没有收到可显示的结果")).length, 1);
+    const starts = kernel.starts.length;
+    kernel.pushItem(runId, {
+      seq: 1,
+      kind: "source",
+      body: { thread_id: "sess-sealed", output: "unresolved", request_id: "prompt-sealed" },
+    });
+    kernel.pushThreadEvent("sess-sealed", {
+      record_class: "utterance",
+      purpose: "message",
+      kind: "assistant",
+      direction: "inbound",
+      request_id: "prompt-sealed",
+      body_text: "核对上的回答",
+      event: { id: "evt-sealed", ingested_at: "2026-12-18T04:10:00.000Z", occurred_at: "2026-12-18T04:10:00.000Z" },
+    });
+    kernel.pushThreadEvent("sess-sealed", {
+      record_class: "utterance",
+      purpose: "message",
+      kind: "assistant",
+      direction: "inbound",
+      body_text: "核对上的回答",
+      event: { id: "evt-sealed-twin", ingested_at: "2026-12-18T04:11:00.000Z", occurred_at: "2026-12-18T04:11:00.000Z" },
+    });
+    await agent.poll();
+    const answer = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-sealed");
+    assert.equal(answer.kind, "text");
+    assert.equal(answer.role, "agent");
+    assert.equal(answer.body, "核对上的回答");
+    const twin = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-sealed-twin");
+    assert.equal(twin.kind, "source");
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("没有收到可显示的结果")), false);
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body === "核对上的回答").length, 2);
+    assert.equal(kernel.starts.length, starts);
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body === "核对上的回答").length, 2);
+    assert.equal(kernel.starts.length, starts);
+    agent.close();
+  });
+
   it("projects an unproven source as unresolved and continues without rerunning", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     await agent.postMessage("去看一下", "unproven");
