@@ -32,3 +32,16 @@ export function openItemCursors(runs: RunRecord[]): ItemCursor[] {
     return [{ runId: run.run_id, after: run.items_cursor }];
   });
 }
+
+/**
+ * Open cursors to read on this poll.
+ * `moved === null` means the kernel has no item notification. Read each of
+ * these cursors with the items endpoint. That set is the assistant's own
+ * front runs, not every historical run. An empty `moved` list means the
+ * notification saw nothing; it is not a message completion boundary.
+ */
+export function catchUpRunIds(cursors: readonly ItemCursor[], moved: readonly string[] | null): string[] {
+  if (moved === null) return cursors.map((cursor) => cursor.runId);
+  const open = new Set(cursors.map((cursor) => cursor.runId));
+  return moved.filter((runId) => open.has(runId));
+}

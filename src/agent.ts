@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
-import { keepFollowingSealedItems, openItemCursors } from "./conversation-sync";
+import { catchUpRunIds, keepFollowingSealedItems, openItemCursors } from "./conversation-sync";
 import { KernelRequestError, sourceClaim, sourceOutputUnresolved, sourceRequestId, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput } from "./kernel";
 import type { EntryProjection } from "./projection";
 import { MessageProjector, collectResults } from "./message-projector";
@@ -102,6 +102,7 @@ export class PersonalAgent {
   private readonly createId: () => string;
 
   close(): void {
+    this.kernel.close?.();
     this.store.close();
   }
 
@@ -838,21 +839,28 @@ export class PersonalAgent {
    * A quiet notice is not a completion boundary, and this does not read run status.
    */
   private async syncMovedItems(): Promise<void> {
-    if (!this.kernel.itemMoves) return;
     const cursors = openItemCursors(this.store.runs());
     if (cursors.length === 0) return;
-    let moved: string[] = [];
-    try {
-      moved = await this.step(() => this.kernel.itemMoves!(cursors));
-    } catch {
-      return;
+    // No notification, or the notification failed: read the open cursors.
+    // An empty notification is not a message completion boundary.
+    let moved: string[] | null = null;
+    if (this.kernel.itemMoves) {
+      try {
+        moved = await this.step(() => this.kernel.itemMoves!(cursors));
+      } catch {
+        moved = null;
+      }
     }
-    for (const runId of moved) {
+    const retry = cursors.flatMap((cursor) => this.store.meta(`item_retry:${cursor.runId}`) === "1" ? [cursor.runId] : []);
+    const runIds = [...new Set([...catchUpRunIds(cursors, moved), ...retry])];
+    for (const runId of runIds) {
       const run = this.store.runs().find((item) => item.run_id === runId);
       if (!run) continue;
       try {
         await this.consumeSealedItems(run);
+        if (this.store.meta(`item_retry:${runId}`) === "1") this.store.setMeta(`item_retry:${runId}`, "0");
       } catch (error) {
+        this.store.setMeta(`item_retry:${runId}`, "1");
         this.noteApplyWait(run, error);
       }
     }

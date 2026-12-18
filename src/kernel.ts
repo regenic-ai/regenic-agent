@@ -1,3 +1,5 @@
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
 import type { ExecutorChoice } from "./capabilities";
 
 /**
@@ -216,11 +218,13 @@ export interface KernelPort {
   listItems(runId: string, after: number): Promise<{ items: RunItemView[]; cursor: number }>;
   /**
    * Sealed runs whose item log moved past the stored cursor.
-   * Absent when this kernel cannot report that. An empty list is not a
-   * message completion boundary; the cursor stays open for a later notice.
+   * Absent when this kernel cannot report that. The caller then reads each
+   * open cursor. An empty list is not a message completion boundary.
    * This does not start a run and does not read run status.
    */
   itemMoves?(cursors: Array<{ runId: string; after: number }>): Promise<string[]>;
+  /** Drop the item wake stream. Later item reads use the stored cursors. */
+  close?(): void;
   stopRun(runId: string): Promise<RunSnapshot>;
   answerRun(runId: string, input: AnswerInput): Promise<AnswerReceipt>;
   getAnswer(runId: string, clientRequestId: string): Promise<AnswerReceipt | null>;
@@ -242,6 +246,133 @@ export class KernelRequestError extends Error {
 
 const APP_ID = "regenic.agent";
 
+/**
+ * Wake for sealed item cursors.
+ * `GET /v1/me/events` emits `run.updated` when the core saves items.
+ * Until that stream is available, and again after it drops, every open
+ * cursor stays readable. A quiet stream is not a message completion boundary.
+ * This does not send the cursor list and does not start a run.
+ */
+function openEventStream(
+  origin: string,
+  personalKey: string,
+  onStop: (destroy: () => void) => void,
+): Promise<{
+  status: number;
+  contentType: string;
+  stream: AsyncIterable<Uint8Array>;
+  destroy: () => void;
+}> {
+  const url = new URL("/v1/me/events", origin);
+  const send = url.protocol === "https:" ? httpsRequest : httpRequest;
+  return new Promise((resolve, reject) => {
+    const req = send(url, {
+      method: "GET",
+      headers: {
+        accept: "text/event-stream",
+        "x-regenic-personal-key": personalKey,
+      },
+    }, (response) => {
+      const destroy = () => {
+        response.destroy();
+        req.destroy();
+      };
+      onStop(destroy);
+      resolve({
+        status: response.statusCode ?? 0,
+        contentType: String(response.headers["content-type"] ?? ""),
+        stream: response,
+        destroy,
+      });
+    });
+    onStop(() => req.destroy());
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+function watchItemMoves(
+  origin: string,
+  personalKey: string,
+): {
+  itemMoves: (cursors: Array<{ runId: string; after: number }>) => Promise<string[]>;
+  close: () => void;
+} {
+  const pending = new Set<string>();
+  let mode: "unknown" | "events" | "absent" = "unknown";
+  let needsCatchUp = true;
+  let reading = false;
+  let stopped = false;
+  let destroyActive: (() => void) | null = null;
+
+  const connect = async (): Promise<void> => {
+    if (stopped) return;
+    reading = true;
+    try {
+      const opened = await openEventStream(origin, personalKey, (destroy) => {
+        destroyActive = destroy;
+      });
+      if (stopped || opened.status < 200 || opened.status >= 300 || !opened.contentType.includes("text/event-stream")) {
+        if (!stopped) mode = "absent";
+        opened.destroy();
+        return;
+      }
+      mode = "events";
+      needsCatchUp = true;
+      const decoder = new TextDecoder();
+      let buffer = "";
+      for await (const chunk of opened.stream) {
+        if (stopped) break;
+        buffer += decoder.decode(chunk, { stream: true });
+        const blocks = buffer.split(/\n\n/);
+        buffer = blocks.pop() ?? "";
+        for (const block of blocks) {
+          let event = "message";
+          let data = "";
+          for (const line of block.split(/\n/)) {
+            if (line.startsWith("event:")) event = line.slice(6).trim();
+            else if (line.startsWith("data:")) data += line.slice(5).trim();
+          }
+          if (event !== "run.updated" || !data || data === "heartbeat") continue;
+          try {
+            const body = JSON.parse(data) as { run_id?: unknown };
+            if (typeof body.run_id === "string" && body.run_id) pending.add(body.run_id);
+          } catch {
+            // Ignore a malformed event. The next catch-up still reads the cursor.
+          }
+        }
+      }
+      opened.destroy();
+    } catch {
+      if (!stopped && mode !== "events") mode = "absent";
+    } finally {
+      destroyActive = null;
+      reading = false;
+      if (!stopped && mode === "events") needsCatchUp = true;
+    }
+  };
+
+  return {
+    // The event stream uses its own connection so a quiet stream cannot
+    // block the items and run requests on the shared client.
+    itemMoves: async (cursors) => {
+      if (!stopped && !reading && mode !== "absent") void connect();
+      const ids = cursors.map((cursor) => cursor.runId);
+      if (mode !== "events" || needsCatchUp) {
+        if (mode === "events") needsCatchUp = false;
+        pending.clear();
+        return ids;
+      }
+      return ids.filter((id) => pending.delete(id));
+    },
+    close: () => {
+      stopped = true;
+      destroyActive?.();
+      destroyActive = null;
+    },
+  };
+}
+
 export function createHttpKernel(options: {
   origin: string;
   personalKey: string;
@@ -249,6 +380,7 @@ export function createHttpKernel(options: {
 }): KernelPort {
   const origin = options.origin.replace(/\/$/, "");
   const request = options.fetch ?? fetch;
+  const moves = watchItemMoves(origin, options.personalKey);
   return {
     listExecutors: async () => {
       const body = await call(request, origin, options.personalKey, "GET", "/v1/me/executors");
@@ -317,6 +449,8 @@ export function createHttpKernel(options: {
       });
       return snapshotFrom(body);
     },
+    itemMoves: moves.itemMoves,
+    close: moves.close,
     listItems: async (runId, after) => {
       const body = asRecord(await call(
         request,

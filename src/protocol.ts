@@ -32,22 +32,44 @@ export type AgentAction =
 
 const DIRECTIVE = /^(?:(SAY|QUIET|ASK|NOTE)|(SEND|TASK|REMEMBER)[ \t]+(\S(?:.*\S)?))[ \t]*$/;
 
+/**
+ * Directive lines outside fenced code and block quotes.
+ * A fence or a quoted line is ordinary text, including when it contains NOTE or SAY.
+ * This does not decide who sent the message or whether an action may run.
+ */
+function directiveLines(lines: string[]): Array<RegExpExecArray | null> {
+  let fence: string | null = null;
+  return lines.map((line) => {
+    const trimmed = line.trim();
+    const mark = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
+    if (mark) {
+      const token = mark[1][0] ?? "";
+      if (fence === null) fence = token;
+      else if (fence === token && mark[2].trim() === "") fence = null;
+      return null;
+    }
+    if (fence !== null || trimmed.startsWith(">")) return null;
+    return DIRECTIVE.exec(trimmed);
+  });
+}
+
 export function parseAgentText(input: string): AgentAction[] {
   const lines = input.replace(/\r\n/g, "\n").split("\n");
-  const firstDirective = lines.findIndex((line) => DIRECTIVE.test(line.trim()));
+  const directives = directiveLines(lines);
+  const firstDirective = directives.findIndex((matched) => matched);
   if (firstDirective < 0) {
     const text = input.trim();
     return text ? [{ type: "say", text }] : [{ type: "quiet" }];
   }
   const intro = lines.slice(0, firstDirective).join("\n").trim();
   const blocks: Array<{ name: string; rest: string; body: string[] }> = [];
-  for (const line of lines.slice(firstDirective)) {
-    const matched = DIRECTIVE.exec(line.trim());
+  for (let index = firstDirective; index < lines.length; index += 1) {
+    const matched = directives[index];
     if (matched) {
       blocks.push({ name: matched[1] ?? matched[2]!, rest: matched[3] ?? "", body: [] });
       continue;
     }
-    blocks.at(-1)?.body.push(line);
+    blocks.at(-1)?.body.push(lines[index] ?? "");
   }
   return [...(intro ? [{ type: "say" as const, text: intro }] : []), ...blocks.flatMap(actionOf)];
 }

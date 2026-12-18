@@ -9,6 +9,19 @@ describe("agent text protocol", () => {
     ]);
   });
 
+  it("keeps directive words inside fenced code and quotes", () => {
+    const fenced = ["示例代码", "```", "NOTE", "内容", "```"].join("\n");
+    assert.deepEqual(parseAgentText(fenced), [{ type: "say", text: fenced }]);
+    const quoted = ["> NOTE", "> 引用里的指令", "这段说明还在。"].join("\n");
+    assert.deepEqual(parseAgentText(quoted), [{ type: "say", text: quoted }]);
+    const explained = "协议说明：单独一行的 SAY 才是给用户看的回复，NOTE 只是内部记录。";
+    assert.deepEqual(parseAgentText(explained), [{ type: "say", text: explained }]);
+    assert.deepEqual(parseAgentText(["SAY", "看这段", "```", "NOTE", "内容", "```", "NOTE", "内部记录"].join("\n")), [
+      { type: "say", text: ["看这段", "```", "NOTE", "内容", "```"].join("\n") },
+      { type: "note", text: "内部记录" },
+    ]);
+  });
+
   it("keeps ordinary replies containing a NOTE heading", () => {
     const reply = "这里是优化建议。\n\nNOTE 读取了相关文档\n- 补充说明";
     assert.deepEqual(parseAgentText(reply), [{ type: "say", text: reply }]);

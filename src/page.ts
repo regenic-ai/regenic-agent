@@ -887,7 +887,8 @@ export function agentPageHtml(): string {
       return html;
     }
     function isBoundProgress(bubble) {
-      return bubble.kind === "activity" && bubble.projection && bubble.projection.association === "bound";
+      return bubble.projection && bubble.projection.association === "bound"
+        && (bubble.kind === "activity" || bubble.projection.display === "record");
     }
     function isShownAnswer(bubble) {
       return bubble.kind === "text" && bubble.projection
@@ -917,10 +918,18 @@ export function agentPageHtml(): string {
     }
     function renderSourceTrail(group, quoted, threadId) {
       const message = group.find((item) => item.kind === "source");
-      const rawNote = message && protocolRecord(message.note) ? message.note : "";
-      const caption = message
-        ? (rawNote ? "来源会话，未归属到某一轮" : (message.note || "来源会话，未归属到某一轮"))
-        : (quoted ? "来源会话" : "");
+      const boundRecord = message && message.projection && message.projection.display === "record";
+      const boundNotes = boundRecord
+        ? group.filter((item) => item.kind === "source" && item.projection && item.projection.display === "record" && item.note)
+        : [];
+      const rawNote = !boundRecord && message && (message.projection && message.projection.fold_note || protocolRecord(message.note))
+        ? message.note
+        : "";
+      const caption = boundRecord
+        ? ""
+        : message
+          ? (rawNote ? "来源会话，未归属到某一轮" : (message.note || "来源会话，未归属到某一轮"))
+          : (quoted ? "来源会话" : "");
       const answers = [];
       const facts = [];
       for (const item of group) {
@@ -929,7 +938,7 @@ export function agentPageHtml(): string {
           facts.push(item.note
             ? '<div class="activity-fact"><details data-progress="' + escapeAttr(item.id) + '"><summary>' + escapeText(text) + '</summary><pre>' + escapeText(item.note) + '</pre></details></div>'
             : '<div class="activity-fact">' + escapeText(text) + '</div>');
-        } else {
+        } else if (item.body) {
           answers.push('<div class="source-body">' + escapeText(item.body) + '</div>');
         }
       }
@@ -938,9 +947,11 @@ export function agentPageHtml(): string {
       const progress = factLines
         ? '<details class="activity-progress" data-progress="' + escapeAttr(progressKey) + '"><summary>进度</summary>' + factLines + '</details>'
         : "";
-      const record = rawNote
-        ? '<details class="raw-record" data-progress="' + escapeAttr(message.id) + '"><summary>原始记录</summary><pre>' + escapeText(rawNote) + "</pre></details>"
-        : "";
+      const record = boundRecord
+        ? boundNotes.map((item) => '<details class="raw-record" data-progress="' + escapeAttr(item.id) + '"><summary>原始记录</summary><pre>' + escapeText(item.note) + "</pre></details>").join("")
+        : (rawNote
+          ? '<details class="raw-record" data-progress="' + escapeAttr(message.id) + '"><summary>原始记录</summary><pre>' + escapeText(rawNote) + "</pre></details>"
+          : "");
       const head = caption ? '<div class="source-label">' + escapeText(caption) + '</div>' : "";
       const open = threadId
         ? '<button class="quiet source-open" data-act="thread" data-thread="' + escapeAttr(threadId) + '" type="button">打开原会话</button>'
@@ -957,7 +968,8 @@ export function agentPageHtml(): string {
       const shownAnswer = bubble.projection && bubble.projection.entry_kind === "message" && bubble.projection.delivery === "shown";
       const klass = bubble.role === "user" ? "user" : (shownAnswer ? "agent answer" : "agent");
       const status = bubble.note || "";
-      const raw = status && /(^|\\n)(?:SAY|NOTE|QUIET|ASK|SEND|TASK|REMEMBER)(?:\\n| )/.test(status);
+      const raw = bubble.projection && bubble.projection.fold_note
+        || status && /(^|\\n)(?:SAY|NOTE|QUIET|ASK|SEND|TASK|REMEMBER)(?:\\n| )/.test(status);
       const note = raw
         ? '<details class="raw-record" data-progress="' + escapeAttr(bubble.id) + '"><summary>原始记录</summary><pre>' + escapeText(status) + "</pre></details>"
         : (status ? '<span class="note">' + escapeText(status) + "</span>" : "");

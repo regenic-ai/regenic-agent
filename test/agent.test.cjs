@@ -510,6 +510,133 @@ describe("personal agent", () => {
     }
   });
 
+  it("shows a bound note on this turn and leaves an unbound source labeled", async () => {
+    const { createServer } = require("node:http");
+    const state = {
+      executor_id: "inst-a", executors: [{ id: "inst-a", label: "DSH", interactive: true }],
+      bubbles: [
+        { id: "u1", role: "user", kind: "text", body: "问题", turn_state: "done", note: null },
+        {
+          id: "b-src-note", role: "system", kind: "source", body: "", turn_state: "done",
+          note: "NOTE\n内部记录",
+          projection: {
+            association: "bound", display: "record", fold_note: true,
+            entry_kind: "activity", delivery: "unverified", source_thread_id: "sess",
+          },
+        },
+        {
+          id: "b-src-loose", role: "system", kind: "source", body: "别人的句子", turn_state: "done",
+          note: "来源会话，未归属到某一轮",
+          projection: {
+            association: "unbound", display: "source", entry_kind: "message",
+            delivery: "unverified", source_thread_id: "sess",
+          },
+        },
+      ],
+      activities: [], tasks: [], cards: [],
+      memory: { about: "", rules: "", log: "" },
+    };
+    const server = createServer((req, res) => {
+      if (req.url === "/api/state") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(state));
+      } else {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(agentPageHtml());
+      }
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const chrome = await openChrome(`http://127.0.0.1:${server.address().port}/`);
+    try {
+      const seen = await chrome.evaluate(`
+        new Promise((resolve) => {
+          const read = () => {
+            const bound = document.querySelector('[data-association="bound"]');
+            const loose = document.querySelector(".source-section");
+            const record = bound && bound.querySelector("pre");
+            if (!bound || !loose || !record) return;
+            resolve(JSON.stringify({
+              record: record.textContent,
+              caption: bound.innerText,
+              loose: loose.innerText,
+            }));
+          };
+          const timer = setInterval(read, 50);
+          setTimeout(() => { clearInterval(timer); resolve(""); }, 4000);
+        })
+      `);
+      const page = JSON.parse(seen);
+      assert.match(page.record, /内部记录/);
+      assert.equal(page.caption.includes("未归属到某一轮"), false);
+      assert.match(page.loose, /未归属到某一轮/);
+      assert.match(page.loose, /别人的句子/);
+    } finally {
+      await chrome.close();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it("shows each bound record in the same turn", async () => {
+    const { createServer } = require("node:http");
+    const record = {
+      association: "bound", display: "record", fold_note: true,
+      entry_kind: "activity", delivery: "unverified", source_thread_id: "sess",
+    };
+    const state = {
+      executor_id: "inst-a", executors: [{ id: "inst-a", label: "DSH", interactive: true }],
+      bubbles: [
+        { id: "u1", role: "user", kind: "text", body: "问题", turn_state: "done", note: null },
+        {
+          id: "b-src-note", role: "system", kind: "source", body: "", turn_state: "done",
+          note: "NOTE\n内部记录", projection: record,
+        },
+        {
+          id: "b-src-send", role: "system", kind: "source", body: "没有执行回执，不会在这里执行。",
+          turn_state: "done", note: "SEND test:room\n草稿", projection: record,
+        },
+      ],
+      activities: [], tasks: [], cards: [],
+      memory: { about: "", rules: "", log: "" },
+    };
+    const server = createServer((req, res) => {
+      if (req.url === "/api/state") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(state));
+      } else {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(agentPageHtml());
+      }
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const chrome = await openChrome(`http://127.0.0.1:${server.address().port}/`);
+    try {
+      const seen = await chrome.evaluate(`
+        new Promise((resolve) => {
+          const read = () => {
+            const bound = document.querySelector('[data-association="bound"]');
+            const pres = bound ? [...bound.querySelectorAll("details.raw-record pre")] : [];
+            if (pres.length < 2) return;
+            resolve(JSON.stringify({
+              records: pres.map((pre) => pre.textContent),
+              body: bound.innerText,
+              caption: bound.querySelector(".source-label") ? bound.querySelector(".source-label").textContent : "",
+            }));
+          };
+          const timer = setInterval(read, 50);
+          setTimeout(() => { clearInterval(timer); resolve(""); }, 4000);
+        })
+      `);
+      const page = JSON.parse(seen);
+      assert.match(page.records[0], /内部记录/);
+      assert.match(page.records[1], /草稿/);
+      assert.match(page.body, /没有执行回执/);
+      assert.equal(page.caption, "");
+    } finally {
+      await chrome.close();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
   it("drains terminal run items before applying a result on a later page", async () => {
     const { agent, kernel } = await openAgent();
     try {
@@ -853,6 +980,40 @@ describe("personal agent", () => {
     assert.deepEqual(seen[0], seen[1]);
   });
 
+  it("keeps protocol actions when result messages already name the answer", async () => {
+    const summary = "SAY\n可见回答\nASK\n继续吗？\n- 继续\nSEND demo:room\n草稿\nREMEMBER rule\n周五不在";
+    const { agent, kernel, dataDir } = await openAgent();
+    let current = agent;
+    try {
+      await current.postMessage("确认", "keep-actions");
+      const id = kernel.starts[0].returned.run_id;
+      kernel.pushItem(id, { seq: 1, kind: "result", body: { summary, evidence_event_ids: ["m1"] } });
+      kernel.complete(id, summary);
+      await current.poll();
+      const question = current.snapshot().cards.find((card) => card.type === "question");
+      const send = current.snapshot().cards.find((card) => card.type === "send");
+      assert.equal(question.status, "open");
+      assert.equal(current.snapshot().bubbles.find((bubble) => bubble.id === question.bubble_id).body, "继续吗？");
+      assert.equal(send.payload.text, "草稿");
+      assert.equal(current.snapshot().bubbles.find((bubble) => bubble.id === send.bubble_id).kind, "card");
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body === "已记住：周五不在"), true);
+      assert.match(current.snapshot().memory.rules, /周五不在/);
+      assert.deepEqual(agentAnswers(current), ["可见回答"]);
+      assert.equal(kernel.starts.length, 1);
+      current.close();
+      current = new PersonalAgent({ dataDir, kernel });
+      await current.start();
+      assert.equal(current.snapshot().cards.find((card) => card.id === question.id).status, "open");
+      assert.equal(current.snapshot().bubbles.find((bubble) => bubble.id === question.bubble_id).body, "继续吗？");
+      assert.equal(current.snapshot().cards.find((card) => card.id === send.id).payload.text, "草稿");
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body === "已记住：周五不在"), true);
+      assert.deepEqual(agentAnswers(current), ["可见回答"]);
+      assert.equal(kernel.starts.length, 1);
+    } finally {
+      current.close();
+    }
+  });
+
   it("shows the visible answer of a bound protocol reply and keeps the raw record", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     let current = agent;
@@ -992,12 +1153,43 @@ describe("personal agent", () => {
       assert.equal(note.role, "system");
       assert.equal(note.body, "");
       assert.equal(note.note, "NOTE\n内部记录");
+      assert.equal(note.projection.association, "bound");
+      assert.equal(note.projection.display, "record");
+      assert.equal(note.projection.fold_note, true);
       assert.equal(quiet, undefined);
       assert.equal(plain.kind, "text");
       assert.equal(plain.role, "agent");
       assert.equal(plain.body, "请看 NOTE 的说明");
       assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.role === "agent" && bubble.body.includes("内部记录")), false);
       assert.equal(kernel.starts.length, starts);
+      assert.equal(agent.snapshot().tasks.length, 0);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("binds a NOTE when the request id arrives later", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("晚记录", "late-note");
+      const id = kernel.starts[0].returned.run_id;
+      kernel.complete(id, "");
+      kernel.pushItem(id, { seq: 1, kind: "source", body: { thread_id: "sess-note", output: "unresolved" } });
+      await agent.poll();
+      kernel.pushThreadEvent("sess-note", assistantLine("evt-late-note", "NOTE\n内部记录", "prompt-note", "2026-12-18T06:25:00.000Z"));
+      await agent.poll();
+      const loose = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-late-note");
+      assert.equal(loose.kind, "source");
+      assert.equal(loose.projection.association, "unbound");
+      kernel.pushItem(id, { seq: 2, kind: "source", body: { thread_id: "sess-note", request_id: "prompt-note" } });
+      await agent.poll();
+      const note = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-late-note");
+      assert.equal(note.projection.association, "bound");
+      assert.equal(note.projection.display, "record");
+      assert.equal(note.body, "");
+      assert.equal(note.note, "NOTE\n内部记录");
+      assert.equal(note.role, "system");
+      assert.equal(kernel.starts.length, 1);
       assert.equal(agent.snapshot().tasks.length, 0);
     } finally {
       agent.close();
@@ -1034,6 +1226,141 @@ describe("personal agent", () => {
       assert.equal(kernel.starts.length, 1);
     } finally {
       current.close();
+    }
+  });
+
+  it("replaces every paragraph of a revised message", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    let current = agent;
+    try {
+      await agent.postMessage("分段", "parts");
+      const id = kernel.starts[0].returned.run_id;
+      kernel.complete(id, "");
+      await agent.poll();
+      kernel.pushItem(id, {
+        seq: 1,
+        kind: "result",
+        body: { summary: "SAY\nfirst\nSAY\nnext", evidence_event_ids: ["m1"], revision: 1 },
+      });
+      kernel.pushItem(id, {
+        seq: 2,
+        kind: "result",
+        body: { summary: "NOTE\n内部\nSAY\nold", evidence_event_ids: ["m2"], revision: 1 },
+      });
+      await agent.poll();
+      assert.deepEqual(agentAnswers(agent), ["first", "next", "old"]);
+      kernel.pushItem(id, {
+        seq: 3,
+        kind: "result",
+        body: { summary: "SAY\nrevised\nSAY\nnew", evidence_event_ids: ["m1"], revision: 2 },
+      });
+      kernel.pushItem(id, {
+        seq: 4,
+        kind: "result",
+        body: { summary: "SAY\nfirst\nSAY\nnext", evidence_event_ids: ["m1"], revision: 1 },
+      });
+      kernel.pushItem(id, {
+        seq: 5,
+        kind: "result",
+        body: { summary: "SAY\nonly", evidence_event_ids: ["m2"], revision: 2 },
+      });
+      kernel.pushItem(id, {
+        seq: 6,
+        kind: "result",
+        body: { summary: "SAY\nonly", evidence_event_ids: ["m-copy"], revision: 1 },
+      });
+      await agent.poll();
+      assert.deepEqual(agentAnswers(agent), ["revised", "new", "only", "only"]);
+      assert.equal(kernel.starts.length, 1);
+      current.close();
+      current = new PersonalAgent({ dataDir, kernel });
+      await current.start();
+      assert.deepEqual(agentAnswers(current), ["revised", "new", "only", "only"]);
+      assert.equal(kernel.starts.length, 1);
+    } finally {
+      current.close();
+    }
+  });
+
+  it("keeps the protocol record on the first paragraph of a cited reply", async () => {
+    const raw = "SAY\nfirst\nSAY\nnext\nNOTE\n内部记录";
+    for (const order of ["source", "result"]) {
+      const { agent, kernel, dataDir } = await openAgent();
+      let current = agent;
+      try {
+        await current.postMessage("分段记录", "parts-note-" + order);
+        const id = kernel.starts[0].returned.run_id;
+        kernel.complete(id, "");
+        kernel.pushItem(id, { seq: 1, kind: "source", body: { thread_id: "sess-parts", request_id: "prompt-parts" } });
+        await current.poll();
+        const deliverSource = () => kernel.pushThreadEvent("sess-parts", assistantLine(
+          "evt-parts", raw, "prompt-parts", "2026-12-18T06:40:00.000Z",
+        ));
+        const deliverResult = () => kernel.pushItem(id, {
+          seq: 2, kind: "result", body: { summary: raw, evidence_event_ids: ["evt-parts"] },
+        });
+        if (order === "source") {
+          deliverSource();
+          await current.poll();
+          deliverResult();
+        } else {
+          deliverResult();
+          await current.poll();
+          deliverSource();
+        }
+        await current.poll();
+        const answer = current.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-parts");
+        assert.equal(answer.body, "first", order);
+        assert.equal(answer.note, raw, order);
+        assert.equal(answer.projection.fold_note, true, order);
+        assert.deepEqual(agentAnswers(current), ["first", "next"], order);
+        assert.equal(kernel.starts.length, 1, order);
+        assert.equal(current.snapshot().tasks.length, 0, order);
+        current.close();
+        current = new PersonalAgent({ dataDir, kernel });
+        await current.start();
+        const restored = current.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-parts");
+        assert.equal(restored.body, "first", order);
+        assert.equal(restored.note, raw, order);
+        assert.equal(kernel.starts.length, 1, order);
+      } finally {
+        current.close();
+      }
+    }
+  });
+
+  it("keeps fenced protocol words in the answer and does not run them", async () => {
+    const fenced = ["示例代码", "```", "NOTE", "内容", "```"].join("\n");
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("代码", "fence");
+      const id = kernel.starts[0].returned.run_id;
+      kernel.complete(id, "");
+      kernel.pushItem(id, { seq: 1, kind: "source", body: { thread_id: "sess-fence", request_id: "prompt-fence" } });
+      await agent.poll();
+      const starts = kernel.starts.length;
+      const memory = agent.snapshot().memory;
+      kernel.pushThreadEvent("sess-fence", assistantLine("evt-fence", fenced, "prompt-fence", "2026-12-18T06:30:00.000Z"));
+      kernel.pushThreadEvent("sess-fence", assistantLine("evt-send", "SEND test:room\n草稿", "prompt-fence", "2026-12-18T06:31:00.000Z"));
+      await agent.poll();
+      const code = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-fence");
+      const send = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-send");
+      assert.equal(code.kind, "text");
+      assert.equal(code.role, "agent");
+      assert.equal(code.body, fenced);
+      assert.equal(send.kind, "source");
+      assert.equal(send.role, "system");
+      assert.equal(send.body, "没有执行回执，不会在这里执行。");
+      assert.equal(send.note, "SEND test:room\n草稿");
+      assert.equal(send.projection.association, "bound");
+      assert.equal(send.projection.display, "record");
+      assert.equal(agent.snapshot().cards.some((card) => card.type === "send"), false);
+      assert.equal(agent.snapshot().tasks.length, 0);
+      assert.deepEqual(agent.snapshot().memory, memory);
+      assert.equal(kernel.starts.length, starts);
+      assert.equal(kernel.replies.length, 0);
+    } finally {
+      agent.close();
     }
   });
 
@@ -1546,9 +1873,13 @@ describe("personal agent", () => {
     assert.equal(snapshot.bubbles.filter((bubble) => bubble.body === "tool/call · Read").length, 1);
     assert.equal(snapshot.bubbles.filter((bubble) => bubble.body === "来源会话 · tool/call · Write").length, 1);
     const owned = snapshot.bubbles.find((bubble) => bubble.id === "b-src-evt-owned-msg");
-    assert.equal(owned.role, "agent");
-    assert.equal(owned.kind, "text");
-    assert.equal(owned.body, "TASK 再跑一次\n去做");
+    assert.equal(owned.role, "system");
+    assert.equal(owned.kind, "source");
+    assert.equal(owned.body, "没有执行回执，不会在这里执行。");
+    assert.equal(owned.note, "TASK 再跑一次\n去做");
+    assert.equal(owned.projection.display, "record");
+    assert.equal(snapshot.tasks.length, 0);
+    assert.equal(snapshot.bubbles.some((bubble) => bubble.role === "agent" && bubble.body.includes("TASK")), false);
     const other = snapshot.bubbles.find((bubble) => bubble.id === "b-src-evt-other-msg");
     assert.equal(other.kind, "source");
     assert.equal(other.note, "来源会话，未归属到某一轮");
@@ -1566,7 +1897,7 @@ describe("personal agent", () => {
     assert.equal(other.projection.association, "unbound");
     assert.equal(other.projection.delivery, "unverified");
     assert.equal(owned.projection.association, "bound");
-    assert.equal(owned.projection.entry_kind, "message");
+    assert.equal(owned.projection.entry_kind, "activity");
     assert.equal(snapshot.bubbles.some((bubble) => bubble.body.includes("不该当标题")), false);
     assert.equal(snapshot.bubbles.find((bubble) => bubble.id === second.id).turn_state, "running");
     assert.equal(snapshot.cards.some((card) => card.payload.output === "unresolved"), true);
@@ -4291,6 +4622,101 @@ describe("question answers", () => {
 });
 
 describe("kernel http client", () => {
+  it("reads late results through the http kernel after quiet polls", async () => {
+    const { createServer } = require("node:http");
+    const { mkdtemp } = require("node:fs/promises");
+    const { tmpdir } = require("node:os");
+    const { join } = require("node:path");
+    const items = [];
+    const calls = [];
+    const server = createServer((request, response) => {
+      const url = new URL(request.url ?? "/", "http://127.0.0.1");
+      calls.push(`${request.method} ${url.pathname}`);
+      request.resume();
+      if (url.pathname === "/v1/me/executors") {
+        response.end(JSON.stringify([{
+          executor_type: "inst-http",
+          label: { literal: "Remote" },
+          capabilities: { interactive: true, steer: false, cancel: true, prompts: false },
+        }]));
+        return;
+      }
+      if (request.method === "POST" && url.pathname === "/v1/me/runs") {
+        response.end(JSON.stringify({
+          run_id: "run-http",
+          chain_id: "front-http",
+          executor_id: "inst-http",
+          status: "running",
+          questions: [],
+        }));
+        return;
+      }
+      if (request.method === "GET" && url.pathname === "/v1/me/runs/run-http") {
+        response.end(JSON.stringify({
+          run_id: "run-http",
+          chain_id: "front-http",
+          executor_id: "inst-http",
+          status: "completed",
+          questions: [],
+          result: {},
+        }));
+        return;
+      }
+      if (request.method === "GET" && url.pathname === "/v1/me/runs/run-http/items") {
+        const after = Number(url.searchParams.get("after") ?? "0");
+        const page = items.filter((item) => item.seq > after).slice(0, 100);
+        const cursor = page.length > 0 ? page[page.length - 1].seq : after;
+        response.end(JSON.stringify({ items: page, cursor }));
+        return;
+      }
+      response.writeHead(404, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: { code: "missing", message: "missing" } }));
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-http-late-"));
+    const kernel = createHttpKernel({
+      origin: `http://127.0.0.1:${server.address().port}`,
+      personalKey: "key",
+    });
+    let current = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-18T08:00:00.000Z"),
+    });
+    try {
+      await current.start();
+      await current.postMessage("check", "http-late");
+      await current.poll();
+      items.push({ seq: 1, kind: "result", body: { summary: "SAY\n正式回答", evidence_event_ids: ["m1"] } });
+      await current.poll();
+      await current.poll();
+      await current.poll();
+      assert.deepEqual(agentAnswers(current), ["正式回答"]);
+      for (let seq = 2; seq <= 101; seq += 1) items.push({ seq, kind: "transcript", body: {} });
+      items.push({ seq: 102, kind: "result", body: { summary: "SAY\n补充说明", evidence_event_ids: ["m2"] } });
+      await current.poll();
+      items.push({ seq: 103, kind: "result", body: { summary: "SAY\n补充说明", evidence_event_ids: ["m2"] } });
+      await current.poll();
+      assert.deepEqual(agentAnswers(current), ["正式回答", "补充说明"]);
+      assert.deepEqual(agentAnswers(current, true), ["b-src-m1", "b-src-m2"]);
+      assert.equal(calls.filter((call) => call === "POST /v1/me/runs").length, 1);
+      current.close();
+      items.push({ seq: 104, kind: "result", body: { summary: "SAY\n再补一句", evidence_event_ids: ["m3"] } });
+      current = new PersonalAgent({
+        dataDir,
+        kernel,
+        now: () => new Date("2026-12-18T08:05:00.000Z"),
+      });
+      await current.start();
+      assert.deepEqual(agentAnswers(current), ["正式回答", "补充说明", "再补一句"]);
+      assert.equal(calls.filter((call) => call === "POST /v1/me/runs").length, 1);
+      assert.equal(calls.some((call) => call.startsWith("POST /v1/me/replies")), false);
+    } finally {
+      current.close();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
   it("maps catalog capabilities and run questions without sharing kernel types", async () => {
     const { createServer } = require("node:http");
     const server = createServer((request, response) => {

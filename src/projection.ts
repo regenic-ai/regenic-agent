@@ -30,6 +30,13 @@ export interface EntryProjection {
   association: "bound" | "unbound";
   entry_kind: "message" | "activity";
   delivery: "shown" | "unverified";
+  /**
+   * How the page shows this entry.
+   * record is a bound detail: not an answer, and not an unbound source.
+   */
+  display?: "answer" | "record" | "source";
+  /** The note is retained protocol text. The page folds it and does not parse it again. */
+  fold_note?: boolean;
 }
 
 /** Typed fields for one stored source entry. Ordinary chat bubbles have none. */
@@ -39,13 +46,18 @@ export function projectEntry(input: {
   body: string;
   threadId: string | null;
   verified: boolean;
+  /** Retained protocol text, stored apart from the visible body. */
+  record?: boolean;
 }): EntryProjection | undefined {
   if (input.kind === "source") {
+    const bound = input.verified && input.record === true;
     return {
       source_thread_id: input.threadId,
-      association: "unbound",
-      entry_kind: "message",
+      association: bound ? "bound" : "unbound",
+      entry_kind: bound ? "activity" : "message",
       delivery: "unverified",
+      display: bound ? "record" : "source",
+      ...(bound ? { fold_note: true } : {}),
     };
   }
   if (input.kind === "activity") {
@@ -62,6 +74,8 @@ export function projectEntry(input: {
       association: "bound",
       entry_kind: "message",
       delivery: "shown",
+      display: "answer",
+      ...(input.record ? { fold_note: true } : {}),
     };
   }
   return undefined;

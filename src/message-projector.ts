@@ -7,8 +7,15 @@ import type { AgentStore, BubbleRecord, RunRecord } from "./store";
 interface Reply {
   text: string;
   entry: string | null;
-  /** Comparable revision. Absent on older rows, which means 0. */
+  /**
+   * Comparable revision. Absent on older rows, which means 0.
+   * The core result body currently stores summary and evidence ids.
+   * A higher revision is used only when the item itself carries one.
+   * Arrival order is not a version.
+   */
   revision?: number;
+  /** Parts of one cited version share this id, so a newer version can replace all of them. */
+  version?: string;
 }
 
 interface ResultPlan {
@@ -25,6 +32,7 @@ function validReplies(value: unknown): value is Reply[] {
     typeof reply?.text === "string"
     && (reply.entry === null || typeof reply.entry === "string")
     && (reply.revision === undefined || typeof reply.revision === "number")
+    && (reply.version === undefined || typeof reply.version === "string")
   );
 }
 
@@ -53,44 +61,88 @@ function readPlan(raw: string | null): ResultPlan {
   return { primary: null, later: [] };
 }
 
-function visibleKey(text: string): string {
-  return parseAgentText(text).flatMap((action) => action.type === "say" ? [action.text] : []).join("\n");
+function sayParts(text: string): string[] {
+  return parseAgentText(text).flatMap((action) => action.type === "say" ? [action.text] : []);
 }
 
-function repliesFrom(text: string, entry: string | null, revision: number): Reply[] {
-  return parseAgentText(text).flatMap((action) => action.type === "say" ? [action.text] : [])
-    .map((say, index) => ({ text: say, entry: index === 0 ? entry : null, revision: index === 0 ? revision : 0 }));
+/**
+ * The folded record stays with the paragraph that came from it.
+ * A multi-part answer keeps that record on its first paragraph.
+ */
+function keptProtocolNote(body: string, raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const shown = displayReply(raw);
+  if (!shown.detail) return null;
+  if (shown.body === body) return shown.detail;
+  const first = parseAgentText(raw).find((action) => action.type === "say");
+  return first && first.text === body ? shown.detail : null;
 }
 
-function newer(revision: number, current: number | undefined): boolean {
-  return revision > (current ?? 0);
-}
-
-/** Same entry updates only when the revision is newer. The same text with another entry stays. */
-function mergeReplies(existing: Reply[], incoming: Reply[]): Reply[] {
-  const merged = existing.map((reply) => ({ ...reply }));
-  for (const reply of incoming) {
-    if (reply.entry) {
-      const previous = merged.find((item) => item.entry === reply.entry);
-      if (previous) {
-        if (newer(reply.revision ?? 0, previous.revision)) {
-          previous.text = reply.text;
-          previous.revision = reply.revision ?? 0;
-        }
-        continue;
-      }
-      merged.push(reply);
-      continue;
-    }
-    if (merged.some((item) => item.entry === null && item.text === reply.text)) continue;
-    merged.push(reply);
-  }
-  return merged;
+/** A confirmed protocol message with no visible SAY and no execution receipt. */
+function pendingOperation(text: string): boolean {
+  const actions = parseAgentText(text);
+  if (actions.some((action) => action.type === "say" && action.text.trim())) return false;
+  return actions.some((action) =>
+    action.type === "ask" || action.type === "send" || action.type === "task" || action.type === "remember");
 }
 
 function resultRevision(item: RunItemView): number {
   const value = item.body.revision;
   return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : 0;
+}
+
+function belongsTo(reply: Reply, entry: string): boolean {
+  return reply.version === entry || reply.entry === entry;
+}
+
+/**
+ * One cited version replaces every paragraph of that message.
+ * A missing or older revision leaves the stored paragraphs in place.
+ * The same text with another id stays.
+ */
+function applyVersion(existing: Reply[], entry: string | null, revision: number, parts: string[]): Reply[] {
+  if (!entry) {
+    if (parts.length === 0) return existing;
+    let merged: Reply[] | null = null;
+    for (const text of parts) {
+      if (existing.some((reply) => reply.entry === null && reply.version === undefined && reply.text === text)) continue;
+      (merged ??= existing.map((reply) => ({ ...reply }))).push({ text, entry: null, revision });
+    }
+    return merged ?? existing;
+  }
+  let current = -1;
+  for (const reply of existing) {
+    if (belongsTo(reply, entry)) current = Math.max(current, reply.revision ?? 0);
+  }
+  if (current >= revision || (parts.length === 0 && current < 0)) return existing;
+  let index = -1;
+  const kept = existing.filter((reply, position) => {
+    if (!belongsTo(reply, entry)) return true;
+    if (index < 0) index = position;
+    return false;
+  });
+  const fresh = parts.map((text, part) => ({
+    text,
+    entry: part === 0 ? entry : null,
+    revision,
+    version: entry,
+  }));
+  kept.splice(index < 0 ? kept.length : index, 0, ...fresh);
+  return kept;
+}
+
+function legacyReplies(plan: ResultPlan): Reply[] {
+  const list: Reply[] = [];
+  if (plan.primaryText) {
+    list.push({
+      text: plan.primaryText,
+      entry: plan.primary,
+      revision: plan.primaryRevision ?? 0,
+      ...(plan.primary ? { version: plan.primary } : {}),
+    });
+  }
+  list.push(...plan.later);
+  return list;
 }
 
 /** Persist each summary's own identity alongside the page cursor, including an unlinked first reply. */
@@ -101,67 +153,25 @@ export function collectResults(run: RunRecord, items: RunItemView[]): { summary?
   });
   if (!results.length) return {};
   const plan = readPlan(run.more_messages);
-  const incoming = results.flatMap((result) => repliesFrom(result.text, result.entry, result.revision));
-  if (!incoming.length) return {};
-  // A result list already replaced the terminal summary. Later pages append by id.
-  if (plan.messages) {
-    plan.messages = mergeReplies(plan.messages, incoming);
-    const more = JSON.stringify(plan);
-    return { more: more === run.more_messages ? undefined : more };
-  }
-  const stored = run.summary?.trim() ?? "";
-  const storedKey = stored ? visibleKey(stored) : "";
-  const firstKey = visibleKey(results[0].text);
-  // The summary arrived first and is a different message. It is only a fallback.
-  if (stored && !run.more_messages && storedKey !== firstKey) {
-    plan.messages = mergeReplies([], incoming);
-    const more = JSON.stringify(plan);
-    return { more: more === run.more_messages ? undefined : more };
-  }
-  const summary = results[0].text;
-  const adoptFirst = !stored || (!run.more_messages && storedKey === firstKey);
-  if (adoptFirst) {
-    const first = results[0];
-    plan.primary = first.entry;
-    if (first.entry) {
-      plan.primaryText = repliesFrom(first.text, first.entry, first.revision)[0]?.text;
-      plan.primaryRevision = first.revision;
-    }
-    results.shift();
-  }
-  const known = new Set(plan.later.map(reply => reply.text));
-  for (const action of parseAgentText(adoptFirst ? summary : stored || summary)) {
-    if (action.type === "say") known.add(action.text);
-  }
+  let list = plan.messages ? plan.messages.map((reply) => ({ ...reply })) : legacyReplies(plan);
+  let changed = !plan.messages && list.length > 0;
   for (const result of results) {
-    const actions = parseAgentText(result.text);
-    actions.forEach((action, index) => {
-      if (action.type !== "say") return;
-      const entry = index === 0 ? result.entry : null;
-      const revision = index === 0 ? result.revision : 0;
-      if (entry) {
-        if (entry === plan.primary) {
-          if (newer(revision, plan.primaryRevision)) {
-            plan.primaryText = action.text;
-            plan.primaryRevision = revision;
-          }
-          return;
-        }
-        const previous = plan.later.find(reply => reply.entry === entry);
-        if (previous) {
-          if (newer(revision, previous.revision)) {
-            previous.text = action.text;
-            previous.revision = revision;
-          }
-          return;
-        }
-      } else if (known.has(action.text)) return;
-      plan.later.push({ text: action.text, entry, revision });
-      known.add(action.text);
-    });
+    const next = applyVersion(list, result.entry, result.revision, sayParts(result.text));
+    if (next !== list) {
+      list = next;
+      changed = true;
+    }
   }
+  if (!changed) return {};
+  plan.messages = list;
+  plan.later = [];
+  plan.primary = null;
   const more = JSON.stringify(plan);
-  return { summary, more: more === run.more_messages ? undefined : more };
+  const stored = run.summary?.trim() ?? "";
+  return {
+    ...(stored ? {} : { summary: results[0]?.text }),
+    more: more === run.more_messages ? undefined : more,
+  };
 }
 
 /** Projects saved run and inbox facts. No execution, scheduling or network access. */
@@ -187,17 +197,27 @@ export class MessageProjector {
 
   showAdditional(run: RunRecord): void {
     const plan = readPlan(run.more_messages);
+    const prefix = `b-${run.run_id}-`;
     if (plan.messages) {
-      const prefix = `b-${run.run_id}-`;
       for (const bubble of this.store.bubbles()) {
         const rest = bubble.id.startsWith(prefix) ? bubble.id.slice(prefix.length) : "";
-        if (/^\d+$/.test(rest)) this.store.deleteBubble(bubble.id);
+        // Question, send, and memory rows share this id and stay on the page.
+        if (/^\d+$/.test(rest) && bubble.kind === "text") this.store.deleteBubble(bubble.id);
       }
     }
     const replies = plan.messages ?? plan.later;
+    const used = new Set<string>();
     replies.forEach(({ text, entry }, index) => {
-      this.showReply(run, entry, text, null, `b-${run.run_id}-m${index}`, "1", index);
+      const fallback = `${prefix}m${index}`;
+      used.add(entry ?? fallback);
+      this.showReply(run, entry, text, null, fallback, "1", index);
     });
+    if (plan.messages) {
+      for (const bubble of this.store.bubbles()) {
+        const rest = bubble.id.startsWith(prefix) ? bubble.id.slice(prefix.length) : "";
+        if (/^m\d+$/.test(rest) && !used.has(bubble.id)) this.store.deleteBubble(bubble.id);
+      }
+    }
   }
 
   // Keep linked and unlinked replies in the same order even when pages arrive separately.
@@ -293,8 +313,8 @@ export class MessageProjector {
   }
 
   /**
-   * NOTE stays a source detail. QUIET leaves no answer bubble.
-   * Neither one is a verified reply, and neither one runs an action.
+   * A bound detail for this turn. It is not an answer and it does not run an action.
+   * QUIET leaves no bubble. NOTE and an operation without a receipt stay folded.
    */
   private keepSilentRecord(
     id: string,
@@ -306,13 +326,19 @@ export class MessageProjector {
       if (this.store.bubble(id)) this.store.deleteBubble(id);
       return;
     }
+    this.keepBoundRecord(id, threadId, message, "");
+  }
+
+  private keepBoundRecord(id: string, threadId: string, message: ThreadSourceMessage, body: string): void {
+    this.store.setMeta(`fact_record:${id}`, "1");
+    this.store.setMeta(`fact_verified:${id}`, "1");
     const existing = this.store.bubble(id);
-    const at = this.factAt(threadId, undefined, message.occurred_at, message.id)
+    const at = this.factAt(threadId, message.request_id, message.occurred_at, message.id)
       ?? existing?.created_at
       ?? this.stamp();
     if (existing) {
-      if (existing.kind !== "source" || existing.role !== "system" || existing.body !== "" || existing.note !== message.text || existing.created_at !== at) {
-        this.store.updateBubble(id, { kind: "source", role: "system", body: "", note: message.text, created_at: at });
+      if (existing.kind !== "source" || existing.role !== "system" || existing.body !== body || existing.note !== message.text || existing.created_at !== at) {
+        this.store.updateBubble(id, { kind: "source", role: "system", body, note: message.text, created_at: at });
       }
       return;
     }
@@ -320,7 +346,7 @@ export class MessageProjector {
       id,
       role: "system",
       kind: "source",
-      body: "",
+      body,
       client_id: null,
       task_id: null,
       turn_state: "done",
@@ -341,8 +367,10 @@ export class MessageProjector {
     const existing = this.store.bubble(id);
     // Source replay cannot downgrade a rendered answer to its raw protocol body.
     if (this.store.meta(`rendered:${id}`) === "1") {
-      if (existing && shown.detail && shown.body === existing.body && existing.note !== shown.detail) {
-        this.store.updateBubble(id, { note: shown.detail });
+      const note = existing ? keptProtocolNote(existing.body, message.text) : null;
+      if (existing && note && existing.note !== note) {
+        this.store.setMeta(`fact_record:${id}`, "1");
+        this.store.updateBubble(id, { note });
       }
       return;
     }
@@ -352,7 +380,11 @@ export class MessageProjector {
       this.keepSilentRecord(id, threadId, message, silentProtocol(message.text)!);
       return;
     }
-    // A visible SAY is the bubble. Directives without one stay text and are not executed.
+    if (associated && pendingOperation(message.text)) {
+      this.keepBoundRecord(id, threadId, message, "没有执行回执，不会在这里执行。");
+      return;
+    }
+    // A visible SAY is the bubble. The raw protocol stays in the note and is not executed here.
     const visible = associated && shown.body && shown.detail
       ? shown
       : { body: message.text, detail: null as string | null };
@@ -368,6 +400,7 @@ export class MessageProjector {
       ?? this.stamp();
     if (associated) {
       this.store.setMeta(`fact_verified:${id}`, "1");
+      if (visible.detail) this.store.setMeta(`fact_record:${id}`, "1");
       if (existing) {
         if (existing.body !== visible.body || existing.note !== visible.detail || existing.created_at !== at || existing.kind !== "text" || existing.role !== "agent") {
           this.store.updateBubble(id, { body: visible.body, note: visible.detail, created_at: at, kind: "text", role: "agent" });
@@ -482,21 +515,27 @@ export class MessageProjector {
       }
       if (speaker !== "assistant" || !owned) continue;
       const text = this.store.meta(`fact_text:${bubble.id}`) || bubble.body;
+      const source: ThreadSourceMessage = {
+        id: eventId,
+        text,
+        request_id: requestId,
+        occurred_at: occurredAt,
+        speaker: "assistant",
+      };
       const silent = silentProtocol(text);
       if (silent) {
-        this.keepSilentRecord(bubble.id, thread, {
-          id: eventId,
-          text,
-          request_id: requestId,
-          occurred_at: occurredAt,
-          speaker: "assistant",
-        }, silent);
+        this.keepSilentRecord(bubble.id, thread, source, silent);
+        continue;
+      }
+      if (pendingOperation(text)) {
+        this.keepBoundRecord(bubble.id, thread, source, "没有执行回执，不会在这里执行。");
         continue;
       }
       const shown = displayReply(text);
       const body = shown.detail && shown.body ? shown.body : text;
       const note = shown.detail && shown.body ? shown.detail : null;
       this.store.setMeta(`fact_verified:${bubble.id}`, "1");
+      if (note) this.store.setMeta(`fact_record:${bubble.id}`, "1");
       if (bubble.kind !== "text" || bubble.role !== "agent" || bubble.body !== body || bubble.note !== note || bubble.created_at !== at) {
         this.store.updateBubble(bubble.id, { kind: "text", role: "agent", body, note, created_at: at });
       }
@@ -522,6 +561,7 @@ export class MessageProjector {
       body: bubble.body,
       threadId,
       verified: this.store.meta(`fact_verified:${bubble.id}`) === "1",
+      record: this.store.meta(`fact_record:${bubble.id}`) === "1",
     });
   }
 
@@ -538,8 +578,8 @@ export class MessageProjector {
     this.store.setMeta(`fact_verified:${id}`, "1");
     const existing = this.store.bubble(id);
     const at = position ?? existing?.created_at ?? this.stamp();
-    const kept = existing?.note ? displayReply(existing.note) : null;
-    const note = kept?.detail && kept.body === body ? kept.detail : null;
+    const note = keptProtocolNote(body, existing?.note);
+    if (note) this.store.setMeta(`fact_record:${id}`, "1");
     if (existing) {
       if (existing.body !== body || existing.kind !== "text" || existing.role !== "agent" || existing.note !== note || existing.created_at !== at) {
         this.store.updateBubble(id, { body, kind: "text", role: "agent", note, created_at: at });
