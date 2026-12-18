@@ -805,6 +805,108 @@ describe("personal agent", () => {
     restarted.close();
   });
 
+  it("leaves a preview when the source file does not fit in the row", async () => {
+    const { readThreadActivityPage, fillSourceFiles } = require("../dist/kernel");
+    const page = readThreadActivityPage([{
+      record_class: "activity",
+      native_type: "tool/call",
+      body_text: "bash",
+      attachments: [{ filename: "source.json", part_index: 1 }],
+      event: {
+        id: "evt-huge",
+        ingested_at: "2026-12-18T05:20:00.000Z",
+        occurred_at: "2026-12-18T05:20:00.000Z",
+        attrs: {
+          payload: {
+            retained: false,
+            reason: "truncated",
+            bytes: 300000,
+            preview: "abc",
+            content_part: "source.json",
+          },
+        },
+      },
+    }]);
+    const huge = "z".repeat((256 * 1024) + 1);
+    await fillSourceFiles(page, async () => huge);
+    assert.match(page.facts[0].payload, /truncated/);
+    assert.match(page.facts[0].payload, /没有放进这一行/);
+    assert.equal(page.facts[0].payload.includes(huge), false);
+  });
+
+  it("opens a truncated source file without turning it into an answer", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.postMessage("看工具", "source-file");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.pushItem(runId, { seq: 1, kind: "source", body: { thread_id: "sess-file", output: "unresolved" } });
+    const output = "y".repeat(9000);
+    const full = JSON.stringify({ name: "bash", output });
+    kernel.pushThreadEvent("sess-file", {
+      record_class: "activity",
+      native_type: "tool/call",
+      body_text: "bash",
+      attachments: [{ filename: "source.json", media_type: "application/json", part_index: 2, byte_size: full.length }],
+      event: {
+        id: "evt-big",
+        ingested_at: "2026-12-18T05:00:00.000Z",
+        occurred_at: "2026-12-18T05:00:00.000Z",
+        attrs: {
+          payload: {
+            retained: false,
+            reason: "truncated",
+            bytes: full.length,
+            preview: full.slice(0, 40),
+            content_part: "source.json",
+          },
+        },
+      },
+    });
+    kernel.sourceFiles.set("evt-big:2", full);
+    await agent.poll();
+    const row = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-act-evt-big");
+    assert.equal(row.kind, "activity");
+    assert.equal(row.role, "system");
+    assert.equal(row.body.includes(output), false);
+    assert.equal(row.note, full);
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.role === "agent" && bubble.body.includes(output)), false);
+    assert.equal(kernel.starts.length, 1);
+    agent.close();
+  });
+
+  it("keeps a truncated preview when the source file cannot be read", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.postMessage("看工具", "source-missing");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.pushItem(runId, { seq: 1, kind: "source", body: { thread_id: "sess-miss", output: "unresolved" } });
+    kernel.pushThreadEvent("sess-miss", {
+      record_class: "activity",
+      native_type: "tool/call",
+      body_text: "bash",
+      attachments: [{ filename: "source.json", media_type: "application/json", part_index: 2 }],
+      event: {
+        id: "evt-miss",
+        ingested_at: "2026-12-18T05:10:00.000Z",
+        occurred_at: "2026-12-18T05:10:00.000Z",
+        attrs: {
+          payload: {
+            retained: false,
+            reason: "truncated",
+            bytes: 9000,
+            preview: "xxxx",
+            content_part: "source.json",
+          },
+        },
+      },
+    });
+    await agent.poll();
+    const row = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-act-evt-miss");
+    assert.equal(row.kind, "activity");
+    assert.match(row.note, /truncated/);
+    assert.equal(row.note.includes("完整内容"), false);
+    assert.equal(kernel.starts.length, 1);
+    agent.close();
+  });
+
   it("projects saved activity facts from the source session without answering", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     await agent.postMessage("查一下", "activity-facts");
@@ -3513,6 +3615,7 @@ class FakeKernel {
     this.activityLog = [];
     this.activityReads = [];
     this.activityError = null;
+    this.sourceFiles = new Map();
   }
 
   async listRecentThreads() {
@@ -3530,14 +3633,16 @@ class FakeKernel {
       this.activityError = null;
       throw error;
     }
-    const { readThreadActivityPage } = require("../dist/kernel");
+    const { readThreadActivityPage, fillSourceFiles } = require("../dist/kernel");
     const rows = this.activityLog.filter((row) => row.thread_id === threadId).filter((row) => {
       if (!after) return true;
       const at = row.event && row.event.ingested_at;
       const id = row.event && row.event.id;
       return at > after.at || (at === after.at && id > after.id);
     });
-    return readThreadActivityPage(rows);
+    const page = readThreadActivityPage(rows);
+    await fillSourceFiles(page, async (eventId, part) => this.sourceFiles.get(`${eventId}:${part}`));
+    return page;
   }
 
   async gate(name) {

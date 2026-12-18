@@ -150,8 +150,16 @@ export interface ThreadActivityFact {
   id: string;
   native_type?: string;
   text?: string;
-  /** Bounded payload. Absent when there is nothing further to open. */
+  /**
+   * Preview, or the complete source file when that file was read.
+   * Absent when there is nothing further to open.
+   */
   payload?: string;
+  /**
+   * Content-part index of the complete source file.
+   * Set only when the saved payload says it was truncated into that file.
+   */
+  source_part?: number;
   /** Copied from the saved event. Absent when that event named none. */
   request_id?: string;
   occurred_at?: string;
@@ -262,7 +270,15 @@ export function createHttpKernel(options: {
         "GET",
         `/v1/me/inbox?${params.toString()}`,
       );
-      return readThreadActivityPage(body);
+      const page = readThreadActivityPage(body);
+      await fillSourceFiles(page, (eventId, partIndex) => readEventFile(
+        request,
+        origin,
+        options.personalKey,
+        eventId,
+        partIndex,
+      ));
+      return page;
     },
     startRun: async (input) => {
       const body = await call(request, origin, options.personalKey, "POST", "/v1/me/runs", {
@@ -534,11 +550,14 @@ export function readThreadActivityPage(body: unknown): ThreadActivityPage {
         ...(nativeType ? { native_type: nativeType } : {}),
         ...(text.trim() ? { text } : {}),
       };
-      const payload = limitedActivityPayload(asRecord(event.attrs).payload, activityFactLabel(fact));
+      const rawPayload = asRecord(event.attrs).payload;
+      const payload = limitedActivityPayload(rawPayload, activityFactLabel(fact));
+      const sourcePart = sourceFilePart(record, rawPayload);
       facts.push({
         id,
         ...fact,
         ...(payload ? { payload } : {}),
+        ...(sourcePart !== undefined ? { source_part: sourcePart } : {}),
         ...(requestId ? { request_id: requestId } : {}),
         ...(occurred ? { occurred_at: occurred } : {}),
       });
@@ -599,6 +618,76 @@ function visibleSourceMessage(
 function requestIdOf(record: Record<string, unknown>): string | undefined {
   const value = stringField(asRecord(record.surface).request_id) || stringField(record.request_id);
   return /^[\x21-\x7e]{1,128}$/.test(value) ? value : undefined;
+}
+
+const SOURCE_FILE = "source.json";
+/** A complete source file larger than this stays a preview plus an explicit size. */
+const SOURCE_NOTE_LIMIT = 256 * 1024;
+
+/**
+ * Part index of the attachment that holds the rest of a truncated source object.
+ * A payload that already fits, or a file the event did not name, has none.
+ */
+function sourceFilePart(record: Record<string, unknown>, payload: unknown): number | undefined {
+  const marker = asRecord(payload);
+  if (marker.retained !== false || marker.reason !== "truncated" || marker.content_part !== SOURCE_FILE) {
+    return undefined;
+  }
+  const attachments = Array.isArray(record.attachments) ? record.attachments : [];
+  for (const item of attachments) {
+    const file = asRecord(item);
+    if (file.filename !== SOURCE_FILE) continue;
+    const index = file.part_index;
+    if (typeof index === "number" && Number.isInteger(index) && index >= 0) return index;
+  }
+  return undefined;
+}
+
+/**
+ * Replace a truncated preview with the source file the inbox already stored.
+ * A missing or unreadable file leaves the preview. A file that does not fit
+ * in the row keeps the preview and records its size. This does not create a message.
+ */
+export async function fillSourceFiles(
+  page: ThreadActivityPage,
+  read: (eventId: string, partIndex: number) => Promise<string | undefined>,
+): Promise<void> {
+  for (const fact of page.facts) {
+    if (fact.source_part === undefined) continue;
+    let text: string | undefined;
+    try {
+      text = await read(fact.id, fact.source_part);
+    } catch {
+      text = undefined;
+    }
+    if (!text) continue;
+    if (text.length > SOURCE_NOTE_LIMIT) {
+      const note = `完整内容 ${text.length} 字节，没有放进这一行。`;
+      fact.payload = fact.payload ? `${fact.payload}\n${note}` : note;
+      continue;
+    }
+    fact.payload = text;
+  }
+}
+
+async function readEventFile(
+  request: typeof fetch,
+  origin: string,
+  personalKey: string,
+  eventId: string,
+  partIndex: number,
+): Promise<string | undefined> {
+  const response = await request(
+    `${origin}/v1/me/events/${encodeURIComponent(eventId)}/files/${partIndex}`,
+    {
+      headers: {
+        accept: "application/json, text/plain, */*",
+        "x-regenic-personal-key": personalKey,
+      },
+    },
+  );
+  if (!response.ok) return undefined;
+  return response.text();
 }
 
 function limitedActivityPayload(payload: unknown, label: string): string | undefined {
