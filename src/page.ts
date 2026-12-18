@@ -196,7 +196,9 @@ export function agentPageHtml(): string {
     .activity-meta { color: var(--subtle); font-size: 12px; }
     .activity-meta::before { content: "·"; margin-right: 9px; }
     .activity-fact { margin: 0; color: var(--muted); font-size: 12px; line-height: 18px; }
-    .activity-fact summary { cursor: pointer; }
+    .activity-fact summary, .activity-progress > summary, .card-hint summary { cursor: pointer; }
+    .activity-progress > summary, .card-hint summary { color: var(--subtle); font-size: 12px; }
+    .bubble.answer { font-size: 15px; }
     .activity-fact pre { margin: 6px 0 0; max-height: 160px; overflow: auto; white-space: pre-wrap; word-break: break-word; color: var(--subtle); font: 12px/18px ui-monospace, monospace; }
     .source-trail {
       align-self: stretch;
@@ -808,16 +810,16 @@ export function agentPageHtml(): string {
           index += 1;
           continue;
         }
-        const owned = bubble.kind === "activity" && projection && projection.association === "bound";
-        if (owned) {
-          const group = [];
-          while (index < bubbles.length) {
-            const next = bubbles[index];
-            if (next.kind !== "activity" || !next.projection || next.projection.association !== "bound") break;
-            group.push(next);
+        if (isBoundProgress(bubble) || isShownAnswer(bubble)) {
+          const facts = [];
+          const answers = [];
+          while (index < bubbles.length && (isBoundProgress(bubbles[index]) || isShownAnswer(bubbles[index]))) {
+            if (isShownAnswer(bubbles[index])) answers.push(bubbles[index]);
+            else facts.push(bubbles[index]);
             index += 1;
           }
-          html += renderSourceTrail(group, false, "");
+          for (const answer of answers) html += renderBubble(answer, cards, activities);
+          if (facts.length) html += renderSourceTrail(facts, false, "");
           continue;
         }
         html += renderBubble(bubble, cards, activities);
@@ -825,6 +827,14 @@ export function agentPageHtml(): string {
       }
       html += renderLooseSources(loose);
       return html;
+    }
+    function isBoundProgress(bubble) {
+      return bubble.kind === "activity" && bubble.projection && bubble.projection.association === "bound";
+    }
+    function isShownAnswer(bubble) {
+      return bubble.kind === "text" && bubble.projection
+        && bubble.projection.entry_kind === "message"
+        && bubble.projection.delivery === "shown";
     }
     function renderLooseSources(bubbles) {
       const groups = [];
@@ -847,24 +857,28 @@ export function agentPageHtml(): string {
     function renderSourceTrail(group, quoted, threadId) {
       const message = group.find((item) => item.kind === "source");
       const caption = message ? (message.note || "来源会话，未归属到某一轮") : (quoted ? "来源会话" : "");
-      const lines = group.map((item) => {
+      const answers = [];
+      const facts = [];
+      for (const item of group) {
         if (item.kind === "activity") {
           const text = caption && item.body.indexOf("来源会话 · ") === 0 ? item.body.slice("来源会话 · ".length) : item.body;
-          return item.note
+          facts.push(item.note
             ? '<div class="activity-fact"><details><summary>' + escapeText(text) + '</summary><pre>' + escapeText(item.note) + '</pre></details></div>'
-            : '<div class="activity-fact">' + escapeText(text) + '</div>';
+            : '<div class="activity-fact">' + escapeText(text) + '</div>');
+        } else {
+          answers.push('<div class="source-body">' + escapeText(item.body) + '</div>');
         }
-        return '<div class="source-body">' + escapeText(item.body) + '</div>';
-      }).join("");
-      const progress = !quoted && lines
-        ? '<details class="activity-progress"><summary>进度</summary>' + lines + '</details>'
-        : lines;
+      }
+      const factLines = facts.join("");
+      const progress = factLines
+        ? '<details class="activity-progress"><summary>进度</summary>' + factLines + '</details>'
+        : "";
       const head = caption ? '<div class="source-label">' + escapeText(caption) + '</div>' : "";
       const open = threadId
         ? '<button class="quiet source-open" data-act="thread" data-thread="' + escapeAttr(threadId) + '" type="button">打开原会话</button>'
         : "";
       const section = quoted ? " source-section" : "";
-      return '<div class="source-trail' + section + (message ? "" : " is-plain") + '" data-association="' + (quoted ? "unbound" : "bound") + '">' + head + progress + open + '</div>';
+      return '<div class="source-trail' + section + (message ? "" : " is-plain") + '" data-association="' + (quoted ? "unbound" : "bound") + '">' + head + answers.join("") + progress + open + '</div>';
     }
     function renderBubble(bubble, cards, activities) {
       const card = cards.find((item) => item.bubble_id === bubble.id);
@@ -872,7 +886,8 @@ export function agentPageHtml(): string {
       const body = card && card.type === "starter"
         ? bubble.body.replace(/\\n*还没有能对话的执行器。去应用里装一个 Agent，你留下的话会在它就绪后接着处理。/, "")
         : bubble.body;
-      const klass = bubble.role === "user" ? "user" : "agent";
+      const shownAnswer = bubble.projection && bubble.projection.entry_kind === "message" && bubble.projection.delivery === "shown";
+      const klass = bubble.role === "user" ? "user" : (shownAnswer ? "agent answer" : "agent");
       const status = bubble.note || "";
       const note = status ? '<span class="note">' + escapeText(status) + "</span>" : "";
       const client = bubble.client_id ? ' data-client="' + escapeAttr(bubble.client_id) + '"' : "";
@@ -960,7 +975,7 @@ export function agentPageHtml(): string {
           ? '<div class="note">' + escapeText(card.payload.notice) + "</div>"
           : "";
         const hint = open
-          ? '<div class="card-hint">先继续：不再等这一轮，接着处理你的下一条。结束这一轮：停止并退出。都不会重新执行。</div>'
+          ? '<details class="card-hint"><summary>说明</summary>先继续：不再等这一轮，接着处理你的下一条。结束这一轮：停止并退出。都不会重新执行。</details>'
           : "";
         return openThread || choice ? '<div class="card-actions">' + openThread + choice + "</div>" + notice + hint : "";
       }
