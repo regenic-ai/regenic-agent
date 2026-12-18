@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: regenic-ai/regenic
-          ref: 94c929bad44534a14e5387a279ac7d173e6f6949
+          ref: e9f82b41ef390d3c31377b9550cdb10650e5fb5c
           path: regenic
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -96,7 +96,7 @@ jobs:
       - name: Run the cross-repository recovery test
         run: |
           npx tsc -p tsconfig.json
-          node --experimental-sqlite --test --test-concurrency=1 --test-timeout=120000 --test-name-pattern "keeps two cited|keeps the same request id|keeps each shared request" test/agent.test.cjs
+          node --experimental-sqlite --test --test-concurrency=1 --test-timeout=120000 --test-name-pattern "projects sealed replies|keeps two cited|keeps the same request id|keeps each shared request" test/agent.test.cjs
           node --experimental-sqlite --test --test-concurrency=1 --test-timeout=120000 test/kernel-recovery.integration.cjs
         env:
           REGENIC_REPO: ${{ github.workspace }}/regenic

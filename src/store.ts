@@ -45,7 +45,7 @@ export interface RunRecord {
    * `released`: the user continued or left, so this run no longer blocks the next turn.
    */
   output_state: string | null;
-  /** Later visible replies after the first verified result, in order. */
+  /** Serialized result projection and citations, committed with items_cursor. Legacy rows contain string arrays. */
   more_messages: string | null;
   /** Newest kernel time on an item of this run. Not proof of output. */
   last_item_at: string | null;

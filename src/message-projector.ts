@@ -1,0 +1,389 @@
+import { activityFactLabel, resultEvidenceIds, resultItemSummary, type RunItemView, type ThreadActivityFact, type ThreadSourceMessage } from "./kernel";
+import { activityFactId, linkedMessageId, projectEntry, sourceMessageId, type EntryProjection } from "./projection";
+import { parseAgentText } from "./protocol";
+import { parseStartRequest } from "./start-request";
+import type { AgentStore, BubbleRecord, RunRecord } from "./store";
+
+interface Reply {
+  text: string;
+  entry: string | null;
+}
+
+interface ResultPlan {
+  primary: string | null;
+  later: Reply[];
+}
+
+function readPlan(raw: string | null): ResultPlan {
+  if (raw) {
+    try {
+      const saved = JSON.parse(raw);
+      // Versions before per-message citations stored only an array of strings.
+      if (Array.isArray(saved)) {
+        return { primary: null, later: saved.filter(text => typeof text === "string").map(text => ({ text, entry: null })) };
+      }
+      if (Array.isArray(saved?.later) && saved.later.every((reply: Reply) =>
+        typeof reply?.text === "string" && (reply.entry === null || typeof reply.entry === "string")
+      )) return saved;
+    } catch {
+      // Ignore malformed legacy state.
+    }
+  }
+  return { primary: null, later: [] };
+}
+
+/** Persist each summary's own identity alongside the page cursor, including an unlinked first reply. */
+export function collectResults(run: RunRecord, items: RunItemView[]): { summary?: string; more?: string } {
+  const results = items.flatMap(item => {
+    const text = resultItemSummary(item);
+    return text ? [{ text, entry: linkedMessageId(resultEvidenceIds(item)) }] : [];
+  });
+  if (!results.length) return {};
+  const plan = readPlan(run.more_messages);
+  const summary = results[0].text;
+  const first = run.summary?.trim() || summary;
+  if (!run.summary?.trim() || (!run.more_messages && first === summary.trim())) {
+    plan.primary = results.shift()!.entry;
+  }
+  const known = new Set(plan.later.map(reply => reply.text));
+  for (const action of parseAgentText(first)) if (action.type === "say") known.add(action.text);
+  for (const result of results) {
+    const actions = parseAgentText(result.text);
+    actions.forEach((action, index) => {
+      if (action.type !== "say") return;
+      const entry = index === 0 ? result.entry : null;
+      if (entry) {
+        if (entry === plan.primary) return;
+        const previous = plan.later.find(reply => reply.entry === entry);
+        if (previous) {
+          previous.text = action.text;
+          return;
+        }
+      } else if (known.has(action.text)) return;
+      plan.later.push({ text: action.text, entry });
+      known.add(action.text);
+    });
+  }
+  const more = JSON.stringify(plan);
+  return { summary, more: more === run.more_messages ? undefined : more };
+}
+
+/** Projects saved run and inbox facts. No execution, scheduling or network access. */
+export class MessageProjector {
+  constructor(
+    private readonly store: AgentStore,
+    private readonly stamp: () => string,
+    private readonly append: (body: string, taskId: string | null, id: string) => BubbleRecord,
+  ) {}
+
+  showPrimary(run: RunRecord, index: number, body: string, taskId: string | null): void {
+    const plan = readPlan(run.more_messages);
+    const legacy = run.more_messages ? null : this.store.meta(`summary_entry:${run.run_id}`);
+    const entry = index === 0 ? plan.primary ?? legacy : null;
+    this.showReply(run, entry, body, taskId, `b-${run.run_id}-${index}`, "0", index);
+  }
+
+  showAdditional(run: RunRecord): void {
+    readPlan(run.more_messages).later.forEach(({ text, entry }, index) => {
+      this.showReply(run, entry, text, null, `b-${run.run_id}-m${index}`, "1", index);
+    });
+  }
+
+  // Keep linked and unlinked replies in the same order even when pages arrive separately.
+  private showReply(
+    run: RunRecord, entry: string | null, text: string, taskId: string | null,
+    fallback: string, group: "0" | "1", index: number,
+  ): void {
+    const anchor = run.bubble_id ? this.store.bubble(run.bubble_id) : null;
+    const at = anchor ? `${anchor.created_at}/result/${group}/${String(index).padStart(10, "0")}` : undefined;
+    if (entry) {
+      this.adoptLinkedAnswer(run, entry, text, at);
+      return;
+    }
+    const bubble = this.store.bubble(fallback) ?? this.append(text, taskId, fallback);
+    if (bubble.body !== text || (at && bubble.created_at !== at)) {
+      this.store.updateBubble(fallback, { body: text, created_at: at ?? bubble.created_at });
+    }
+  }
+
+  verifiedAnswer(requestId: string, threadId: string): boolean {
+    for (const bubble of this.store.bubbles()) {
+      if (bubble.kind !== "text" || this.store.meta(`fact_verified:${bubble.id}`) !== "1") continue;
+      const raw = this.store.meta(`fact_bind:${bubble.id}`);
+      if (!raw) continue;
+      try {
+        const bound = JSON.parse(raw) as { requestId?: unknown; speaker?: unknown; threadId?: unknown };
+        if (bound.requestId === requestId && bound.speaker === "assistant" && bound.threadId === threadId) return true;
+      } catch {
+        continue;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * The stored request belongs to this session when exactly one run there copied it.
+   * The same id on another session does not own a fact from this session.
+   * Text is not a match.
+   */
+  private requestOwned(threadId: string, requestId: string | undefined): boolean {
+    if (!requestId || !threadId) return false;
+    let count = 0;
+    for (const run of this.store.runs()) {
+      if ((run.source_thread_id?.trim() ?? "") !== threadId) continue;
+      if (this.runOwnsRequest(run, requestId)) count += 1;
+    }
+    return count === 1;
+  }
+
+  private runOwnsRequest(run: RunRecord, requestId: string): boolean {
+    if (this.store.meta(`prompt_request:${run.run_id}`) === requestId) return true;
+    const bubble = run.bubble_id ? this.store.bubble(run.bubble_id) : null;
+    if (!bubble) return false;
+    if (bubble.client_request_id === requestId) return true;
+    const saved = bubble.start_request ? parseStartRequest(bubble.start_request) : null;
+    return saved?.clientRequestId === requestId;
+  }
+
+  showActivityFact(threadId: string, fact: ThreadActivityFact): void {
+    if (!fact.id) return;
+    const label = activityFactLabel(fact);
+    if (label === "activity" && !fact.payload) return;
+    const owned = this.requestOwned(threadId, fact.request_id);
+    const body = owned ? label : `来源会话 · ${label}`;
+    const id = activityFactId(fact.id);
+    if (owned) this.store.setMeta(`fact_verified:${id}`, "1");
+    this.rememberFact(id, threadId, fact.request_id, fact.occurred_at);
+    const existing = this.store.bubble(id);
+    const at = this.factAt(threadId, owned ? fact.request_id : undefined, fact.occurred_at, fact.id)
+      ?? existing?.created_at
+      ?? this.stamp();
+    if (existing) {
+      if (existing.body !== body || existing.note !== (fact.payload ?? null) || existing.created_at !== at) {
+        this.store.updateBubble(id, { body, note: fact.payload ?? null, created_at: at });
+      }
+      return;
+    }
+    this.store.insertBubble({
+      id,
+      role: "system",
+      kind: "activity",
+      body,
+      client_id: null,
+      task_id: null,
+      turn_state: "done",
+      note: fact.payload ?? null,
+      client_request_id: null,
+      steer_run_id: null,
+      start_request: null,
+      seq: null,
+      created_at: at,
+    });
+  }
+
+  showSourceMessage(threadId: string, message: ThreadSourceMessage): void {
+    if (!message.id || !message.text.trim()) return;
+    const id = sourceMessageId(message.id);
+    // Source replay cannot downgrade a rendered answer to its raw protocol body.
+    if (this.store.meta(`rendered:${id}`) === "1") return;
+    const associated = message.speaker === "assistant" && this.requestOwned(threadId, message.request_id);
+    this.rememberFact(id, threadId, message.request_id, message.occurred_at, message.speaker);
+    if (this.store.meta(`fact_verified:${id}`) === "1") {
+      const verified = this.store.bubble(id);
+      if (verified && verified.body !== message.text) this.store.updateBubble(id, { body: message.text });
+      return;
+    }
+    const existing = this.store.bubble(id);
+    const at = this.factAt(threadId, associated ? message.request_id : undefined, message.occurred_at, message.id)
+      ?? existing?.created_at
+      ?? this.stamp();
+    if (associated) {
+      this.store.setMeta(`fact_verified:${id}`, "1");
+      if (existing) {
+        if (existing.body !== message.text || existing.note !== null || existing.created_at !== at || existing.kind !== "text" || existing.role !== "agent") {
+          this.store.updateBubble(id, { body: message.text, note: null, created_at: at, kind: "text", role: "agent" });
+        }
+        return;
+      }
+      this.store.insertBubble({
+        id,
+        role: "agent",
+        kind: "text",
+        body: message.text,
+        client_id: null,
+        task_id: null,
+        turn_state: "done",
+        note: null,
+        client_request_id: null,
+        steer_run_id: null,
+        start_request: null,
+        seq: null,
+        created_at: at,
+      });
+      return;
+    }
+    const note = "来源会话，未归属到某一轮";
+    if (existing) {
+      if (existing.body !== message.text || existing.note !== note || existing.created_at !== at) {
+        this.store.updateBubble(id, { body: message.text, note, created_at: at });
+      }
+      return;
+    }
+    this.store.insertBubble({
+      id,
+      role: "system",
+      kind: "source",
+      body: message.text,
+      client_id: null,
+      task_id: null,
+      turn_state: "done",
+      note,
+      client_request_id: null,
+      steer_run_id: null,
+      start_request: null,
+      seq: null,
+      created_at: at,
+    });
+  }
+
+  /**
+   * Sit a verified fact just after the message whose request id it copied.
+   * An unbound fact has no anchor. A shared source session is not one:
+   * that would place a late reply under an unrelated question.
+   * The event time only orders facts within that message.
+   * Without that message yet, keep the previous place instead of inventing a new one.
+   */
+  private factAt(threadId: string, requestId: string | undefined, occurredAt: string | undefined, eventId: string): string | null {
+    const anchor = requestId ? this.bubbleForRequest(requestId, threadId) : null;
+    const when = occurredAt && Number.isFinite(Date.parse(occurredAt)) ? occurredAt : "";
+    return anchor ? `${anchor.created_at}/${when}/${eventId}` : null;
+  }
+
+  /** Remember which request a saved fact copied, so a later run item can attach it. */
+  private rememberFact(
+    id: string,
+    threadId: string,
+    requestId: string | undefined,
+    occurredAt: string | undefined,
+    speaker?: string,
+  ): void {
+    const payload = JSON.stringify({
+      threadId,
+      requestId: requestId ?? "",
+      occurredAt: occurredAt ?? "",
+      speaker: speaker ?? "",
+    });
+    if (this.store.meta(`fact_bind:${id}`) !== payload) this.store.setMeta(`fact_bind:${id}`, payload);
+  }
+
+  /**
+   * A fact may arrive before the run item that copies its request id.
+   * Attach it once that id is one this assistant stored. Do not use the text to decide.
+   */
+  reconcileBoundFacts(): void {
+    for (const bubble of this.store.bubbles()) {
+      const eventId = bubble.id.startsWith("b-src-")
+        ? bubble.id.slice("b-src-".length)
+        : bubble.id.startsWith("b-act-")
+          ? bubble.id.slice("b-act-".length)
+          : "";
+      if (!eventId || this.store.meta(`rendered:${bubble.id}`) === "1") continue;
+      const raw = this.store.meta(`fact_bind:${bubble.id}`);
+      if (!raw) continue;
+      let bound: { threadId?: unknown; requestId?: unknown; occurredAt?: unknown; speaker?: unknown };
+      try {
+        bound = JSON.parse(raw) as { threadId?: unknown; requestId?: unknown; occurredAt?: unknown; speaker?: unknown };
+      } catch {
+        continue;
+      }
+      const requestId = typeof bound.requestId === "string" && bound.requestId ? bound.requestId : undefined;
+      const occurredAt = typeof bound.occurredAt === "string" && bound.occurredAt ? bound.occurredAt : undefined;
+      const speaker = typeof bound.speaker === "string" ? bound.speaker : "";
+      const thread = typeof bound.threadId === "string" ? bound.threadId : "";
+      const owned = this.requestOwned(thread, requestId);
+      const anchor = owned && requestId ? this.bubbleForRequest(requestId, thread) : null;
+      const when = occurredAt && Number.isFinite(Date.parse(occurredAt)) ? occurredAt : "";
+      const at = anchor ? `${anchor.created_at}/${when}/${eventId}` : bubble.created_at;
+      if (bubble.id.startsWith("b-act-")) {
+        const bare = bubble.body.replace(/^来源会话 · /, "");
+        const body = owned ? bare : `来源会话 · ${bare}`;
+        if (owned) this.store.setMeta(`fact_verified:${bubble.id}`, "1");
+        if (bubble.body !== body || bubble.created_at !== at) this.store.updateBubble(bubble.id, { body, created_at: at });
+        continue;
+      }
+      if (speaker !== "assistant" || !owned) continue;
+      this.store.setMeta(`fact_verified:${bubble.id}`, "1");
+      if (bubble.kind !== "text" || bubble.role !== "agent" || bubble.note !== null || bubble.created_at !== at) {
+        this.store.updateBubble(bubble.id, { kind: "text", role: "agent", note: null, created_at: at });
+      }
+    }
+  }
+
+  factThreadId(id: string): string | null {
+    const raw = this.store.meta(`fact_bind:${id}`);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as { threadId?: unknown };
+      return typeof parsed.threadId === "string" && parsed.threadId ? parsed.threadId : null;
+    } catch {
+      return null;
+    }
+  }
+
+  entryProjection(bubble: BubbleRecord): EntryProjection | undefined {
+    const threadId = this.factThreadId(bubble.id);
+    return projectEntry({
+      id: bubble.id,
+      kind: bubble.kind,
+      body: bubble.body,
+      threadId,
+      verified: this.store.meta(`fact_verified:${bubble.id}`) === "1",
+    });
+  }
+
+  /**
+   * Show a verified result on the source entry it cites.
+   * A source row that arrived earlier is updated in place.
+   * This does not create a second bubble and does not start a run.
+   */
+  private adoptLinkedAnswer(run: RunRecord, id: string, body: string, position?: string): void {
+    this.store.setMeta(`rendered:${id}`, "1");
+    const threadId = run.source_thread_id?.trim() ?? "";
+    const requestId = this.store.meta(`prompt_request:${run.run_id}`) || undefined;
+    this.rememberFact(id, threadId, requestId, undefined, "assistant");
+    this.store.setMeta(`fact_verified:${id}`, "1");
+    const existing = this.store.bubble(id);
+    const at = position ?? existing?.created_at ?? this.stamp();
+    if (existing) {
+      if (existing.body !== body || existing.kind !== "text" || existing.role !== "agent" || existing.note !== null || existing.created_at !== at) {
+        this.store.updateBubble(id, { body, kind: "text", role: "agent", note: null, created_at: at });
+      }
+      return;
+    }
+    this.store.insertBubble({
+      id,
+      role: "agent",
+      kind: "text",
+      body,
+      client_id: null,
+      task_id: null,
+      turn_state: "done",
+      note: null,
+      client_request_id: null,
+      steer_run_id: null,
+      start_request: null,
+      seq: null,
+      created_at: at,
+    });
+  }
+
+  private bubbleForRequest(requestId: string, threadId: string): BubbleRecord | null {
+    if (!this.requestOwned(threadId, requestId)) return null;
+    for (const run of this.store.runs()) {
+      if ((run.source_thread_id?.trim() ?? "") !== threadId || !run.bubble_id) continue;
+      if (!this.runOwnsRequest(run, requestId)) continue;
+      return this.store.bubble(run.bubble_id);
+    }
+    return null;
+  }
+}

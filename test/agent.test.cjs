@@ -677,6 +677,59 @@ describe("personal agent", () => {
     agent.close();
   });
 
+  for (const scenario of ["late source", "second summary", "page boundary", "identical messages"]) {
+    it("projects sealed replies in order across " + scenario, async () => {
+      const { agent, kernel, dataDir } = await openAgent();
+      let current = agent;
+      try {
+        await agent.postMessage("check", "recovery");
+        const id = kernel.starts[0].returned.run_id;
+        kernel.complete(id, "");
+        await agent.poll();
+        kernel.pushItem(id, { seq: 1, kind: "source", body: { thread_id: "dsh:s", request_id: "req" } });
+        const firstLinked = scenario === "late source" || scenario === "identical messages";
+        kernel.pushItem(id, { seq: 2, kind: "result", body: {
+          summary: "SAY\n正式回答", ...(firstLinked ? { evidence_event_ids: ["m1"] } : {}),
+        } });
+        const expected = ["正式回答"];
+        if (scenario !== "late source") {
+          const split = scenario === "page boundary";
+          if (split) {
+            for (let seq = 3; seq <= 100; seq++) kernel.pushItem(id, { seq, kind: "transcript", body: {} });
+          }
+          const second = scenario === "identical messages" ? "正式回答" : "补充说明";
+          expected.push(second);
+          kernel.pushItem(id, { seq: split ? 101 : 3, kind: "result", body: {
+            summary: "SAY\n" + second, evidence_event_ids: ["m2"],
+          } });
+        }
+        await agent.poll();
+        if (scenario === "late source") {
+          kernel.pushThreadEvent("dsh:s", assistantLine("m1", "SAY\n正式回答\nNOTE\n内部记录", "req", "2026-12-18T03:56:00.000Z"));
+        }
+        const check = () => {
+          const answers = current.snapshot().bubbles.filter(b => b.role === "agent" && b.kind === "text" && b.id !== "welcome");
+          assert.deepEqual(answers.map(b => b.body), expected);
+          if (firstLinked) assert.equal(answers[0].id, "b-src-m1");
+          if (expected.length > 1) assert.equal(answers[1].id, "b-src-m2");
+          assert.equal(kernel.starts.length, 1);
+        };
+        if (scenario === "page boundary") {
+          agent.close();
+          current = new PersonalAgent({ dataDir, kernel });
+          await current.start();
+        } else await agent.poll();
+        check();
+        current.close();
+        current = new PersonalAgent({ dataDir, kernel });
+        await current.start();
+        check();
+      } finally {
+        current.close();
+      }
+    });
+  }
+
   it("keeps two cited messages and does not treat the first as the final result", async () => {
     const { agent, kernel } = await openAgent();
     await agent.postMessage("先看空结果", "two-messages");
@@ -3883,7 +3936,8 @@ describe("personal agent", () => {
         [...document.querySelectorAll("button")].find((item) => item.dataset.act === "suggest").click();
         return "clicked";
       })()`);
-      for (let i = 0; i < 50 && stored.length < 1; i += 1) {
+      // Message storage and starter dismissal are separate HTTP requests.
+      for (let i = 0; i < 50 && (!stored.length || !dismissed.length); i += 1) {
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
       assert.deepEqual(stored.map((item) => item.text), ["看看「财务群」最近在说什么"]);
