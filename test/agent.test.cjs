@@ -596,6 +596,41 @@ describe("personal agent", () => {
     again.close();
   });
 
+  it("keeps a superseded empty run unresolved when only the session is known", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.postMessage("先看空结果", "sealed-source");
+    const first = kernel.starts[0];
+    const runId = first.returned.run_id;
+    kernel.complete(runId, "");
+    await agent.poll();
+    await agent.postMessage("后一个任务", "later-source");
+    kernel.complete(kernel.starts[1].returned.run_id, "SAY\n后一个回答");
+    await agent.poll();
+    const starts = kernel.starts.length;
+    kernel.pushItem(runId, {
+      seq: 1,
+      kind: "source",
+      body: { thread_id: "sess-old", output: "unresolved" },
+    });
+    kernel.pushThreadEvent("sess-old", {
+      record_class: "utterance",
+      purpose: "message",
+      body_text: "不能归属的句子",
+      event: { id: "evt-loose", ingested_at: "2026-12-18T04:00:00.000Z", occurred_at: "2026-12-18T04:00:00.000Z" },
+    });
+    await agent.poll();
+    const notice = agent.snapshot().bubbles.find((bubble) => bubble.body.includes("没有收到可显示的结果"));
+    assert.match(notice.body, /原会话是 sess-old/);
+    assert.match(notice.body, /不会重新执行/);
+    assert.equal(agent.snapshot().cards.find((card) => card.id === `card-${runId}-empty`).payload.thread_id, "sess-old");
+    const loose = agent.snapshot().bubbles.find((bubble) => bubble.body === "不能归属的句子");
+    assert.equal(loose.kind, "source");
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.role === "agent" && bubble.body === "不能归属的句子"), false);
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body === "后一个回答").length, 1);
+    assert.equal(kernel.starts.length, starts);
+    agent.close();
+  });
+
   it("projects an unproven source as unresolved and continues without rerunning", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     await agent.postMessage("去看一下", "unproven");
