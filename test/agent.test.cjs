@@ -3454,6 +3454,8 @@ describe("kernel http client", () => {
     assert.match(html, /bubble\.kind === "activity"/);
     assert.match(html, /class="activity-fact"/);
     assert.match(html, /<details><summary>/);
+    assert.match(html, /activity-progress/);
+    assert.match(html, /<summary>进度<\/summary>/);
     assert.match(html, /item\.kind === "source"/);
     assert.match(html, /projection\.association === "unbound"/);
     assert.match(html, /projection\.source_thread_id/);

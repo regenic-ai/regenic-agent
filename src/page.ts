@@ -856,12 +856,15 @@ export function agentPageHtml(): string {
         }
         return '<div class="source-body">' + escapeText(item.body) + '</div>';
       }).join("");
+      const progress = !quoted && lines
+        ? '<details class="activity-progress"><summary>进度</summary>' + lines + '</details>'
+        : lines;
       const head = caption ? '<div class="source-label">' + escapeText(caption) + '</div>' : "";
       const open = threadId
         ? '<button class="quiet source-open" data-act="thread" data-thread="' + escapeAttr(threadId) + '" type="button">打开原会话</button>'
         : "";
       const section = quoted ? " source-section" : "";
-      return '<div class="source-trail' + section + (message ? "" : " is-plain") + '" data-association="' + (quoted ? "unbound" : "bound") + '">' + head + lines + open + '</div>';
+      return '<div class="source-trail' + section + (message ? "" : " is-plain") + '" data-association="' + (quoted ? "unbound" : "bound") + '">' + head + progress + open + '</div>';
     }
     function renderBubble(bubble, cards, activities) {
       const card = cards.find((item) => item.bubble_id === bubble.id);
