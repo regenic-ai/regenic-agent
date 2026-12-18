@@ -99,7 +99,8 @@ export class PersonalAgent {
   /**
    * Interim notice for a sealed run that still has no appended result.
    * A changed terminal summary is not a new fact. Recovery is a later result
-   * item on this run, projected once, without startRun.
+   * item on this run, projected once, without startRun. An ambiguous identity
+   * stays unresolved. Progress text is not a result.
    * Still open, and not implemented here: visible progress for a long run, and
    * delivery of independently scheduled runs. Those need durable delivery facts.
    * Their acceptance is offline delivery, restart, deduplication, stopping, and

@@ -69,9 +69,14 @@ export function transcriptShowsWork(item: RunItemView): boolean {
   return (turn as Record<string, unknown>).state === "open";
 }
 
-/** Result item summary. An empty string is not a result. */
+/**
+ * Result item summary. An empty string is not a result.
+ * `identity: "ambiguous"` is the kernel's own fact that this summary is not
+ * attributed. Transcript text is never a result.
+ */
 export function resultItemSummary(item: RunItemView): string | undefined {
   if (item.kind !== "result") return undefined;
+  if (item.body.identity === "ambiguous") return undefined;
   const summary = item.body.summary;
   return typeof summary === "string" && summary.trim() ? summary : undefined;
 }

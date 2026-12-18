@@ -379,6 +379,60 @@ describe("personal agent", () => {
     again.close();
   });
 
+  it("recovers a sealed empty run after a later run on the same chain", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.postMessage("先看空结果", "sealed");
+    const first = kernel.starts[0];
+    const runId = first.returned.run_id;
+    kernel.pushItem(runId, { seq: 1, kind: "transcript", body: { activity: "working", text: "SAY\n进度不是最终回答" } });
+    await agent.poll();
+    kernel.complete(runId, "");
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("进度不是最终回答")), false);
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body.includes("没有收到可显示的结果")).length, 1);
+    await agent.postMessage("后一个任务", "later");
+    const second = kernel.starts[1];
+    assert.equal(second.chainId, first.chainId);
+    kernel.complete(second.returned.run_id, "SAY\n后一个回答");
+    await agent.poll();
+    const starts = kernel.starts.length;
+    agent.close();
+
+    kernel.pushItem(runId, {
+      seq: 2,
+      kind: "result",
+      body: { identity: "ambiguous", summary: "SAY\n不能采用的历史回答", source: { thread_id: "sess-old" } },
+    });
+    const restarted = new PersonalAgent({ dataDir, kernel });
+    await restarted.start();
+    const unresolved = restarted.snapshot().bubbles.find((bubble) => bubble.body.includes("没有收到可显示的结果"));
+    assert.ok(unresolved);
+    assert.match(unresolved.body, /原会话是 sess-old/);
+    assert.match(unresolved.body, /不会重新执行/);
+    assert.equal(restarted.snapshot().cards.find((card) => card.type === "source")?.payload.thread_id, "sess-old");
+    assert.equal(restarted.snapshot().bubbles.some((bubble) => bubble.body.includes("不能采用的历史回答")), false);
+    assert.equal(restarted.snapshot().bubbles.some((bubble) => bubble.body.includes("进度不是最终回答")), false);
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body === "后一个回答").length, 1);
+    assert.equal(kernel.starts.length, starts);
+    restarted.close();
+
+    kernel.pushItem(runId, { seq: 3, kind: "result", body: { summary: "SAY\n补回的最终回答" } });
+    const recovered = new PersonalAgent({ dataDir, kernel });
+    await recovered.start();
+    assert.equal(recovered.snapshot().bubbles.filter((bubble) => bubble.body === "补回的最终回答").length, 1);
+    assert.equal(recovered.snapshot().bubbles.some((bubble) => bubble.body.includes("没有收到可显示的结果")), false);
+    assert.equal(recovered.snapshot().bubbles.some((bubble) => bubble.body.includes("进度不是最终回答")), false);
+    assert.equal(recovered.snapshot().bubbles.some((bubble) => bubble.body.includes("不能采用的历史回答")), false);
+    assert.equal(recovered.snapshot().bubbles.filter((bubble) => bubble.body === "后一个回答").length, 1);
+    assert.equal(kernel.starts.length, starts);
+    recovered.close();
+    const again = new PersonalAgent({ dataDir, kernel });
+    await again.start();
+    assert.equal(again.snapshot().bubbles.filter((bubble) => bubble.body === "补回的最终回答").length, 1);
+    assert.equal(kernel.starts.length, starts);
+    again.close();
+  });
+
   it("keeps an unresolved empty result until the kernel names a session", async () => {
     const { agent, kernel } = await openAgent();
     try {
