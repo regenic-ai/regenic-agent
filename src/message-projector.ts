@@ -1,16 +1,20 @@
 import { activityFactLabel, resultEvidenceIds, resultItemSummary, type RunItemView, type ThreadActivityFact, type ThreadSourceMessage } from "./kernel";
 import { activityFactId, linkedMessageId, projectEntry, sourceMessageId, type EntryProjection } from "./projection";
-import { displayReply, parseAgentText } from "./protocol";
+import { displayReply, parseAgentText, silentProtocol } from "./protocol";
 import { parseStartRequest } from "./start-request";
 import type { AgentStore, BubbleRecord, RunRecord } from "./store";
 
 interface Reply {
   text: string;
   entry: string | null;
+  /** Comparable revision. Absent on older rows, which means 0. */
+  revision?: number;
 }
 
 interface ResultPlan {
   primary: string | null;
+  primaryText?: string;
+  primaryRevision?: number;
   later: Reply[];
   /** Result items are the message list. A terminal summary is not one of them. */
   messages?: Reply[];
@@ -18,7 +22,9 @@ interface ResultPlan {
 
 function validReplies(value: unknown): value is Reply[] {
   return Array.isArray(value) && value.every((reply: Reply) =>
-    typeof reply?.text === "string" && (reply.entry === null || typeof reply.entry === "string")
+    typeof reply?.text === "string"
+    && (reply.entry === null || typeof reply.entry === "string")
+    && (reply.revision === undefined || typeof reply.revision === "number")
   );
 }
 
@@ -35,6 +41,8 @@ function readPlan(raw: string | null): ResultPlan {
           primary: typeof saved.primary === "string" || saved.primary === null ? saved.primary : null,
           later: saved.later,
         };
+        if (typeof saved.primaryText === "string") plan.primaryText = saved.primaryText;
+        if (typeof saved.primaryRevision === "number") plan.primaryRevision = saved.primaryRevision;
         if (validReplies(saved.messages)) plan.messages = saved.messages;
         return plan;
       }
@@ -49,19 +57,26 @@ function visibleKey(text: string): string {
   return parseAgentText(text).flatMap((action) => action.type === "say" ? [action.text] : []).join("\n");
 }
 
-function repliesFrom(text: string, entry: string | null): Reply[] {
+function repliesFrom(text: string, entry: string | null, revision: number): Reply[] {
   return parseAgentText(text).flatMap((action) => action.type === "say" ? [action.text] : [])
-    .map((say, index) => ({ text: say, entry: index === 0 ? entry : null }));
+    .map((say, index) => ({ text: say, entry: index === 0 ? entry : null, revision: index === 0 ? revision : 0 }));
 }
 
-/** Same entry updates one reply. The same text with another entry stays. Unlinked copies collapse. */
+function newer(revision: number, current: number | undefined): boolean {
+  return revision > (current ?? 0);
+}
+
+/** Same entry updates only when the revision is newer. The same text with another entry stays. */
 function mergeReplies(existing: Reply[], incoming: Reply[]): Reply[] {
   const merged = existing.map((reply) => ({ ...reply }));
   for (const reply of incoming) {
     if (reply.entry) {
       const previous = merged.find((item) => item.entry === reply.entry);
       if (previous) {
-        previous.text = reply.text;
+        if (newer(reply.revision ?? 0, previous.revision)) {
+          previous.text = reply.text;
+          previous.revision = reply.revision ?? 0;
+        }
         continue;
       }
       merged.push(reply);
@@ -73,15 +88,20 @@ function mergeReplies(existing: Reply[], incoming: Reply[]): Reply[] {
   return merged;
 }
 
+function resultRevision(item: RunItemView): number {
+  const value = item.body.revision;
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : 0;
+}
+
 /** Persist each summary's own identity alongside the page cursor, including an unlinked first reply. */
 export function collectResults(run: RunRecord, items: RunItemView[]): { summary?: string; more?: string } {
   const results = items.flatMap(item => {
     const text = resultItemSummary(item);
-    return text ? [{ text, entry: linkedMessageId(resultEvidenceIds(item)) }] : [];
+    return text ? [{ text, entry: linkedMessageId(resultEvidenceIds(item)), revision: resultRevision(item) }] : [];
   });
   if (!results.length) return {};
   const plan = readPlan(run.more_messages);
-  const incoming = results.flatMap((result) => repliesFrom(result.text, result.entry));
+  const incoming = results.flatMap((result) => repliesFrom(result.text, result.entry, result.revision));
   if (!incoming.length) return {};
   // A result list already replaced the terminal summary. Later pages append by id.
   if (plan.messages) {
@@ -100,7 +120,15 @@ export function collectResults(run: RunRecord, items: RunItemView[]): { summary?
   }
   const summary = results[0].text;
   const adoptFirst = !stored || (!run.more_messages && storedKey === firstKey);
-  if (adoptFirst) plan.primary = results.shift()!.entry;
+  if (adoptFirst) {
+    const first = results[0];
+    plan.primary = first.entry;
+    if (first.entry) {
+      plan.primaryText = repliesFrom(first.text, first.entry, first.revision)[0]?.text;
+      plan.primaryRevision = first.revision;
+    }
+    results.shift();
+  }
   const known = new Set(plan.later.map(reply => reply.text));
   for (const action of parseAgentText(adoptFirst ? summary : stored || summary)) {
     if (action.type === "say") known.add(action.text);
@@ -110,15 +138,25 @@ export function collectResults(run: RunRecord, items: RunItemView[]): { summary?
     actions.forEach((action, index) => {
       if (action.type !== "say") return;
       const entry = index === 0 ? result.entry : null;
+      const revision = index === 0 ? result.revision : 0;
       if (entry) {
-        if (entry === plan.primary) return;
+        if (entry === plan.primary) {
+          if (newer(revision, plan.primaryRevision)) {
+            plan.primaryText = action.text;
+            plan.primaryRevision = revision;
+          }
+          return;
+        }
         const previous = plan.later.find(reply => reply.entry === entry);
         if (previous) {
-          previous.text = action.text;
+          if (newer(revision, previous.revision)) {
+            previous.text = action.text;
+            previous.revision = revision;
+          }
           return;
         }
       } else if (known.has(action.text)) return;
-      plan.later.push({ text: action.text, entry });
+      plan.later.push({ text: action.text, entry, revision });
       known.add(action.text);
     });
   }
@@ -138,7 +176,8 @@ export class MessageProjector {
     const plan = readPlan(run.more_messages);
     const legacy = run.more_messages ? null : this.store.meta(`summary_entry:${run.run_id}`);
     const entry = index === 0 ? plan.primary ?? legacy : null;
-    this.showReply(run, entry, body, taskId, `b-${run.run_id}-${index}`, "0", index);
+    const text = index === 0 && plan.primaryText ? plan.primaryText : body;
+    this.showReply(run, entry, text, taskId, `b-${run.run_id}-${index}`, "0", index);
   }
 
   /** Result items already name the messages, so the terminal summary is not shown again. */
@@ -253,9 +292,51 @@ export class MessageProjector {
     });
   }
 
+  /**
+   * NOTE stays a source detail. QUIET leaves no answer bubble.
+   * Neither one is a verified reply, and neither one runs an action.
+   */
+  private keepSilentRecord(
+    id: string,
+    threadId: string,
+    message: ThreadSourceMessage,
+    kind: "quiet" | "note",
+  ): void {
+    if (kind === "quiet") {
+      if (this.store.bubble(id)) this.store.deleteBubble(id);
+      return;
+    }
+    const existing = this.store.bubble(id);
+    const at = this.factAt(threadId, undefined, message.occurred_at, message.id)
+      ?? existing?.created_at
+      ?? this.stamp();
+    if (existing) {
+      if (existing.kind !== "source" || existing.role !== "system" || existing.body !== "" || existing.note !== message.text || existing.created_at !== at) {
+        this.store.updateBubble(id, { kind: "source", role: "system", body: "", note: message.text, created_at: at });
+      }
+      return;
+    }
+    this.store.insertBubble({
+      id,
+      role: "system",
+      kind: "source",
+      body: "",
+      client_id: null,
+      task_id: null,
+      turn_state: "done",
+      note: message.text,
+      client_request_id: null,
+      steer_run_id: null,
+      start_request: null,
+      seq: null,
+      created_at: at,
+    });
+  }
+
   showSourceMessage(threadId: string, message: ThreadSourceMessage): void {
     if (!message.id || !message.text.trim()) return;
     const id = sourceMessageId(message.id);
+    if (this.store.meta(`fact_text:${id}`) !== message.text) this.store.setMeta(`fact_text:${id}`, message.text);
     const shown = displayReply(message.text);
     const existing = this.store.bubble(id);
     // Source replay cannot downgrade a rendered answer to its raw protocol body.
@@ -267,6 +348,10 @@ export class MessageProjector {
     }
     const associated = message.speaker === "assistant" && this.requestOwned(threadId, message.request_id);
     this.rememberFact(id, threadId, message.request_id, message.occurred_at, message.speaker);
+    if (associated && silentProtocol(message.text)) {
+      this.keepSilentRecord(id, threadId, message, silentProtocol(message.text)!);
+      return;
+    }
     // A visible SAY is the bubble. Directives without one stay text and are not executed.
     const visible = associated && shown.body && shown.detail
       ? shown
@@ -396,12 +481,24 @@ export class MessageProjector {
         continue;
       }
       if (speaker !== "assistant" || !owned) continue;
-      const record = bubble.note ? displayReply(bubble.note) : null;
-      if (record?.detail && !record.body) continue;
-      const note = record?.detail ? record.detail : null;
+      const text = this.store.meta(`fact_text:${bubble.id}`) || bubble.body;
+      const silent = silentProtocol(text);
+      if (silent) {
+        this.keepSilentRecord(bubble.id, thread, {
+          id: eventId,
+          text,
+          request_id: requestId,
+          occurred_at: occurredAt,
+          speaker: "assistant",
+        }, silent);
+        continue;
+      }
+      const shown = displayReply(text);
+      const body = shown.detail && shown.body ? shown.body : text;
+      const note = shown.detail && shown.body ? shown.detail : null;
       this.store.setMeta(`fact_verified:${bubble.id}`, "1");
-      if (bubble.kind !== "text" || bubble.role !== "agent" || bubble.note !== note || bubble.created_at !== at) {
-        this.store.updateBubble(bubble.id, { kind: "text", role: "agent", note, created_at: at });
+      if (bubble.kind !== "text" || bubble.role !== "agent" || bubble.body !== body || bubble.note !== note || bubble.created_at !== at) {
+        this.store.updateBubble(bubble.id, { kind: "text", role: "agent", body, note, created_at: at });
       }
     }
   }

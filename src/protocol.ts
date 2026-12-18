@@ -166,6 +166,19 @@ export function displayReply(input: string): { body: string; detail: string | nu
   return { body, detail: trimmed };
 }
 
+/**
+ * A protocol record that has no visible answer.
+ * NOTE stays a detail. QUIET produces no answer. Any other text, including a
+ * sentence that merely mentions those words, is not silent.
+ * This does not decide ownership, completion, or whether an action may run.
+ */
+export function silentProtocol(input: string): "quiet" | "note" | null {
+  const actions = parseAgentText(input.replace(/\r\n/g, "\n").trim());
+  if (!actions.length) return null;
+  if (actions.some((action) => action.type !== "note" && action.type !== "quiet")) return null;
+  return actions.every((action) => action.type === "quiet") ? "quiet" : "note";
+}
+
 function actionOf(block: { name: string; rest: string; body: string[] }): AgentAction[] {
   const body = block.body.join("\n").trim();
   if (block.name === "QUIET") return [{ type: "quiet" }];

@@ -912,9 +912,15 @@ export function agentPageHtml(): string {
       }
       return groups.map((group) => renderSourceTrail(group.bubbles, true, group.threadId)).join("");
     }
+    function protocolRecord(note) {
+      return typeof note === "string" && /(^|\\n)(?:SAY|NOTE|QUIET|ASK|SEND|TASK|REMEMBER)(?:\\n| )/.test(note);
+    }
     function renderSourceTrail(group, quoted, threadId) {
       const message = group.find((item) => item.kind === "source");
-      const caption = message ? (message.note || "来源会话，未归属到某一轮") : (quoted ? "来源会话" : "");
+      const rawNote = message && protocolRecord(message.note) ? message.note : "";
+      const caption = message
+        ? (rawNote ? "来源会话，未归属到某一轮" : (message.note || "来源会话，未归属到某一轮"))
+        : (quoted ? "来源会话" : "");
       const answers = [];
       const facts = [];
       for (const item of group) {
@@ -932,12 +938,15 @@ export function agentPageHtml(): string {
       const progress = factLines
         ? '<details class="activity-progress" data-progress="' + escapeAttr(progressKey) + '"><summary>进度</summary>' + factLines + '</details>'
         : "";
+      const record = rawNote
+        ? '<details class="raw-record" data-progress="' + escapeAttr(message.id) + '"><summary>原始记录</summary><pre>' + escapeText(rawNote) + "</pre></details>"
+        : "";
       const head = caption ? '<div class="source-label">' + escapeText(caption) + '</div>' : "";
       const open = threadId
         ? '<button class="quiet source-open" data-act="thread" data-thread="' + escapeAttr(threadId) + '" type="button">打开原会话</button>'
         : "";
       const section = quoted ? " source-section" : "";
-      return '<div class="source-trail' + section + (message ? "" : " is-plain") + '" data-association="' + (quoted ? "unbound" : "bound") + '">' + head + answers.join("") + progress + open + '</div>';
+      return '<div class="source-trail' + section + (message ? "" : " is-plain") + '" data-association="' + (quoted ? "unbound" : "bound") + '">' + head + answers.join("") + record + progress + open + '</div>';
     }
     function renderBubble(bubble, cards, activities) {
       const card = cards.find((item) => item.bubble_id === bubble.id);

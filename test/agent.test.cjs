@@ -898,6 +898,145 @@ describe("personal agent", () => {
     }
   });
 
+  it("reads a result appended after quiet polls, a page break, and a restart", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    let current = agent;
+    try {
+      await agent.postMessage("check", "quiet-gap");
+      const id = kernel.starts[0].returned.run_id;
+      kernel.complete(id, "");
+      await agent.poll();
+      kernel.pushItem(id, { seq: 1, kind: "result", body: { summary: "SAY\n正式回答", evidence_event_ids: ["m1"] } });
+      await agent.poll();
+      await agent.poll();
+      await agent.poll();
+      assert.deepEqual(agentAnswers(agent), ["正式回答"]);
+      for (let seq = 2; seq <= 101; seq += 1) kernel.pushItem(id, { seq, kind: "transcript", body: {} });
+      kernel.pushItem(id, { seq: 102, kind: "result", body: { summary: "SAY\n补充说明", evidence_event_ids: ["m2"] } });
+      await agent.poll();
+      kernel.pushItem(id, { seq: 103, kind: "result", body: { summary: "SAY\n补充说明", evidence_event_ids: ["m2"] } });
+      await agent.poll();
+      assert.deepEqual(agentAnswers(agent), ["正式回答", "补充说明"]);
+      assert.deepEqual(agentAnswers(agent, true), ["b-src-m1", "b-src-m2"]);
+      assert.equal(kernel.starts.length, 1);
+      current.close();
+      kernel.pushItem(id, { seq: 104, kind: "result", body: { summary: "SAY\n再补一句", evidence_event_ids: ["m3"] } });
+      current = new PersonalAgent({ dataDir, kernel });
+      await current.start();
+      assert.deepEqual(agentAnswers(current), ["正式回答", "补充说明", "再补一句"]);
+      assert.equal(kernel.starts.length, 1);
+    } finally {
+      current.close();
+    }
+  });
+
+  it("parses a protocol reply when the request binding arrives later", async () => {
+    const raw = "SAY\n完整回答\nNOTE\n内部记录\nSEND demo:room\n不要发出";
+    const { agent, kernel, dataDir } = await openAgent();
+    let current = agent;
+    try {
+      await agent.postMessage("晚绑定", "late-bind");
+      const id = kernel.starts[0].returned.run_id;
+      kernel.complete(id, "");
+      kernel.pushItem(id, { seq: 1, kind: "source", body: { thread_id: "sess-late", output: "unresolved" } });
+      await agent.poll();
+      const starts = kernel.starts.length;
+      const memory = agent.snapshot().memory;
+      kernel.pushThreadEvent("sess-late", assistantLine("evt-late", raw, "prompt-late", "2026-12-18T06:10:00.000Z"));
+      await agent.poll();
+      const loose = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-late");
+      assert.equal(loose.kind, "source");
+      assert.equal(loose.body, raw);
+      kernel.pushItem(id, { seq: 2, kind: "source", body: { thread_id: "sess-late", request_id: "prompt-late" } });
+      await agent.poll();
+      const answer = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-late");
+      assert.equal(answer.kind, "text");
+      assert.equal(answer.role, "agent");
+      assert.equal(answer.body, "完整回答");
+      assert.equal(answer.note, raw);
+      assert.equal(agent.snapshot().cards.some((card) => card.type === "send"), false);
+      assert.equal(agent.snapshot().tasks.length, 0);
+      assert.deepEqual(agent.snapshot().memory, memory);
+      assert.equal(kernel.starts.length, starts);
+      assert.equal(kernel.replies.length, 0);
+      current.close();
+      current = new PersonalAgent({ dataDir, kernel });
+      await current.start();
+      const restored = current.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-late");
+      assert.equal(restored.body, "完整回答");
+      assert.equal(restored.note, raw);
+      assert.equal(restored.role, "agent");
+      assert.equal(kernel.starts.length, starts);
+    } finally {
+      current.close();
+    }
+  });
+
+  it("keeps NOTE in the record and does not answer QUIET", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("静默", "silent");
+      const id = kernel.starts[0].returned.run_id;
+      kernel.complete(id, "");
+      kernel.pushItem(id, { seq: 1, kind: "source", body: { thread_id: "sess-silent", request_id: "prompt-silent" } });
+      await agent.poll();
+      const starts = kernel.starts.length;
+      kernel.pushThreadEvent("sess-silent", assistantLine("evt-note", "NOTE\n内部记录", "prompt-silent", "2026-12-18T06:20:00.000Z"));
+      kernel.pushThreadEvent("sess-silent", assistantLine("evt-quiet", "QUIET", "prompt-silent", "2026-12-18T06:21:00.000Z"));
+      kernel.pushThreadEvent("sess-silent", assistantLine("evt-plain", "请看 NOTE 的说明", "prompt-silent", "2026-12-18T06:22:00.000Z"));
+      await agent.poll();
+      const note = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-note");
+      const quiet = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-quiet");
+      const plain = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-plain");
+      assert.equal(note.kind, "source");
+      assert.equal(note.role, "system");
+      assert.equal(note.body, "");
+      assert.equal(note.note, "NOTE\n内部记录");
+      assert.equal(quiet, undefined);
+      assert.equal(plain.kind, "text");
+      assert.equal(plain.role, "agent");
+      assert.equal(plain.body, "请看 NOTE 的说明");
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.role === "agent" && bubble.body.includes("内部记录")), false);
+      assert.equal(kernel.starts.length, starts);
+      assert.equal(agent.snapshot().tasks.length, 0);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("revises a cited message only when the revision is newer", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    let current = agent;
+    try {
+      await agent.postMessage("修订", "revise");
+      const id = kernel.starts[0].returned.run_id;
+      kernel.complete(id, "");
+      await agent.poll();
+      kernel.pushItem(id, { seq: 1, kind: "result", body: { summary: "SAY\n第一版", evidence_event_ids: ["m1"], revision: 1 } });
+      kernel.pushItem(id, { seq: 2, kind: "result", body: { summary: "SAY\n补充", evidence_event_ids: ["m2"], revision: 1 } });
+      await agent.poll();
+      kernel.pushItem(id, { seq: 3, kind: "result", body: { summary: "SAY\n不该覆盖", evidence_event_ids: ["m1"], revision: 1 } });
+      kernel.pushItem(id, { seq: 4, kind: "result", body: { summary: "SAY\n旧版", evidence_event_ids: ["m1"], revision: 0 } });
+      kernel.pushItem(id, { seq: 5, kind: "result", body: { summary: "SAY\n旧补充", evidence_event_ids: ["m2"], revision: 1 } });
+      await agent.poll();
+      assert.deepEqual(agentAnswers(agent), ["第一版", "补充"]);
+      kernel.pushItem(id, { seq: 6, kind: "result", body: { summary: "SAY\n第二版", evidence_event_ids: ["m1"], revision: 2 } });
+      kernel.pushItem(id, { seq: 7, kind: "result", body: { summary: "SAY\n补充修订", evidence_event_ids: ["m2"], revision: 3 } });
+      kernel.pushItem(id, { seq: 8, kind: "result", body: { summary: "SAY\n补充修订", evidence_event_ids: ["m-copy"], revision: 1 } });
+      await agent.poll();
+      assert.deepEqual(agentAnswers(agent), ["第二版", "补充修订", "补充修订"]);
+      assert.deepEqual(agentAnswers(agent, true), ["b-src-m1", "b-src-m2", "b-src-m-copy"]);
+      assert.equal(kernel.starts.length, 1);
+      current.close();
+      current = new PersonalAgent({ dataDir, kernel });
+      await current.start();
+      assert.deepEqual(agentAnswers(current), ["第二版", "补充修订", "补充修订"]);
+      assert.equal(kernel.starts.length, 1);
+    } finally {
+      current.close();
+    }
+  });
+
   it("keeps two cited messages and does not treat the first as the final result", async () => {
     const { agent, kernel } = await openAgent();
     await agent.postMessage("先看空结果", "two-messages");
@@ -4532,6 +4671,12 @@ async function openSend(agent, kernel) {
   return agent.snapshot().cards.find((card) => card.type === "send");
 }
 
+function agentAnswers(agent, ids) {
+  return agent.snapshot().bubbles
+    .filter((bubble) => bubble.role === "agent" && bubble.kind === "text" && bubble.id !== "welcome")
+    .map((bubble) => ids ? bubble.id : bubble.body);
+}
+
 function assistantLine(id, text, requestId, at) {
   return {
     record_class: "utterance",
@@ -4661,6 +4806,13 @@ class FakeKernel {
     const items = (this.itemLog.get(runId) ?? []).filter((item) => item.seq > after).slice(0, 100);
     const cursor = items.length > 0 ? items[items.length - 1].seq : after;
     return { items, cursor };
+  }
+
+  async itemMoves(cursors) {
+    return cursors.flatMap((cursor) => {
+      const items = this.itemLog.get(cursor.runId) ?? [];
+      return items.some((item) => item.seq > cursor.after) ? [cursor.runId] : [];
+    });
   }
 
   pushItem(runId, item) {

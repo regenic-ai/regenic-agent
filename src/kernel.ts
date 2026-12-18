@@ -214,6 +214,13 @@ export interface KernelPort {
   startRun(input: StartRunInput): Promise<RunSnapshot>;
   getRun(runId: string): Promise<RunSnapshot>;
   listItems(runId: string, after: number): Promise<{ items: RunItemView[]; cursor: number }>;
+  /**
+   * Sealed runs whose item log moved past the stored cursor.
+   * Absent when this kernel cannot report that. An empty list is not a
+   * message completion boundary; the cursor stays open for a later notice.
+   * This does not start a run and does not read run status.
+   */
+  itemMoves?(cursors: Array<{ runId: string; after: number }>): Promise<string[]>;
   stopRun(runId: string): Promise<RunSnapshot>;
   answerRun(runId: string, input: AnswerInput): Promise<AnswerReceipt>;
   getAnswer(runId: string, clientRequestId: string): Promise<AnswerReceipt | null>;

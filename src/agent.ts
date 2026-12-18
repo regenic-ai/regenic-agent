@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
-import { keepFollowingSealedItems } from "./conversation-sync";
+import { keepFollowingSealedItems, openItemCursors } from "./conversation-sync";
 import { KernelRequestError, sourceClaim, sourceOutputUnresolved, sourceRequestId, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput } from "./kernel";
 import type { EntryProjection } from "./projection";
 import { MessageProjector, collectResults } from "./message-projector";
@@ -475,6 +475,7 @@ export class PersonalAgent {
       }
     }
     await this.recoverFrontRuns();
+    await this.syncMovedItems();
     await this.projectSourceActivities();
     await this.continueProtocolAnswers();
     await this.pump();
@@ -830,6 +831,49 @@ export class PersonalAgent {
         this.store.setMeta(key, "0");
       }
     });
+  }
+
+  /**
+   * Read items the kernel reported past the stored cursor.
+   * A quiet notice is not a completion boundary, and this does not read run status.
+   */
+  private async syncMovedItems(): Promise<void> {
+    if (!this.kernel.itemMoves) return;
+    const cursors = openItemCursors(this.store.runs());
+    if (cursors.length === 0) return;
+    let moved: string[] = [];
+    try {
+      moved = await this.step(() => this.kernel.itemMoves!(cursors));
+    } catch {
+      return;
+    }
+    for (const runId of moved) {
+      const run = this.store.runs().find((item) => item.run_id === runId);
+      if (!run) continue;
+      try {
+        await this.consumeSealedItems(run);
+      } catch (error) {
+        this.noteApplyWait(run, error);
+      }
+    }
+  }
+
+  /** Display-only catch-up from the persisted item cursor. Does not start a run. */
+  private async consumeSealedItems(run: RunRecord): Promise<void> {
+    let current = run;
+    let caughtUp = false;
+    for (let page = 0; page < 20 && !caughtUp; page += 1) {
+      caughtUp = await this.pullItems(current);
+      current = this.store.runs().find((item) => item.run_id === run.run_id) ?? current;
+      const summary = current.summary?.trim() ?? "";
+      if (!summary && !this.messages.usesResultList(current)) continue;
+      const shown = current;
+      this.store.transaction(() => {
+        this.projectSealedReplies(shown, summary);
+        this.clearEmptyResult(shown.run_id);
+        this.clearUnresolved(shown.run_id);
+      });
+    }
   }
 
   /** Saved result messages, or the summary when no result list exists. Display only. */
