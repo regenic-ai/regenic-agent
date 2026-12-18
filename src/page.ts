@@ -188,9 +188,22 @@ export function agentPageHtml(): string {
       color: #fff;
     }
     .bubble.user .note { color: #ffffffd0; opacity: 1; }
-    .activity { display: flex; align-items: center; gap: 9px; color: var(--muted); font-size: 13px; }
-    .activity-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; animation: activity-pulse 1.4s ease-in-out infinite; }
-    .activity.waiting .activity-dot, .activity.unresolved .activity-dot { animation: none; }
+    .activity { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px; color: var(--muted); font-size: 13px; }
+    .activity-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: currentColor; animation: activity-pulse 1.4s ease-in-out infinite; }
+    .activity.waiting .activity-dot, .activity.unresolved .activity-dot, .activity.ended .activity-dot, .activity.failed .activity-dot { animation: none; }
+    .activity.waiting, .activity.unresolved { color: var(--orange); }
+    .activity.failed { color: var(--orange); }
+    .activity-meta { color: var(--subtle); font-size: 12px; }
+    .activity-meta::before { content: "·"; margin-right: 9px; }
+    .bubble.card.unresolved { box-shadow: var(--shadow-inline), inset 3px 0 0 var(--orange); }
+    .bubble.card.settled { background: transparent; box-shadow: inset 0 0 0 1px var(--line-8); color: var(--muted); }
+    .card-title { display: block; margin-bottom: 2px; color: var(--text); font-size: 14px; font-weight: 600; }
+    .card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+    .card-actions button:not(.quiet):not(#send):not(.retry) { margin: 0; }
+    .card-actions button.outline:not(#send):not(.retry) { background: transparent; color: var(--text); box-shadow: inset 0 0 0 1px var(--line-8); }
+    .card-actions button.outline:not(#send):not(.retry):hover:not(:disabled) { background: var(--wash-6); }
+    .card-hint { margin-top: 8px; color: var(--subtle); font-size: 12px; line-height: 18px; }
+    button:disabled { opacity: .5; }
     @keyframes activity-pulse { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
     @media (prefers-reduced-motion: reduce) { .activity-dot { animation: none; } }
     .bubble.agent, .bubble.system, .bubble.card.is-starter {
@@ -428,7 +441,7 @@ export function agentPageHtml(): string {
       --chevron: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'><path d='M3 4.5 6 7.5 9 4.5' fill='none' stroke='%23f2f2f266' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/></svg>");
       --spark: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M8 2.2c.4 2.6 1.4 3.6 4 4-2.6.4-3.6 1.4-4 4-.4-2.6-1.4-3.6-4-4 2.6-.4 3.6-1.4 4-4Z' fill='none' stroke='%23f2f2f2' stroke-width='1.3' stroke-linejoin='round'/><path d='M12.6 10.6c.15.9.5 1.25 1.4 1.4-.9.15-1.25.5-1.4 1.4-.15-.9-.5-1.25-1.4-1.4.9-.15 1.25-.5 1.4-1.4Z' fill='%23f2f2f2'/></svg>");
     }
-    :root[data-theme="dark"] button:not(.quiet):not(#send):not(.retry):hover:not(:disabled),
+    :root[data-theme="dark"] button:not(.quiet):not(#send):not(.retry):not(.outline):hover:not(:disabled),
     :root[data-theme="dark"] #send:hover:not(:disabled) { background: #fff; color: #1c1c1c; }
   </style>
 </head>
@@ -689,6 +702,11 @@ export function agentPageHtml(): string {
           ...(custom ? { custom } : {}),
         };
       });
+      const lock = () => {
+        const group = [...card.querySelectorAll("button[data-act]")].filter((item) => item.dataset.act !== "thread");
+        for (const item of group) item.disabled = true;
+        return () => { for (const item of group) item.disabled = false; };
+      };
       if (button.dataset.act === "answer") {
         const problems = validateAnswers([...card.querySelectorAll("[data-question]")].map((item) => ({
           id: item.dataset.question,
@@ -707,11 +725,16 @@ export function agentPageHtml(): string {
           return;
         }
       }
-      await fetch(path, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ answers }),
-      });
+      const unlock = lock();
+      try {
+        await fetch(path, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ answers }),
+        });
+      } finally {
+        unlock();
+      }
       await refresh();
     };
     async function refresh() {
@@ -770,7 +793,11 @@ export function agentPageHtml(): string {
             ? "working"
             : activity && activity.state === "unresolved"
               ? "unresolved"
-              : "pending";
+              : activity && activity.state === "ended"
+                ? "ended"
+                : activity && activity.state === "failed"
+                  ? "failed"
+                  : "pending";
         const starting = bubble.turn_state === "pending" && bubble.start_request && !bubble.note;
         const showActivity = bubble.role === "user" && (bubble.turn_state === "running" || starting);
         const label = starting
@@ -779,11 +806,17 @@ export function agentPageHtml(): string {
             ? "等待你的回答"
             : state === "unresolved"
               ? "结果尚未确认"
-              : state === "working"
-                ? "执行器正在运行"
-                : "等待执行器响应";
+              : state === "ended"
+                ? "这一轮已结束"
+                : state === "failed"
+                  ? "这一轮没有完成"
+                  : state === "working"
+                  ? "执行器正在运行"
+                  : "等待执行器响应";
+        const meta = showActivity && !starting ? activityMeta(bubble, activity, state) : "";
         const indicator = showActivity
-          ? '<div class="bubble agent"><div class="activity ' + state + '" role="status"><span class="activity-dot" aria-hidden="true"></span>' + label + '</div></div>'
+          ? '<div class="bubble agent"><div class="activity ' + state + '" role="status"><span class="activity-dot" aria-hidden="true"></span>' + label
+            + (meta ? '<span class="activity-meta">' + escapeText(meta) + "</span>" : "") + '</div></div>'
           : "";
         return '<div class="bubble ' + klass + '"' + client + ">" + escapeText(body) + note + "</div>" + indicator;
       }
@@ -791,8 +824,26 @@ export function agentPageHtml(): string {
         ? ' data-thread="' + escapeAttr(card.payload.thread_id) + '"'
         : "";
       const starter = card.type === "starter" ? " is-starter" : "";
-      return '<div class="bubble card' + starter + '" data-card="' + escapeAttr(card.id) + '"' + thread + '><div>'
+      const source = card.type === "source"
+        ? (card.payload && card.payload.output === "unresolved" && card.status === "open" ? " unresolved" : " settled")
+        : "";
+      return '<div class="bubble card' + starter + source + '" data-card="' + escapeAttr(card.id) + '"' + thread + '><div>'
         + escapeText(body) + "</div>" + renderCard(card) + "</div>";
+    }
+    function minutesSince(value, now) {
+      const time = Date.parse(String(value || "").split("#")[0]);
+      return Number.isFinite(time) ? Math.max(0, Math.floor((now - time) / 60000)) : null;
+    }
+    function activityMeta(bubble, activity, state) {
+      const now = Date.now();
+      const parts = [];
+      const elapsed = minutesSince(bubble.created_at, now);
+      if (elapsed !== null && elapsed >= 1) parts.push("已 " + elapsed + " 分钟");
+      const updated = activity && activity.updated_at ? minutesSince(activity.updated_at, now) : null;
+      if (updated !== null && (state === "working" || state === "pending")) {
+        parts.push(updated < 1 ? "刚有更新" : "最近更新 " + updated + " 分钟前");
+      }
+      return parts.join(" · ");
     }
     function renderCard(card) {
       if (card.type === "starter") {
@@ -804,13 +855,23 @@ export function agentPageHtml(): string {
         ).join(" ");
       }
       if (card.type === "source") {
+        const open = card.payload && card.payload.output === "unresolved" && card.status === "open";
+        const waiting = open && Boolean(card.payload.requested);
+        const disabled = waiting ? " disabled" : "";
         const openThread = card.payload && card.payload.thread_id
-          ? '<button class="quiet" data-act="thread" type="button">打开原会话</button>'
+          ? '<button' + (open ? "" : ' class="quiet"') + ' data-act="thread" type="button">打开原会话</button>'
           : "";
-        const choice = card.payload && card.payload.output === "unresolved" && card.status === "open"
-          ? (openThread ? " " : "") + '<button data-act="release" type="button">继续</button> <button class="quiet" data-act="leave" type="button">退出</button>'
+        const choice = open
+          ? '<button class="outline" data-act="release" type="button"' + disabled + '>先继续</button>'
+            + '<button class="quiet" data-act="leave" type="button"' + disabled + '>结束这一轮</button>'
           : "";
-        return openThread + choice;
+        const notice = open && card.payload.notice
+          ? '<div class="note">' + escapeText(card.payload.notice) + "</div>"
+          : "";
+        const hint = open
+          ? '<div class="card-hint">先继续：不再等这一轮，接着处理你的下一条。结束这一轮：停止并退出。都不会重新执行。</div>'
+          : "";
+        return openThread || choice ? '<div class="card-actions">' + openThread + choice + "</div>" + notice + hint : "";
       }
       const notice = card.payload && card.payload.notice
         ? '<div class="note">' + escapeText(card.payload.notice) + "</div>"

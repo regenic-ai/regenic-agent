@@ -58,15 +58,30 @@ export interface RunItemView {
   seq: number;
   kind: string;
   body: Record<string, unknown>;
+  /** When the kernel stored this item. Absent from older kernels. */
+  created_at?: string;
 }
 
 /** Transcript activity or an open turn on this run. Transcript text is not a signal. */
 export function transcriptShowsWork(item: RunItemView): boolean {
-  if (item.kind !== "transcript") return false;
-  if (item.body.activity === "working") return true;
+  return transcriptActivityState(item) === "working";
+}
+
+/**
+ * Latest structured transcript face. An ended turn wins over a working bit
+ * on the same item. Transcript text is not a state.
+ */
+export function transcriptActivityState(item: RunItemView): "working" | "awaiting_user" | "ended" | "failed" | undefined {
+  if (item.kind !== "transcript") return undefined;
   const turn = item.body.turn;
-  if (!turn || typeof turn !== "object" || Array.isArray(turn)) return false;
-  return (turn as Record<string, unknown>).state === "open";
+  if (turn && typeof turn === "object" && !Array.isArray(turn)) {
+    const record = turn as Record<string, unknown>;
+    if (record.state === "ended") return record.ok === false ? "failed" : "ended";
+    if (record.state === "open") return "working";
+  }
+  if (item.body.activity === "working") return "working";
+  if (item.body.activity === "awaiting_user") return "awaiting_user";
+  return undefined;
 }
 
 /**
@@ -202,10 +217,14 @@ export function createHttpKernel(options: {
         const record = asRecord(item);
         const seq = typeof record.seq === "number" ? record.seq : Number(record.seq);
         if (!Number.isInteger(seq)) return [];
+        const createdAt = typeof record.created_at === "string" && !Number.isNaN(Date.parse(record.created_at))
+          ? record.created_at
+          : undefined;
         return [{
           seq,
           kind: stringField(record.kind),
           body: asRecord(record.body),
+          ...(createdAt ? { created_at: createdAt } : {}),
         }];
       }) : [];
       const cursor = typeof body.cursor === "number" ? body.cursor : after;

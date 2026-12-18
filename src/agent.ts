@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
-import { KernelRequestError, resultItemSummary, sourceOutputUnresolved, sourceThreadId, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput } from "./kernel";
+import { KernelRequestError, resultItemSummary, sourceOutputUnresolved, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput } from "./kernel";
 import { MemoryFiles } from "./memory";
 import { dropStoredOutgoing, readOutgoing, rememberOutgoing } from "./outbox";
 import { chatEnvelope, composeInstruction, parseAgentText, parseLegacyAgentText, parseRecentConversationContext, recentConversationContext, type AgentAction } from "./protocol";
@@ -43,7 +43,12 @@ export interface AgentSnapshot {
   executor_id: string | null;
   executors: ExecutorChoice[];
   bubbles: BubbleRecord[];
-  activities: Array<{ bubble_id: string; state: "pending" | "working" | "waiting" | "unresolved" }>;
+  activities: Array<{
+    bubble_id: string;
+    state: "pending" | "working" | "waiting" | "unresolved" | "ended" | "failed";
+    /** Kernel time of the newest item on this run. Not proof of output. */
+    updated_at?: string;
+  }>;
   tasks: TaskRecord[];
   cards: Array<Omit<CardRecord, "payload"> & { payload: unknown }>;
   memory: { about: string; rules: string; log: string };
@@ -95,6 +100,7 @@ export class PersonalAgent {
     this.recoverHiddenPlainReplies();
     this.recoverEmptyResultNotices();
     this.recoverUnresolved();
+    this.recoverLaterMessages();
     await this.poll();
   }
 
@@ -115,13 +121,18 @@ export class PersonalAgent {
     }
   }
 
-  /** A source item already said output is unproven. Restart shows that card again, once. */
+  /** A source item already said output is unproven. An open turn stays "working". */
   private recoverUnresolved(): void {
     for (const run of this.store.runs()) {
-      if (run.output_state !== "unresolved" && !RELEASED.has(run.output_state ?? "")) continue;
-      if (run.summary?.trim()) continue;
+      if (run.output_state !== "unresolved" && run.output_state !== "closed" && !RELEASED.has(run.output_state ?? "")) continue;
+      if (run.summary?.trim() || run.activity_state === "working") continue;
       this.showUnresolved(run);
     }
+  }
+
+  /** Replies that arrived after the first verified result. Restart shows each once. */
+  private recoverLaterMessages(): void {
+    for (const run of this.store.runs()) this.projectLaterMessages(run);
   }
 
   /** Restore replies that the old parser mistook for a trailing NOTE directive. */
@@ -348,12 +359,11 @@ export class PersonalAgent {
       if (run.role !== "front" || !run.bubble_id || TERMINAL.has(run.status)) return [];
       const waiting = cards.some((card) =>
         card.run_id === run.run_id && card.type === "question" && card.status === "open");
-      const state = waiting
-        ? "waiting"
-        : run.output_state === "unresolved"
-          ? "unresolved"
-          : run.activity_seen ? "working" : "pending";
-      return [{ bubble_id: run.bubble_id, state }];
+      return [{
+        bubble_id: run.bubble_id,
+        state: frontActivity(run, waiting),
+        ...(run.last_item_at ? { updated_at: run.last_item_at } : {}),
+      }];
     });
     return {
       executor_id: this.store.meta("executor_id"),
@@ -731,36 +741,58 @@ export class PersonalAgent {
    * Continue and leave stop that hold without starting the same task again.
    */
   async releaseUnresolved(cardId: string): Promise<void> {
-    await this.settleUnresolved(cardId, "released");
+    await this.enqueue(() => this.settleUnresolved(cardId, "released"));
   }
 
   async leaveUnresolved(cardId: string): Promise<void> {
-    await this.settleUnresolved(cardId, "left");
+    await this.enqueue(() => this.settleUnresolved(cardId, "left"));
   }
 
   private async settleUnresolved(cardId: string, choice: "released" | "left"): Promise<void> {
     const run = this.openUnresolvedRun(cardId);
     if (!run || this.stopping.has(run.run_id)) return;
     this.stopping.add(run.run_id);
+    this.saveUnresolved(run.run_id, { requested: choice, notice: "正在结束这一轮" });
     try {
       const stopped = await this.step(() => this.kernel.stopRun(run.run_id));
-      if (!TERMINAL.has(stopped.status)) return;
-      const outputState = choice === "left" ? "left" : "released";
-      this.store.updateRun(run.run_id, {
-        status: stopped.status,
-        output_state: outputState,
-      });
-      if (run.bubble_id) this.store.setTurn(run.bubble_id, "done");
-      this.showUnresolved({ ...run, status: stopped.status, output_state: outputState });
+      if (!TERMINAL.has(stopped.status)) {
+        this.saveUnresolved(run.run_id, { notice: "已请求结束，等执行器确认" });
+        return;
+      }
+      this.settleRequested(run.run_id, stopped.status);
+    } catch {
+      this.saveUnresolved(run.run_id, { requested: null, notice: "暂时没能结束这一轮，可以再试一次" });
     } finally {
       this.stopping.delete(run.run_id);
     }
   }
 
+  /** Apply the user's continue or leave once the kernel says the run stopped. */
+  private settleRequested(runId: string, status: string): boolean {
+    const card = this.store.card(`card-${runId}-unresolved`);
+    const run = this.store.runs().find((item) => item.run_id === runId);
+    if (!card || !run) return false;
+    const payload = JSON.parse(card.payload) as { requested?: unknown };
+    if (payload.requested !== "released" && payload.requested !== "left") return false;
+    this.store.updateRun(runId, { status, output_state: payload.requested });
+    if (run.bubble_id) this.store.setTurn(run.bubble_id, "done");
+    this.showUnresolved({ ...run, status, output_state: payload.requested });
+    return true;
+  }
+
+  private saveUnresolved(runId: string, patch: { requested?: string | null; notice?: string | null }): void {
+    const card = this.store.card(`card-${runId}-unresolved`);
+    if (!card) return;
+    const payload = JSON.parse(card.payload) as Record<string, unknown>;
+    if (patch.requested !== undefined) payload.requested = patch.requested;
+    if (patch.notice !== undefined) payload.notice = patch.notice;
+    this.store.updateCard(card.id, { payload: JSON.stringify(payload) });
+  }
+
   private openUnresolvedRun(cardId: string): RunRecord | null {
     const card = this.store.card(cardId);
     if (!card || card.type !== "source" || !card.run_id) return null;
-    const payload = JSON.parse(card.payload) as { output?: unknown };
+    const payload = JSON.parse(card.payload) as { output?: unknown; requested?: unknown };
     if (payload.output !== "unresolved") return null;
     const run = this.store.runs().find((item) => item.run_id === card.run_id);
     if (!run || TERMINAL.has(run.status) || RELEASED.has(run.output_state ?? "")) return null;
@@ -808,25 +840,31 @@ export class PersonalAgent {
 
   private showUnresolved(run: RunRecord): void {
     const thread = run.source_thread_id?.trim() || "";
+    const unproven = run.activity_state === "failed" ? "这一轮没有完成，结果尚未确认。" : "结果尚未确认。";
+    const where = thread ? `原会话是 ${thread}。` : `运行 ${run.run_id} 没有可打开的原会话。`;
     const body = run.output_state === "left"
-      ? (thread
-        ? `已退出。原会话是 ${thread}。不会重新执行。`
-        : `已退出。运行 ${run.run_id} 没有可打开的原会话。不会重新执行。`)
+      ? `已退出。${where}不会重新执行。`
       : run.output_state === "released"
-        ? (thread
-          ? `结果仍未确认，已先继续。原会话是 ${thread}。不会重新执行。`
-          : `结果仍未确认，已先继续。运行 ${run.run_id} 没有可打开的原会话。不会重新执行。`)
-        : (thread
-          ? `结果尚未确认。原会话是 ${thread}。不会重新执行。`
-          : `结果尚未确认。运行 ${run.run_id} 还没有可打开的原会话。不会重新执行。`);
+        ? `结果仍未确认，已先继续。${where}不会重新执行。`
+        : run.output_state === "closed"
+          ? `这一轮已结束，结果没有确认。${where}不会重新执行。`
+          : thread
+            ? `${unproven}原会话是 ${thread}。不会重新执行。`
+            : `${unproven}运行 ${run.run_id} 还没有可打开的原会话。不会重新执行。`;
     const bubbleId = `b-${run.run_id}-unresolved`;
     const bubble = this.system("card", body, null, bubbleId);
     if (bubble.body !== body) this.store.updateBubble(bubble.id, { body });
     const cardId = `card-${run.run_id}-unresolved`;
+    const open = run.output_state === "unresolved";
+    const previous = this.store.card(cardId);
+    const kept = previous && open ? JSON.parse(previous.payload) as Record<string, unknown> : {};
     const payload = JSON.stringify({
       thread_id: thread || null,
       run_id: run.run_id,
-      output: run.output_state === "left" || run.output_state === "released" ? run.output_state : "unresolved",
+      output: open ? "unresolved" : run.output_state,
+      failed: run.activity_state === "failed",
+      ...(open && kept.requested ? { requested: kept.requested } : {}),
+      ...(open && kept.notice ? { notice: kept.notice } : {}),
     });
     if (!this.store.card(cardId)) {
       this.store.insertCard({
@@ -864,6 +902,29 @@ export class PersonalAgent {
     return task?.status === "stopped" || task?.status === "stopping";
   }
 
+  /** A verified result item is the answer. The run can still be open. */
+  private async projectOpenResult(run: RunRecord): Promise<void> {
+    const latest = this.store.runs().find((item) => item.run_id === run.run_id) ?? run;
+    const summary = latest.summary?.trim() ? latest.summary : "";
+    if (!summary || latest.applied) return;
+    await this.applyText(latest, summary);
+    if (parseAgentText(summary).some((action) =>
+      action.type === "say" || action.type === "ask" || action.type === "send" || action.type === "task")) {
+      this.clearUnresolved(run.run_id);
+    }
+    this.projectLaterMessages(this.store.runs().find((item) => item.run_id === run.run_id) ?? latest);
+  }
+
+  private projectLaterMessages(run: RunRecord): void {
+    const texts = readLaterMessages(run.more_messages);
+    texts.forEach((text, index) => {
+      const id = `b-${run.run_id}-m${index}`;
+      const existing = this.store.bubble(id);
+      if (!existing) this.system("text", text, null, id);
+      else if (existing.body !== text) this.store.updateBubble(id, { body: text });
+    });
+  }
+
   /** A user already continued or left. A later verified result can still be shown once. */
   private async projectReleased(run: RunRecord): Promise<void> {
     if (run.applied) return;
@@ -888,18 +949,30 @@ export class PersonalAgent {
       await this.projectReleased(local);
       return;
     }
+    const terminalSummary = TERMINAL.has(snapshot.status) ? snapshot.summary?.trim() : "";
     this.store.updateRun(local.run_id, {
       status: snapshot.status,
-      summary: snapshot.summary?.trim() ? snapshot.summary : local.summary,
+      ...(terminalSummary ? { summary: terminalSummary } : {}),
     });
+    if (terminalSummary) local.summary = terminalSummary;
     const caughtUp = await this.pullItems(local);
     const stopped = this.taskStopped(local);
     if (!stopped) this.syncQuestions(local, snapshot.questions);
     const held = this.store.runs().find((run) => run.run_id === local.run_id);
-    if (held?.output_state === "unresolved" && !TERMINAL.has(held.status) && held.role === "front") {
-      this.showUnresolved(held);
+    if (held && !TERMINAL.has(held.status) && held.role === "front") {
+      if (held.output_state === "unresolved" && held.activity_state !== "working" && !held.summary?.trim()) {
+        this.showUnresolved(held);
+      } else this.clearUnresolved(held.run_id);
+      if (caughtUp && !held.applied && held.summary?.trim()) await this.projectOpenResult(held);
     }
     if (!TERMINAL.has(snapshot.status) || local.applied) return;
+    if (held?.output_state === "unresolved" && !held.summary?.trim() && held.role === "front") {
+      if (this.settleRequested(held.run_id, snapshot.status)) return;
+      if (snapshot.status !== "completed") {
+        this.store.updateRun(held.run_id, { output_state: "closed" });
+        this.showUnresolved({ ...held, status: snapshot.status, output_state: "closed" });
+      }
+    }
     if (!caughtUp) {
       if (local.bubble_id) this.store.updateBubble(local.bubble_id, { note: "正在同步运行结果" });
       return;
@@ -916,6 +989,7 @@ export class PersonalAgent {
       action.type === "say" || action.type === "ask" || action.type === "send" || action.type === "task")) {
       this.clearUnresolved(local.run_id);
     }
+    this.projectLaterMessages(this.store.runs().find((run) => run.run_id === local.run_id) ?? local);
     const finished = this.store.runs().find((run) => run.run_id === local.run_id) ?? local;
     this.finishRun(finished);
     this.store.updateRun(local.run_id, { applied: 1, status: snapshot.status });
@@ -1155,9 +1229,12 @@ export class PersonalAgent {
       apply_cursor: 0,
       parser_version: 2,
       activity_seen: 0,
+      activity_state: null,
       summary: snapshot.summary ?? null,
       source_thread_id: snapshot.source_thread_id ?? null,
       output_state: null,
+      more_messages: null,
+      last_item_at: null,
       items_cursor: 0,
     });
   }
@@ -1165,27 +1242,42 @@ export class PersonalAgent {
   private async pullItems(run: RunRecord): Promise<boolean> {
     const page = await this.step(() => this.kernel.listItems(run.run_id, run.items_cursor));
     if (page.items.length > 0 && page.cursor <= run.items_cursor) throw new Error("运行条目游标没有推进");
-    const summary = [...page.items].reverse().map(resultItemSummary).find((item) => item);
+    const summaries = page.items.flatMap((item) => {
+      const summary = resultItemSummary(item);
+      return summary ? [summary] : [];
+    });
+    const summary = summaries[0];
     const source = page.items.map(sourceThreadId).find((item) => item);
     const observed = page.items.some(transcriptShowsWork);
+    const activity = [...page.items].reverse().map(transcriptActivityState).find((item) => item);
     const stored = this.store.runs().find((item) => item.run_id === run.run_id) ?? run;
     const unresolved = page.items.some(sourceOutputUnresolved)
       && !summary
       && !stored.summary?.trim()
       && !RELEASED.has(stored.output_state ?? "");
-    if (page.cursor !== run.items_cursor || (observed && !run.activity_seen) || (summary && !run.summary?.trim()) || (source && source !== run.source_thread_id) || unresolved) {
+    const activityChanged = !!activity && activity !== stored.activity_state;
+    const adopted = stored.summary?.trim() ? stored.summary : summary;
+    const more = laterMessages(stored.summary, stored.more_messages, summaries);
+    const newest = latestItemTime(page.items, stored.last_item_at);
+    if (page.cursor !== run.items_cursor || (observed && !run.activity_seen) || activityChanged || (summary && !run.summary?.trim()) || (source && source !== run.source_thread_id) || unresolved || more !== undefined || newest !== undefined) {
       this.store.updateRun(run.run_id, {
         items_cursor: page.cursor,
-        ...(summary && !run.summary?.trim() ? { summary } : {}),
+        ...(summary && !stored.summary?.trim() ? { summary: adopted } : {}),
         ...(source && source !== run.source_thread_id ? { source_thread_id: source } : {}),
         ...(observed ? { activity_seen: 1 } : {}),
+        ...(activityChanged ? { activity_state: activity } : {}),
         ...(unresolved ? { output_state: "unresolved" } : {}),
+        ...(more !== undefined ? { more_messages: more } : {}),
+        ...(newest !== undefined ? { last_item_at: newest } : {}),
       });
+      if (newest !== undefined) run.last_item_at = newest;
       run.items_cursor = page.cursor;
       if (observed) run.activity_seen = 1;
-      if (summary && !run.summary?.trim()) run.summary = summary;
+      if (activityChanged) run.activity_state = activity ?? null;
+      if (summary && !stored.summary?.trim()) run.summary = adopted ?? null;
       if (source && source !== run.source_thread_id) run.source_thread_id = source;
       if (unresolved) run.output_state = "unresolved";
+      if (more !== undefined) run.more_messages = more;
     }
     const task = run.task_id ? this.store.tasks().find((item) => item.id === run.task_id) : undefined;
     if (task && task.status === "running") {
@@ -1662,6 +1754,60 @@ function cleanTitle(value: string): string {
   const text = value.replace(/[「」\r\n]/g, " ").replace(/\s+/g, " ").trim();
   if (!text) return "";
   return text.length > 40 ? `${text.slice(0, 40)}…` : text;
+}
+
+function sayTexts(summary: string): string[] {
+  return parseAgentText(summary).flatMap((action) => action.type === "say" ? [action.text] : []);
+}
+
+/** Newer kernel item time on this page, or undefined when nothing moved forward. */
+function latestItemTime(items: RunItemView[], stored: string | null): string | undefined {
+  let newest = stored ?? undefined;
+  for (const item of items) {
+    if (!item.created_at || !Number.isFinite(Date.parse(item.created_at))) continue;
+    if (!newest || Date.parse(item.created_at) > Date.parse(newest)) newest = item.created_at;
+  }
+  return newest && newest !== stored ? newest : undefined;
+}
+
+function readLaterMessages(stored: string | null): string[] {
+  if (!stored) return [];
+  try {
+    const parsed = JSON.parse(stored) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string" && item.trim().length > 0) : [];
+  } catch {
+    return [];
+  }
+}
+
+function laterMessages(storedSummary: string | null, storedMore: string | null, incoming: string[]): string | undefined {
+  const first = storedSummary?.trim() || incoming[0] || "";
+  const known = new Set(sayTexts(first));
+  const more: string[] = [];
+  for (const text of readLaterMessages(storedMore)) {
+    if (known.has(text)) continue;
+    known.add(text);
+    more.push(text);
+  }
+  for (const summary of incoming.slice(storedSummary?.trim() ? 0 : 1)) {
+    for (const text of sayTexts(summary)) {
+      if (known.has(text)) continue;
+      known.add(text);
+      more.push(text);
+    }
+  }
+  const previous = readLaterMessages(storedMore);
+  if (more.length === previous.length && more.every((text, index) => text === previous[index])) return undefined;
+  return JSON.stringify(more);
+}
+
+function frontActivity(run: RunRecord, waiting: boolean): "pending" | "working" | "waiting" | "unresolved" | "ended" | "failed" {
+  if (waiting || run.activity_state === "awaiting_user") return "waiting";
+  if (run.activity_state === "working" || (!run.activity_state && run.activity_seen)) return "working";
+  if (!run.summary?.trim() && run.activity_state === "failed") return "failed";
+  if (!run.summary?.trim() && run.output_state === "unresolved") return "unresolved";
+  if (run.activity_state === "ended") return "ended";
+  return "pending";
 }
 
 function progressLine(items: RunItemView[]): string | undefined {

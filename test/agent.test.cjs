@@ -255,6 +255,126 @@ describe("personal agent", () => {
     restarted.close();
   });
 
+  it("shows a finished turn without treating its text as the answer", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.postMessage("看一轮", "turn-end");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.pushItem(runId, { seq: 1, kind: "transcript", body: { activity: "working", text: "SAY\n进度不是回答" } });
+    await agent.poll();
+    assert.equal(agent.snapshot().activities[0].state, "working");
+    kernel.pushItem(runId, { seq: 2, kind: "transcript", body: { turn: { state: "ended" }, text: "SAY\n结束也不是回答" } });
+    await agent.poll();
+    assert.equal(agent.snapshot().activities[0].state, "ended");
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("进度不是回答")), false);
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("结束也不是回答")), false);
+    assert.equal(agent.snapshot().cards.some((card) => card.payload.output === "unresolved"), false);
+    agent.close();
+    const restarted = new PersonalAgent({ dataDir, kernel });
+    await restarted.start();
+    assert.equal(restarted.snapshot().activities[0].state, "ended");
+    assert.equal(kernel.starts.length, 1);
+    restarted.close();
+  });
+
+  it("shows a failed turn as unfinished and keeps its text out of the chat", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.postMessage("看失败", "turn-fail");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.pushItem(runId, { seq: 1, kind: "transcript", body: { activity: "working", text: "SAY\n进度不是回答" } });
+    kernel.pushItem(runId, { seq: 2, kind: "source", body: { thread_id: "sess-fail", output: "unresolved" } });
+    await agent.poll();
+    assert.equal(agent.snapshot().activities[0].state, "working");
+    kernel.pushItem(runId, {
+      seq: 3,
+      kind: "transcript",
+      body: { turn: { state: "ended", ok: false, reason: "error" }, text: "SAY\n失败文本不是回答" },
+    });
+    await agent.poll();
+    assert.equal(agent.snapshot().activities[0].state, "failed");
+    const notice = agent.snapshot().bubbles.find((bubble) => bubble.body.includes("这一轮没有完成"));
+    assert.match(notice.body, /结果尚未确认/);
+    assert.match(notice.body, /原会话是 sess-fail/);
+    assert.match(notice.body, /不会重新执行/);
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("失败文本不是回答")), false);
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("进度不是回答")), false);
+    agent.close();
+    const restarted = new PersonalAgent({ dataDir, kernel });
+    await restarted.start();
+    assert.equal(restarted.snapshot().activities[0].state, "failed");
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body.includes("这一轮没有完成")).length, 1);
+    assert.equal(kernel.starts.length, 1);
+    restarted.close();
+  });
+
+  it("shows a verified result once while the run stays open", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.postMessage("等结果", "live-result");
+    const runId = kernel.starts[0].returned.run_id;
+    const user = () => agent.snapshot().bubbles.find((bubble) => bubble.client_id === "live-result");
+    kernel.pushItem(runId, { seq: 1, kind: "transcript", body: { activity: "working", text: "SAY\n进度不是回答" } });
+    kernel.pushItem(runId, { seq: 2, kind: "source", body: { thread_id: "sess-live", output: "unresolved" } });
+    await agent.poll();
+    assert.equal(agent.snapshot().activities[0].state, "working");
+    kernel.pushItem(runId, { seq: 3, kind: "transcript", body: { turn: { state: "ended", ok: true } } });
+    kernel.pushItem(runId, { seq: 4, kind: "result", body: { identity: "ambiguous", summary: "SAY\n不能采用" } });
+    await agent.poll();
+    assert.equal(agent.snapshot().activities[0].state, "unresolved");
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("不能采用")), false);
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("进度不是回答")), false);
+    kernel.pushItem(runId, { seq: 5, kind: "result", body: { summary: "SAY\n已经看到的回答" } });
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body === "已经看到的回答").length, 1);
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("结果尚未确认")), false);
+    assert.equal(agent.snapshot().activities[0].state, "ended");
+    assert.equal(user().turn_state, "running");
+    assert.equal(kernel.starts.length, 1);
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body === "已经看到的回答").length, 1);
+    agent.close();
+
+    const restarted = new PersonalAgent({ dataDir, kernel });
+    await restarted.start();
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body === "已经看到的回答").length, 1);
+    assert.equal(kernel.starts.length, 1);
+    kernel.complete(runId, "SAY\n已经看到的回答");
+    await restarted.poll();
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body === "已经看到的回答").length, 1);
+    assert.equal(restarted.snapshot().bubbles.find((bubble) => bubble.client_id === "live-result").turn_state, "done");
+    assert.equal(kernel.starts.length, 1);
+    restarted.close();
+  });
+
+  it("shows each later verified reply once and drops a duplicate", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.postMessage("连续说", "many");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.pushItem(runId, { seq: 1, kind: "transcript", body: { activity: "working", text: "SAY\n进度不是回答" } });
+    kernel.pushItem(runId, { seq: 2, kind: "result", body: { summary: "SAY\n第一句\nSAY\n第二句" } });
+    kernel.pushItem(runId, { seq: 3, kind: "result", body: { summary: "SAY\n第一句" } });
+    kernel.pushItem(runId, { seq: 4, kind: "result", body: { identity: "ambiguous", summary: "SAY\n不能采用" } });
+    kernel.pushItem(runId, { seq: 5, kind: "result", body: { summary: "SAY\n第三句" } });
+    await agent.poll();
+    const bodies = agent.snapshot().bubbles.map((bubble) => bubble.body);
+    assert.equal(bodies.filter((body) => body === "第一句").length, 1);
+    assert.equal(bodies.filter((body) => body === "第二句").length, 1);
+    assert.equal(bodies.filter((body) => body === "第三句").length, 1);
+    assert.equal(bodies.indexOf("第一句") < bodies.indexOf("第二句"), true);
+    assert.equal(bodies.indexOf("第二句") < bodies.indexOf("第三句"), true);
+    assert.equal(bodies.some((body) => body.includes("进度不是回答")), false);
+    assert.equal(bodies.some((body) => body.includes("不能采用")), false);
+    assert.equal(kernel.starts.length, 1);
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body === "第三句").length, 1);
+    agent.close();
+    const restarted = new PersonalAgent({ dataDir, kernel });
+    await restarted.start();
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body === "第一句").length, 1);
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body === "第二句").length, 1);
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body === "第三句").length, 1);
+    assert.equal(kernel.starts.length, 1);
+    restarted.close();
+  });
+
   it("renders activity next to the message and clears it when the reply arrives", async () => {
     const { createServer } = require("node:http");
     let state = {
@@ -450,10 +570,14 @@ describe("personal agent", () => {
     });
     await agent.poll();
     const user = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "unproven");
-    assert.deepEqual(agent.snapshot().activities, [{ bubble_id: user.id, state: "unresolved" }]);
+    assert.deepEqual(agent.snapshot().activities, [{ bubble_id: user.id, state: "working" }]);
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("结果尚未确认")), false);
     assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("进度不是回答")), false);
     assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("不能采用的摘要")), false);
-    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("执行器正在运行")), false);
+    kernel.pushItem(runId, { seq: 4, kind: "transcript", body: { turn: { state: "ended" }, text: "SAY\n结束也不是回答" } });
+    await agent.poll();
+    assert.deepEqual(agent.snapshot().activities, [{ bubble_id: user.id, state: "unresolved" }]);
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("结束也不是回答")), false);
     const notice = agent.snapshot().bubbles.find((bubble) => bubble.body.includes("结果尚未确认"));
     assert.match(notice.body, /原会话是 sess-open/);
     assert.match(notice.body, /不会重新执行/);
@@ -484,7 +608,7 @@ describe("personal agent", () => {
     kernel.complete(kernel.starts[1].returned.run_id, "SAY\n下一句的回答");
     await restarted.poll();
     assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body === "下一句的回答").length, 1);
-    kernel.pushItem(runId, { seq: 4, kind: "result", body: { summary: "SAY\n后来确认的回答" } });
+    kernel.pushItem(runId, { seq: 5, kind: "result", body: { summary: "SAY\n后来确认的回答" } });
     await restarted.poll();
     assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body === "后来确认的回答").length, 1);
     await restarted.poll();
@@ -512,6 +636,93 @@ describe("personal agent", () => {
     await restarted.start();
     assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body.includes("已退出")).length, 1);
     assert.equal(restarted.snapshot().bubbles.some((bubble) => bubble.body.includes("已先继续")), false);
+    assert.equal(kernel.starts.length, 1);
+    restarted.close();
+  });
+
+  it("dates progress from kernel item times only", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.postMessage("慢慢做", "item-time");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.pushItem(runId, { seq: 1, kind: "transcript", created_at: "2026-12-18T01:00:00.000Z", body: { activity: "working", text: "刚刚更新" } });
+    kernel.pushItem(runId, { seq: 2, kind: "transcript", created_at: "not a time", body: { activity: "working" } });
+    await agent.poll();
+    assert.equal(agent.snapshot().activities[0].updated_at, "2026-12-18T01:00:00.000Z");
+    kernel.pushItem(runId, { seq: 3, kind: "transcript", created_at: "2026-12-18T00:59:00.000Z", body: { activity: "working" } });
+    await agent.poll();
+    assert.equal(agent.snapshot().activities[0].updated_at, "2026-12-18T01:00:00.000Z");
+    agent.close();
+    const restarted = new PersonalAgent({ dataDir, kernel });
+    await restarted.start();
+    assert.equal(restarted.snapshot().activities[0].updated_at, "2026-12-18T01:00:00.000Z");
+    restarted.close();
+  });
+
+  it("waits for the kernel to confirm a stop before moving on", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.postMessage("停不下来", "stop-requested");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.pushItem(runId, { seq: 1, kind: "source", body: { thread_id: "sess-stop", output: "unresolved" } });
+    await agent.poll();
+    const card = () => agent.snapshot().cards.find((item) => item.type === "source");
+    kernel.leaveStopRunning = true;
+    await agent.releaseUnresolved(card().id);
+    assert.equal(kernel.stops.length, 1);
+    assert.equal(card().payload.output, "unresolved");
+    assert.equal(card().payload.requested, "released");
+    assert.equal(card().payload.notice, "已请求结束，等执行器确认");
+    await agent.releaseUnresolved(card().id);
+    assert.equal(kernel.stops.length, 2);
+    await agent.poll();
+    assert.equal(card().payload.notice, "已请求结束，等执行器确认");
+    kernel.runs.get(runId).status = "cancelled";
+    await agent.poll();
+    assert.equal(card().payload.output, "released");
+    assert.equal(card().payload.notice, undefined);
+    assert.match(agent.snapshot().bubbles.find((bubble) => bubble.id === `b-${runId}-unresolved`).body, /已先继续/);
+    assert.equal(kernel.starts.length, 1);
+    agent.close();
+  });
+
+  it("says a stop failed and lets the user try again", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.postMessage("停一下", "stop-error");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.pushItem(runId, { seq: 1, kind: "source", body: { thread_id: "sess-err", output: "unresolved" } });
+    await agent.poll();
+    const card = () => agent.snapshot().cards.find((item) => item.type === "source");
+    const stopRun = kernel.stopRun.bind(kernel);
+    kernel.stopRun = async () => { throw new KernelRequestError(502, "unavailable", "连接中断"); };
+    await agent.leaveUnresolved(card().id);
+    assert.equal(card().payload.output, "unresolved");
+    assert.equal(card().payload.requested, null);
+    assert.equal(card().payload.notice, "暂时没能结束这一轮，可以再试一次");
+    kernel.stopRun = stopRun;
+    await agent.leaveUnresolved(card().id);
+    assert.equal(card().payload.output, "left");
+    assert.equal(kernel.starts.length, 1);
+    agent.close();
+  });
+
+  it("closes an unproven card when the run ends on its own", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.postMessage("自己结束", "closed-unproven");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.pushItem(runId, { seq: 1, kind: "source", body: { thread_id: "sess-closed", output: "unresolved" } });
+    await agent.poll();
+    kernel.runs.get(runId).status = "failed";
+    await agent.poll();
+    const card = agent.snapshot().cards.find((item) => item.type === "source");
+    assert.equal(card.payload.output, "closed");
+    const notice = agent.snapshot().bubbles.find((bubble) => bubble.id === `b-${runId}-unresolved`);
+    assert.match(notice.body, /这一轮已结束，结果没有确认/);
+    assert.match(notice.body, /sess-closed/);
+    assert.equal(kernel.starts.length, 1);
+    agent.close();
+    const restarted = new PersonalAgent({ dataDir, kernel });
+    await restarted.start();
+    assert.equal(restarted.snapshot().cards.find((item) => item.type === "source").payload.output, "closed");
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.id === `b-${runId}-unresolved`).length, 1);
     assert.equal(kernel.starts.length, 1);
     restarted.close();
   });
@@ -2628,9 +2839,17 @@ describe("kernel http client", () => {
     assert.match(html, /card\.type === "source"/);
     assert.match(html, /打开原会话/);
     assert.match(html, /payload\.output === "unresolved"/);
-    assert.match(html, /继续/);
-    assert.match(html, /退出/);
+    assert.match(html, /data-act="release"[^>]*>先继续/);
+    assert.match(html, /data-act="leave"[^>]*>结束这一轮/);
+    assert.match(html, /都不会重新执行/);
+    assert.match(html, /card\.payload\.requested/);
     assert.match(html, /结果尚未确认/);
+    assert.match(html, /这一轮已结束/);
+    assert.match(html, /这一轮没有完成/);
+    assert.match(html, /最近更新 /);
+    assert.match(html, /刚有更新/);
+    assert.match(html, /activity\.updated_at/);
+    assert.match(html, /item\.disabled = true/);
   });
 
   it("posts recent conversation on the context field, not inside the task", async () => {

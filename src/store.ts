@@ -35,6 +35,8 @@ export interface RunRecord {
   parser_version: number;
   /** Whether the executor has reported an open or working turn. */
   activity_seen: number;
+  /** Latest structured transcript face: working, awaiting_user, or ended. */
+  activity_state: string | null;
   summary: string | null;
   /** Session the kernel attached to this run. Null when the run has no openable source. */
   source_thread_id: string | null;
@@ -43,6 +45,10 @@ export interface RunRecord {
    * `released`: the user continued or left, so this run no longer blocks the next turn.
    */
   output_state: string | null;
+  /** Later visible replies after the first verified result, in order. */
+  more_messages: string | null;
+  /** Newest kernel time on an item of this run. Not proof of output. */
+  last_item_at: string | null;
   items_cursor: number;
 }
 
@@ -109,9 +115,12 @@ export class AgentStore {
         apply_cursor INTEGER NOT NULL DEFAULT 0,
         parser_version INTEGER NOT NULL DEFAULT 1,
         activity_seen INTEGER NOT NULL DEFAULT 0,
+        activity_state TEXT,
         summary TEXT,
         source_thread_id TEXT,
         output_state TEXT,
+        more_messages TEXT,
+        last_item_at TEXT,
         items_cursor INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS tasks (
@@ -152,6 +161,9 @@ export class AgentStore {
     );
     this.ensureColumn("runs", "source_thread_id", "ALTER TABLE runs ADD COLUMN source_thread_id TEXT");
     this.ensureColumn("runs", "output_state", "ALTER TABLE runs ADD COLUMN output_state TEXT");
+    this.ensureColumn("runs", "activity_state", "ALTER TABLE runs ADD COLUMN activity_state TEXT");
+    this.ensureColumn("runs", "more_messages", "ALTER TABLE runs ADD COLUMN more_messages TEXT");
+    this.ensureColumn("runs", "last_item_at", "ALTER TABLE runs ADD COLUMN last_item_at TEXT");
     this.ensureColumn("tasks", "start_request", "ALTER TABLE tasks ADD COLUMN start_request TEXT");
     this.ensureColumn("bubbles", "start_request", "ALTER TABLE bubbles ADD COLUMN start_request TEXT");
     this.ensureColumn("bubbles", "seq", "ALTER TABLE bubbles ADD COLUMN seq INTEGER");
@@ -286,11 +298,11 @@ export class AgentStore {
   insertRun(row: RunRecord): void {
     this.db.prepare(`
       INSERT INTO runs (
-        run_id, chain_id, role, bubble_id, task_id, executor_id, status, applied, apply_cursor, parser_version, activity_seen, summary, source_thread_id, output_state, items_cursor
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        run_id, chain_id, role, bubble_id, task_id, executor_id, status, applied, apply_cursor, parser_version, activity_seen, activity_state, summary, source_thread_id, output_state, more_messages, last_item_at, items_cursor
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       row.run_id, row.chain_id, row.role, row.bubble_id, row.task_id,
-      row.executor_id, row.status, row.applied, row.apply_cursor, row.parser_version, row.activity_seen, row.summary, row.source_thread_id, row.output_state, row.items_cursor,
+      row.executor_id, row.status, row.applied, row.apply_cursor, row.parser_version, row.activity_seen, row.activity_state, row.summary, row.source_thread_id, row.output_state, row.more_messages, row.last_item_at, row.items_cursor,
     );
   }
 
@@ -300,20 +312,23 @@ export class AgentStore {
 
   updateRun(
     runId: string,
-    patch: Partial<Pick<RunRecord, "status" | "applied" | "apply_cursor" | "activity_seen" | "summary" | "source_thread_id" | "output_state" | "items_cursor">>,
+    patch: Partial<Pick<RunRecord, "status" | "applied" | "apply_cursor" | "activity_seen" | "activity_state" | "summary" | "source_thread_id" | "output_state" | "more_messages" | "last_item_at" | "items_cursor">>,
   ): void {
     const current = this.one<RunRecord>(`SELECT * FROM runs WHERE run_id = ?`, runId);
     if (!current) return;
     this.db.prepare(`
-      UPDATE runs SET status = ?, applied = ?, apply_cursor = ?, activity_seen = ?, summary = ?, source_thread_id = ?, output_state = ?, items_cursor = ? WHERE run_id = ?
+      UPDATE runs SET status = ?, applied = ?, apply_cursor = ?, activity_seen = ?, activity_state = ?, summary = ?, source_thread_id = ?, output_state = ?, more_messages = ?, last_item_at = ?, items_cursor = ? WHERE run_id = ?
     `).run(
       patch.status ?? current.status,
       patch.applied ?? current.applied,
       patch.apply_cursor ?? current.apply_cursor,
       patch.activity_seen ?? current.activity_seen,
+      patch.activity_state === undefined ? current.activity_state : patch.activity_state,
       patch.summary === undefined ? current.summary : patch.summary,
       patch.source_thread_id === undefined ? current.source_thread_id : patch.source_thread_id,
       patch.output_state === undefined ? current.output_state : patch.output_state,
+      patch.more_messages === undefined ? current.more_messages : patch.more_messages,
+      patch.last_item_at === undefined ? current.last_item_at : patch.last_item_at,
       patch.items_cursor ?? current.items_cursor,
       runId,
     );
