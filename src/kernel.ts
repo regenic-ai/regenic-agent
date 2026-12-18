@@ -137,10 +137,31 @@ export interface ReplyRequest {
   clientRequestId: string;
 }
 
+/** A saved activity fact on a source session. Not a reply and not a title. */
+export interface ThreadActivityFact {
+  id: string;
+  native_type?: string;
+  text?: string;
+  /** Bounded payload. Absent when there is nothing further to open. */
+  payload?: string;
+  occurred_at?: string;
+}
+
+export interface ThreadActivityPage {
+  facts: ThreadActivityFact[];
+  /** Last saved event on this page. The next read starts after it. */
+  cursor?: { at: string; id: string };
+}
+
 export interface KernelPort {
   listExecutors(): Promise<ExecutorChoice[]>;
   /** Recent conversation titles. Empty when the directory cannot be read. */
   listRecentThreads(): Promise<Array<{ title: string }>>;
+  /**
+   * Saved events on one source session.
+   * Only `record_class === "activity"` is returned. This does not start a run.
+   */
+  listThreadActivities(threadId: string, after?: { at: string; id: string }): Promise<ThreadActivityPage>;
   startRun(input: StartRunInput): Promise<RunSnapshot>;
   getRun(runId: string): Promise<RunSnapshot>;
   listItems(runId: string, after: number): Promise<{ items: RunItemView[]; cursor: number }>;
@@ -202,6 +223,21 @@ export function createHttpKernel(options: {
       } catch {
         return [];
       }
+    },
+    listThreadActivities: async (threadId, after) => {
+      const params = new URLSearchParams({ thread_id: threadId });
+      if (after?.at && after.id) {
+        params.set("since", after.at);
+        params.set("since_id", after.id);
+      }
+      const body = await call(
+        request,
+        origin,
+        options.personalKey,
+        "GET",
+        `/v1/me/inbox?${params.toString()}`,
+      );
+      return readThreadActivityPage(body);
     },
     startRun: async (input) => {
       const body = await call(request, origin, options.personalKey, "POST", "/v1/me/runs", {
@@ -432,6 +468,61 @@ function receiptStatus(value: unknown): AnswerReceipt["status"] {
 function inputReceiptStatus(value: unknown): InputReceipt["status"] {
   const status = asRecord(value).status;
   return status === "delivered" || status === "rejected" ? status : "checking";
+}
+
+const ACTIVITY_PAYLOAD_LIMIT = 400;
+
+/** One line for an activity fact. The text is a label, not an answer. */
+export function activityFactLabel(fact: { native_type?: string; text?: string }): string {
+  const text = fact.text?.replace(/\s+/g, " ").trim() ?? "";
+  const native = fact.native_type?.trim() ?? "";
+  if (native && text && native !== text) return `${native} · ${text}`;
+  if (text) return text;
+  return native || "activity";
+}
+
+/** Keep activity facts from a saved inbox page. Other record classes stay out. */
+export function readThreadActivityPage(body: unknown): ThreadActivityPage {
+  const rows = Array.isArray(body) ? body : [];
+  const facts: ThreadActivityFact[] = [];
+  let cursor: { at: string; id: string } | undefined;
+  for (const row of rows) {
+    const record = asRecord(row);
+    const event = asRecord(record.event);
+    const id = stringField(event.id);
+    const ingestedAt = stringField(event.ingested_at);
+    if (id && ingestedAt && (!cursor || ingestedAt > cursor.at || (ingestedAt === cursor.at && id > cursor.id))) {
+      cursor = { at: ingestedAt, id };
+    }
+    if (record.record_class !== "activity" || !id) continue;
+    const nativeType = stringField(record.native_type);
+    const text = typeof record.body_text === "string" ? record.body_text : "";
+    const fact = {
+      ...(nativeType ? { native_type: nativeType } : {}),
+      ...(text.trim() ? { text } : {}),
+    };
+    const payload = limitedActivityPayload(asRecord(event.attrs).payload, activityFactLabel(fact));
+    const occurredAt = stringField(event.occurred_at);
+    facts.push({
+      id,
+      ...fact,
+      ...(payload ? { payload } : {}),
+      ...(occurredAt && Number.isFinite(Date.parse(occurredAt)) ? { occurred_at: occurredAt } : {}),
+    });
+  }
+  return { facts, ...(cursor ? { cursor } : {}) };
+}
+
+function limitedActivityPayload(payload: unknown, label: string): string | undefined {
+  if (payload === undefined || payload === null) return undefined;
+  let encoded: string;
+  try {
+    encoded = typeof payload === "string" ? payload : JSON.stringify(payload);
+  } catch {
+    return undefined;
+  }
+  if (!encoded || encoded === "{}" || encoded === label) return undefined;
+  return encoded.length > ACTIVITY_PAYLOAD_LIMIT ? `${encoded.slice(0, ACTIVITY_PAYLOAD_LIMIT)}…` : encoded;
 }
 
 function stringField(value: unknown): string {

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
-import { KernelRequestError, resultItemSummary, sourceClaim, sourceOutputUnresolved, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput } from "./kernel";
+import { activityFactLabel, KernelRequestError, resultItemSummary, sourceClaim, sourceOutputUnresolved, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput, type ThreadActivityFact } from "./kernel";
 import { MemoryFiles } from "./memory";
 import { dropStoredOutgoing, readOutgoing, rememberOutgoing } from "./outbox";
 import { chatEnvelope, composeInstruction, parseAgentText, parseLegacyAgentText, parseRecentConversationContext, recentConversationContext, type AgentAction } from "./protocol";
@@ -437,8 +437,66 @@ export class PersonalAgent {
       }
     }
     await this.recoverFrontRuns();
+    await this.projectSourceActivities();
     await this.continueProtocolAnswers();
     await this.pump();
+  }
+
+  /**
+   * Activity facts already saved on a run's source session.
+   * They stay expandable rows. They are not replies, titles, or a new run.
+   */
+  private async projectSourceActivities(): Promise<void> {
+    const threads = new Set<string>();
+    for (const run of this.store.runs()) {
+      const threadId = run.source_thread_id?.trim();
+      if (run.role === "front" && threadId) threads.add(threadId);
+    }
+    for (const threadId of threads) {
+      let page;
+      try {
+        page = await this.step(() => this.kernel.listThreadActivities(threadId, this.activityCursor(threadId)));
+      } catch {
+        continue;
+      }
+      for (const fact of page.facts) this.showActivityFact(fact);
+      if (page.cursor) this.store.setMeta(`activity_cursor:${threadId}`, JSON.stringify(page.cursor));
+    }
+  }
+
+  private activityCursor(threadId: string): { at: string; id: string } | undefined {
+    const raw = this.store.meta(`activity_cursor:${threadId}`);
+    if (!raw) return undefined;
+    try {
+      const parsed = JSON.parse(raw) as { at?: unknown; id?: unknown };
+      if (typeof parsed.at === "string" && parsed.at && typeof parsed.id === "string" && parsed.id) {
+        return { at: parsed.at, id: parsed.id };
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  }
+
+  private showActivityFact(fact: ThreadActivityFact): void {
+    if (!fact.id || this.store.bubble(`b-act-${fact.id}`)) return;
+    const label = activityFactLabel(fact);
+    if (label === "activity" && !fact.payload) return;
+    this.store.insertBubble({
+      id: `b-act-${fact.id}`,
+      role: "system",
+      kind: "activity",
+      body: label,
+      client_id: null,
+      task_id: null,
+      turn_state: "done",
+      note: fact.payload ?? null,
+      client_request_id: null,
+      steer_run_id: null,
+      start_request: null,
+      seq: null,
+      created_at: fact.occurred_at ?? this.stamp(),
+    });
   }
 
   /** First open: one introduction and three suggestions, without calling a model. */

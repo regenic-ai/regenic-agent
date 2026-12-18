@@ -195,6 +195,9 @@ export function agentPageHtml(): string {
     .activity.failed { color: var(--orange); }
     .activity-meta { color: var(--subtle); font-size: 12px; }
     .activity-meta::before { content: "·"; margin-right: 9px; }
+    .activity-fact { margin: 0; color: var(--muted); font-size: 12px; line-height: 18px; }
+    .activity-fact summary { cursor: pointer; }
+    .activity-fact pre { margin: 6px 0 0; max-height: 160px; overflow: auto; white-space: pre-wrap; word-break: break-word; color: var(--subtle); font: 12px/18px ui-monospace, monospace; }
     .bubble.card.unresolved { box-shadow: var(--shadow-inline), inset 3px 0 0 var(--orange); }
     .bubble.card.settled { background: transparent; box-shadow: inset 0 0 0 1px var(--line-8); color: var(--muted); }
     .card-title { display: block; margin-bottom: 2px; color: var(--text); font-size: 14px; font-weight: 600; }
@@ -776,6 +779,11 @@ export function agentPageHtml(): string {
       }
     }
     function renderBubble(bubble, cards, activities) {
+      if (bubble.kind === "activity") {
+        return bubble.note
+          ? '<div class="activity-fact"><details><summary>' + escapeText(bubble.body) + '</summary><pre>' + escapeText(bubble.note) + '</pre></details></div>'
+          : '<div class="activity-fact">' + escapeText(bubble.body) + '</div>';
+      }
       const card = cards.find((item) => item.bubble_id === bubble.id);
       // Older welcome messages may contain a stale executor warning; the live banner owns this state.
       const body = card && card.type === "starter"

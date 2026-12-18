@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 export interface BubbleRecord {
   id: string;
   role: "user" | "agent" | "system";
-  kind: "text" | "card" | "handover" | "memory";
+  kind: "text" | "card" | "handover" | "memory" | "activity";
   body: string;
   client_id: string | null;
   task_id: string | null;

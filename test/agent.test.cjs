@@ -770,6 +770,85 @@ describe("personal agent", () => {
     restarted.close();
   });
 
+  it("projects saved activity facts from the source session without answering", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.postMessage("查一下", "activity-facts");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.pushItem(runId, { seq: 1, kind: "source", body: { thread_id: "sess-act", output: "unresolved" } });
+    kernel.pushThreadEvent("sess-act", {
+      record_class: "activity",
+      native_type: "tool/call",
+      body_text: "Read",
+      title: "不该当标题",
+      event: {
+        id: "evt-tool",
+        ingested_at: "2026-12-18T02:01:00.000Z",
+        occurred_at: "2026-12-18T02:01:00.000Z",
+        attrs: { payload: { path: "a.ts" } },
+      },
+    });
+    kernel.pushThreadEvent("sess-act", {
+      record_class: "activity",
+      native_type: "message/delta",
+      body_text: "SAY\n这不是回答",
+      event: {
+        id: "evt-delta",
+        ingested_at: "2026-12-18T02:02:00.000Z",
+        occurred_at: "2026-12-18T02:02:00.000Z",
+        attrs: { payload: { text: "delta" } },
+      },
+    });
+    kernel.pushThreadEvent("sess-act", {
+      record_class: "utterance",
+      title: "会话标题",
+      body_text: "真正的句子",
+      event: { id: "evt-msg", ingested_at: "2026-12-18T02:00:00.000Z", occurred_at: "2026-12-18T02:00:00.000Z" },
+    });
+    kernel.pushThreadEvent("sess-act", {
+      record_class: "activity",
+      event: { id: "evt-empty", ingested_at: "2026-12-18T02:03:00.000Z", occurred_at: "2026-12-18T02:03:00.000Z" },
+    });
+    await agent.poll();
+    const rows = agent.snapshot().bubbles.filter((bubble) => bubble.kind === "activity");
+    assert.deepEqual(rows.map((bubble) => bubble.body), ["tool/call · Read", "message/delta · SAY 这不是回答"]);
+    assert.equal(rows.every((bubble) => bubble.role === "system"), true);
+    assert.equal(rows[0].note, JSON.stringify({ path: "a.ts" }));
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.role === "agent" && bubble.body.includes("这不是回答")), false);
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("真正的句子")), false);
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("会话标题") || bubble.body.includes("不该当标题")), false);
+    assert.equal(kernel.starts.length, 1);
+    assert.equal(kernel.activityReads[0].after, null);
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.kind === "activity").length, 2);
+    assert.deepEqual(kernel.activityReads.at(-1).after, { at: "2026-12-18T02:03:00.000Z", id: "evt-empty" });
+    kernel.complete(runId, "SAY\n真正回答");
+    await agent.poll();
+    await agent.postMessage("下一句", "activity-next");
+    const context = JSON.stringify(kernel.starts[1].context);
+    assert.equal(context.includes("tool/call"), false);
+    assert.equal(context.includes("这不是回答"), false);
+    assert.equal(context.includes("真正回答"), true);
+    assert.equal(kernel.starts.length, 2);
+    agent.close();
+    const restarted = new PersonalAgent({ dataDir, kernel });
+    await restarted.start();
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.kind === "activity").length, 2);
+    assert.equal(kernel.starts.length, 2);
+    kernel.activityError = new KernelRequestError(502, "unavailable", "连接中断");
+    kernel.pushThreadEvent("sess-act", {
+      record_class: "activity",
+      native_type: "plan",
+      body_text: "下一步",
+      event: { id: "evt-plan", ingested_at: "2026-12-18T02:04:00.000Z", occurred_at: "2026-12-18T02:04:00.000Z" },
+    });
+    await restarted.poll();
+    assert.equal(restarted.snapshot().bubbles.some((bubble) => bubble.body.includes("下一步")), false);
+    await restarted.poll();
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body === "plan · 下一步").length, 1);
+    assert.equal(kernel.starts.length, 2);
+    restarted.close();
+  });
+
   it("keeps an unresolved empty result until the kernel names a session", async () => {
     const { agent, kernel } = await openAgent();
     try {
@@ -2893,6 +2972,9 @@ describe("kernel http client", () => {
     assert.match(html, /刚有更新/);
     assert.match(html, /activity\.updated_at/);
     assert.match(html, /item\.disabled = true/);
+    assert.match(html, /bubble\.kind === "activity"/);
+    assert.match(html, /class="activity-fact"/);
+    assert.match(html, /<details><summary>/);
   });
 
   it("posts recent conversation on the context field, not inside the task", async () => {
@@ -2932,6 +3014,78 @@ describe("kernel http client", () => {
       assert.equal(posted.task, "当前问题");
       assert.deepEqual(posted.context, context);
       assert.equal(posted.task.includes("上一句"), false);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("reads activity facts from a source session and ignores other records", async () => {
+    const { createServer } = require("node:http");
+    let url = "";
+    const server = createServer((request, response) => {
+      url = request.url;
+      response.end(JSON.stringify([
+        {
+          record_class: "utterance",
+          title: "会话标题",
+          body_text: "这是回答",
+          native_type: "assistant/message",
+          event: { id: "evt-msg", ingested_at: "2026-12-18T02:00:00.000Z", occurred_at: "2026-12-18T02:00:00.000Z" },
+        },
+        {
+          record_class: "activity",
+          title: "不该当标题",
+          native_type: "tool/call",
+          body_text: "Read",
+          event: {
+            id: "evt-tool",
+            ingested_at: "2026-12-18T02:01:00.000Z",
+            occurred_at: "2026-12-18T02:01:00.000Z",
+            attrs: { payload: { path: "a.ts" } },
+          },
+        },
+        {
+          record_class: "activity",
+          native_type: "message/delta",
+          body_text: "增量",
+          event: {
+            id: "evt-delta",
+            ingested_at: "2026-12-18T02:02:00.000Z",
+            occurred_at: "not a time",
+            attrs: { payload: { text: "x".repeat(500) } },
+          },
+        },
+        {
+          record_class: "status",
+          body_text: "回合结束",
+          event: { id: "evt-status", ingested_at: "2026-12-18T02:03:00.000Z" },
+        },
+      ]));
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const kernel = createHttpKernel({
+        origin: `http://127.0.0.1:${server.address().port}`,
+        personalKey: "key",
+      });
+      const page = await kernel.listThreadActivities("sess act", { at: "2026-12-18T01:00:00.000Z", id: "evt-0" });
+      assert.match(url, /\/v1\/me\/inbox\?/);
+      assert.match(url, /thread_id=sess(\+|%20)act/);
+      assert.match(url, /since=/);
+      assert.match(url, /since_id=evt-0/);
+      assert.deepEqual(page.facts.map((fact) => fact.id), ["evt-tool", "evt-delta"]);
+      assert.equal(page.facts[0].native_type, "tool/call");
+      assert.equal(page.facts[0].text, "Read");
+      assert.equal(page.facts[0].payload, JSON.stringify({ path: "a.ts" }));
+      assert.equal(page.facts[0].occurred_at, "2026-12-18T02:01:00.000Z");
+      assert.equal(JSON.stringify(page).includes("会话标题"), false);
+      assert.equal(JSON.stringify(page).includes("这是回答"), false);
+      assert.equal(JSON.stringify(page).includes("不该当标题"), false);
+      assert.equal(JSON.stringify(page).includes("回合结束"), false);
+      assert.equal(page.facts[1].payload.length, 401);
+      assert.equal(page.facts[1].payload.endsWith("…"), true);
+      assert.equal(page.facts[1].occurred_at, undefined);
+      assert.deepEqual(page.cursor, { at: "2026-12-18T02:03:00.000Z", id: "evt-status" });
     } finally {
       server.close();
     }
@@ -3077,10 +3231,34 @@ class FakeKernel {
     this.sequence = 0;
     this.holds = {};
     this.threads = [];
+    this.activityLog = [];
+    this.activityReads = [];
+    this.activityError = null;
   }
 
   async listRecentThreads() {
     return this.threads;
+  }
+
+  pushThreadEvent(threadId, row) {
+    this.activityLog.push({ thread_id: threadId, ...row });
+  }
+
+  async listThreadActivities(threadId, after) {
+    this.activityReads.push({ threadId, after: after ?? null });
+    if (this.activityError) {
+      const error = this.activityError;
+      this.activityError = null;
+      throw error;
+    }
+    const { readThreadActivityPage } = require("../dist/kernel");
+    const rows = this.activityLog.filter((row) => row.thread_id === threadId).filter((row) => {
+      if (!after) return true;
+      const at = row.event && row.event.ingested_at;
+      const id = row.event && row.event.id;
+      return at > after.at || (at === after.at && id > after.id);
+    });
+    return readThreadActivityPage(rows);
   }
 
   async gate(name) {
