@@ -96,7 +96,14 @@ export class PersonalAgent {
     await this.poll();
   }
 
-  /** Old completed runs may have been sealed before an empty result was visible. */
+  /**
+   * Interim notice for a sealed run that still has no kernel result.
+   * This is not recovered content. A later transcript is not a result.
+   * Follow-ups, which depend on the core and DSH contracts:
+   * a verified source-to-run mapping is projected once and never starts another run;
+   * independently triggered scheduled runs need their own persisted delivery
+   * subscription before offline recovery can show them here.
+   */
   private recoverEmptyResultNotices(): void {
     for (const run of this.store.runs()) {
       if (run.role !== "front" || run.status !== "completed" || !run.applied || run.summary?.trim() || !run.bubble_id) continue;
@@ -379,7 +386,18 @@ export class PersonalAgent {
       });
     }
     for (const run of this.store.runs()) {
-      if (TERMINAL.has(run.status) && run.applied) continue;
+      // A finished run with a result stays sealed. An empty one may still receive
+      // the kernel's own later result; that projection does not start a new run.
+      if (TERMINAL.has(run.status) && run.applied) {
+        if (this.pendingEmptyNotice(run)) {
+          try {
+            await this.reconcileSealedEmpty(run);
+          } catch (error) {
+            this.noteApplyWait(run, error);
+          }
+        }
+        continue;
+      }
       try {
         await this.observe(await this.step(() => this.kernel.getRun(run.run_id)));
       } catch (error) {
@@ -650,6 +668,43 @@ export class PersonalAgent {
       return;
     }
     this.store.updateBubble(bubbleId, { turn_state: "held", note: CHECKING_NOTE });
+  }
+
+  private pendingEmptyNotice(run: RunRecord): boolean {
+    return run.role === "front"
+      && run.status === "completed"
+      && run.applied === 1
+      && this.store.bubble(`b-${run.run_id}-empty`) !== null;
+  }
+
+  /**
+   * Project a result the kernel attached to this sealed run. Transcript text
+   * is not that result, and this never calls startRun.
+   */
+  private async reconcileSealedEmpty(run: RunRecord): Promise<void> {
+    let snapshot: RunSnapshot;
+    try {
+      snapshot = await this.step(() => this.kernel.getRun(run.run_id));
+    } catch (error) {
+      if (error instanceof KernelRequestError && error.httpStatus === 404) return;
+      throw error;
+    }
+    if (snapshot.status !== "completed") return;
+    const before = run.summary ?? "";
+    const caughtUp = await this.pullItems(run);
+    const latest = this.store.runs().find((item) => item.run_id === run.run_id) ?? run;
+    const summary = snapshot.summary?.trim() ? snapshot.summary : latest.summary ?? "";
+    if (!summary.trim()) return;
+    if (!snapshot.summary?.trim() && !caughtUp) return;
+    const cursor = before.trim() ? latest.apply_cursor : 0;
+    if (latest.summary !== summary || latest.apply_cursor !== cursor) {
+      this.store.updateRun(run.run_id, { summary, apply_cursor: cursor });
+    }
+    const refreshed = this.store.runs().find((item) => item.run_id === run.run_id) ?? latest;
+    await this.applyText(refreshed, summary);
+    const visible = parseAgentText(summary).some((action) =>
+      action.type === "say" || action.type === "ask" || action.type === "send" || action.type === "task");
+    if (visible) this.store.deleteBubble(`b-${run.run_id}-empty`);
   }
 
   /** A stopped task keeps the run record and drops every late product action. */

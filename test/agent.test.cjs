@@ -347,6 +347,46 @@ describe("personal agent", () => {
     assert.equal(kernel.starts.length, 1);
   });
 
+  it("projects a later kernel result for a sealed run once and does not rerun it", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.postMessage("帮我看看", "late-result");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.complete(runId, "");
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body.includes("没有收到可显示的结果")).length, 1);
+    kernel.pushItem(runId, { seq: 1, kind: "transcript", body: { text: "不能当成结果的正文" } });
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("不能当成结果的正文")), false);
+    assert.equal(kernel.starts.length, 1);
+    kernel.runs.get(runId).summary = "SAY\n补回的回答";
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body === "补回的回答").length, 1);
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("没有收到可显示的结果")), false);
+    assert.equal(kernel.starts.length, 1);
+    agent.close();
+    const restarted = new PersonalAgent({ dataDir, kernel });
+    await restarted.start();
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body === "补回的回答").length, 1);
+    assert.equal(kernel.starts.length, 1);
+    restarted.close();
+  });
+
+  it("does not start a new run when a finished task is opened again", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.postMessage("汇总一下", "sched");
+    kernel.complete(kernel.starts[0].returned.run_id, "TASK 汇总发票\n读报销\nSAY\n我去汇总");
+    await agent.poll();
+    kernel.complete(kernel.starts[1].returned.run_id, "SAY\n合计 200");
+    await agent.poll();
+    const starts = kernel.starts.length;
+    agent.close();
+    const restarted = new PersonalAgent({ dataDir, kernel });
+    await restarted.start();
+    assert.equal(kernel.starts.length, starts);
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body.includes("合计 200")).length, 1);
+    restarted.close();
+  });
+
   it("shows executor progress on the task and leaves the chat bubble alone", async () => {
     const { agent, kernel } = await openAgent();
     try {

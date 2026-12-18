@@ -190,6 +190,10 @@ export class AgentStore {
     return this.one<BubbleRecord>(`SELECT * FROM bubbles WHERE id = ?`, id);
   }
 
+  deleteBubble(id: string): void {
+    this.db.prepare(`DELETE FROM bubbles WHERE id = ?`).run(id);
+  }
+
   insertBubble(row: BubbleRecord): void {
     this.db.prepare(`
       INSERT INTO bubbles (
