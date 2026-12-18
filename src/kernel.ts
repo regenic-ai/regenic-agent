@@ -81,6 +81,14 @@ export function resultItemSummary(item: RunItemView): string | undefined {
   return typeof summary === "string" && summary.trim() ? summary : undefined;
 }
 
+/**
+ * The kernel's own fact that this run's output is not proven yet.
+ * Transcript text and a result summary are not this fact.
+ */
+export function sourceOutputUnresolved(item: RunItemView): boolean {
+  return item.kind === "source" && item.body.output === "unresolved";
+}
+
 /** Session id carried on a source fact or a result. Transcript text is not a source. */
 export function sourceThreadId(item: RunItemView): string | undefined {
   if (item.kind === "source") return threadIdOf(item.body.thread_id);

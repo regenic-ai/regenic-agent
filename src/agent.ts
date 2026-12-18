@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
-import { KernelRequestError, resultItemSummary, sourceThreadId, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput } from "./kernel";
+import { KernelRequestError, resultItemSummary, sourceOutputUnresolved, sourceThreadId, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput } from "./kernel";
 import { MemoryFiles } from "./memory";
 import { dropStoredOutgoing, readOutgoing, rememberOutgoing } from "./outbox";
 import { chatEnvelope, composeInstruction, parseAgentText, parseLegacyAgentText, parseRecentConversationContext, recentConversationContext, type AgentAction } from "./protocol";
@@ -22,6 +22,7 @@ import {
 } from "./store";
 
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
+const RELEASED = new Set(["released", "left"]);
 const NEXT_TURN_NOTE = "这一轮结束后接着处理";
 const CHECKING_NOTE = "正在核对";
 const APPLY_WAIT_NOTE = "结果还没写完，正在重试";
@@ -42,7 +43,7 @@ export interface AgentSnapshot {
   executor_id: string | null;
   executors: ExecutorChoice[];
   bubbles: BubbleRecord[];
-  activities: Array<{ bubble_id: string; state: "pending" | "working" | "waiting" }>;
+  activities: Array<{ bubble_id: string; state: "pending" | "working" | "waiting" | "unresolved" }>;
   tasks: TaskRecord[];
   cards: Array<Omit<CardRecord, "payload"> & { payload: unknown }>;
   memory: { about: string; rules: string; log: string };
@@ -93,6 +94,7 @@ export class PersonalAgent {
   async start(): Promise<void> {
     this.recoverHiddenPlainReplies();
     this.recoverEmptyResultNotices();
+    this.recoverUnresolved();
     await this.poll();
   }
 
@@ -110,6 +112,15 @@ export class PersonalAgent {
     for (const run of this.store.runs()) {
       if (!this.pendingEmptyRun(run)) continue;
       this.showEmptyResult(run);
+    }
+  }
+
+  /** A source item already said output is unproven. Restart shows that card again, once. */
+  private recoverUnresolved(): void {
+    for (const run of this.store.runs()) {
+      if (run.output_state !== "unresolved" && !RELEASED.has(run.output_state ?? "")) continue;
+      if (run.summary?.trim()) continue;
+      this.showUnresolved(run);
     }
   }
 
@@ -337,7 +348,12 @@ export class PersonalAgent {
       if (run.role !== "front" || !run.bubble_id || TERMINAL.has(run.status)) return [];
       const waiting = cards.some((card) =>
         card.run_id === run.run_id && card.type === "question" && card.status === "open");
-      return [{ bubble_id: run.bubble_id, state: waiting ? "waiting" : run.activity_seen ? "working" : "pending" }];
+      const state = waiting
+        ? "waiting"
+        : run.output_state === "unresolved"
+          ? "unresolved"
+          : run.activity_seen ? "working" : "pending";
+      return [{ bubble_id: run.bubble_id, state }];
     });
     return {
       executor_id: this.store.meta("executor_id"),
@@ -476,7 +492,8 @@ export class PersonalAgent {
 
   private async pump(): Promise<void> {
     this.noteSequenceWait();
-    const active = this.store.runs().find((run) => run.role === "front" && !TERMINAL.has(run.status));
+    const active = this.store.runs().find((run) =>
+      run.role === "front" && !TERMINAL.has(run.status) && !RELEASED.has(run.output_state ?? ""));
     if (active) {
       await this.steerOrQueue(active);
       return;
@@ -508,7 +525,7 @@ export class PersonalAgent {
   private chainPending(chainId: string | null): boolean {
     if (!chainId) return false;
     return this.store.runs().some((run) =>
-      run.chain_id === chainId && TERMINAL.has(run.status) && !run.applied);
+      run.chain_id === chainId && TERMINAL.has(run.status) && !run.applied && !RELEASED.has(run.output_state ?? ""));
   }
 
   private commitFrontRun(bubbleId: string, run: RunSnapshot): void {
@@ -703,7 +720,51 @@ export class PersonalAgent {
     await this.applyText(refreshed, summary);
     const visible = parseAgentText(summary).some((action) =>
       action.type === "say" || action.type === "ask" || action.type === "send" || action.type === "task");
-    if (visible) this.clearEmptyResult(run.run_id);
+    if (visible) {
+      this.clearEmptyResult(run.run_id);
+      this.clearUnresolved(run.run_id);
+    }
+  }
+
+  /**
+   * The kernel kept this run open because output is not proven.
+   * Continue and leave stop that hold without starting the same task again.
+   */
+  async releaseUnresolved(cardId: string): Promise<void> {
+    await this.settleUnresolved(cardId, "released");
+  }
+
+  async leaveUnresolved(cardId: string): Promise<void> {
+    await this.settleUnresolved(cardId, "left");
+  }
+
+  private async settleUnresolved(cardId: string, choice: "released" | "left"): Promise<void> {
+    const run = this.openUnresolvedRun(cardId);
+    if (!run || this.stopping.has(run.run_id)) return;
+    this.stopping.add(run.run_id);
+    try {
+      const stopped = await this.step(() => this.kernel.stopRun(run.run_id));
+      if (!TERMINAL.has(stopped.status)) return;
+      const outputState = choice === "left" ? "left" : "released";
+      this.store.updateRun(run.run_id, {
+        status: stopped.status,
+        output_state: outputState,
+      });
+      if (run.bubble_id) this.store.setTurn(run.bubble_id, "done");
+      this.showUnresolved({ ...run, status: stopped.status, output_state: outputState });
+    } finally {
+      this.stopping.delete(run.run_id);
+    }
+  }
+
+  private openUnresolvedRun(cardId: string): RunRecord | null {
+    const card = this.store.card(cardId);
+    if (!card || card.type !== "source" || !card.run_id) return null;
+    const payload = JSON.parse(card.payload) as { output?: unknown };
+    if (payload.output !== "unresolved") return null;
+    const run = this.store.runs().find((item) => item.run_id === card.run_id);
+    if (!run || TERMINAL.has(run.status) || RELEASED.has(run.output_state ?? "")) return null;
+    return run;
   }
 
   private pendingEmptyRun(run: RunRecord): boolean {
@@ -719,6 +780,7 @@ export class PersonalAgent {
       ? `之前的任务「${label}」已结束，但没有收到可显示的结果。原会话是 ${thread}。结果仍未恢复，不会重新执行。`
       : `之前的任务「${label}」已结束，但没有收到可显示的结果。运行 ${run.run_id} 还没有可打开的原会话。结果仍未恢复，不会重新执行。`;
     const bubbleId = `b-${run.run_id}-empty`;
+    this.clearUnresolved(run.run_id);
     const bubble = this.system("card", body, null, bubbleId);
     if (bubble.body !== body) this.store.updateBubble(bubble.id, { body });
     const cardId = `card-${run.run_id}-empty`;
@@ -744,6 +806,49 @@ export class PersonalAgent {
     this.store.deleteBubble(`b-${runId}-empty`);
   }
 
+  private showUnresolved(run: RunRecord): void {
+    const thread = run.source_thread_id?.trim() || "";
+    const body = run.output_state === "left"
+      ? (thread
+        ? `已退出。原会话是 ${thread}。不会重新执行。`
+        : `已退出。运行 ${run.run_id} 没有可打开的原会话。不会重新执行。`)
+      : run.output_state === "released"
+        ? (thread
+          ? `结果仍未确认，已先继续。原会话是 ${thread}。不会重新执行。`
+          : `结果仍未确认，已先继续。运行 ${run.run_id} 没有可打开的原会话。不会重新执行。`)
+        : (thread
+          ? `结果尚未确认。原会话是 ${thread}。不会重新执行。`
+          : `结果尚未确认。运行 ${run.run_id} 还没有可打开的原会话。不会重新执行。`);
+    const bubbleId = `b-${run.run_id}-unresolved`;
+    const bubble = this.system("card", body, null, bubbleId);
+    if (bubble.body !== body) this.store.updateBubble(bubble.id, { body });
+    const cardId = `card-${run.run_id}-unresolved`;
+    const payload = JSON.stringify({
+      thread_id: thread || null,
+      run_id: run.run_id,
+      output: run.output_state === "left" || run.output_state === "released" ? run.output_state : "unresolved",
+    });
+    if (!this.store.card(cardId)) {
+      this.store.insertCard({
+        id: cardId,
+        bubble_id: bubble.id,
+        type: "source",
+        status: "open",
+        run_id: run.run_id,
+        question_id: null,
+        client_request_id: null,
+        payload,
+      });
+      return;
+    }
+    this.store.updateCard(cardId, { payload });
+  }
+
+  private clearUnresolved(runId: string): void {
+    this.store.deleteCard(`card-${runId}-unresolved`);
+    this.store.deleteBubble(`b-${runId}-unresolved`);
+  }
+
   private rememberSource(runId: string, threadId: string | undefined): void {
     const thread = threadId?.trim();
     if (!thread) return;
@@ -759,9 +864,30 @@ export class PersonalAgent {
     return task?.status === "stopped" || task?.status === "stopping";
   }
 
+  /** A user already continued or left. A later verified result can still be shown once. */
+  private async projectReleased(run: RunRecord): Promise<void> {
+    if (run.applied) return;
+    const caughtUp = await this.pullItems(run);
+    const latest = this.store.runs().find((item) => item.run_id === run.run_id) ?? run;
+    const summary = latest.summary?.trim() ? latest.summary : "";
+    if (!summary || !caughtUp) return;
+    await this.applyText(latest, summary);
+    if (parseAgentText(summary).some((action) =>
+      action.type === "say" || action.type === "ask" || action.type === "send" || action.type === "task")) {
+      this.clearUnresolved(run.run_id);
+    }
+    this.store.updateRun(run.run_id, { applied: 1 });
+    const finished = this.store.runs().find((item) => item.run_id === run.run_id) ?? latest;
+    this.finishRun(finished);
+  }
+
   private async observe(snapshot: RunSnapshot): Promise<void> {
     const local = this.store.runs().find((run) => run.run_id === snapshot.run_id);
     if (!local) return;
+    if (RELEASED.has(local.output_state ?? "")) {
+      await this.projectReleased(local);
+      return;
+    }
     this.store.updateRun(local.run_id, {
       status: snapshot.status,
       summary: snapshot.summary?.trim() ? snapshot.summary : local.summary,
@@ -769,6 +895,10 @@ export class PersonalAgent {
     const caughtUp = await this.pullItems(local);
     const stopped = this.taskStopped(local);
     if (!stopped) this.syncQuestions(local, snapshot.questions);
+    const held = this.store.runs().find((run) => run.run_id === local.run_id);
+    if (held?.output_state === "unresolved" && !TERMINAL.has(held.status) && held.role === "front") {
+      this.showUnresolved(held);
+    }
     if (!TERMINAL.has(snapshot.status) || local.applied) return;
     if (!caughtUp) {
       if (local.bubble_id) this.store.updateBubble(local.bubble_id, { note: "正在同步运行结果" });
@@ -782,6 +912,10 @@ export class PersonalAgent {
       this.showEmptyResult(this.store.runs().find((run) => run.run_id === local.run_id) ?? current);
     }
     if (!stopped) await this.applyText(local, summary);
+    if (parseAgentText(summary).some((action) =>
+      action.type === "say" || action.type === "ask" || action.type === "send" || action.type === "task")) {
+      this.clearUnresolved(local.run_id);
+    }
     const finished = this.store.runs().find((run) => run.run_id === local.run_id) ?? local;
     this.finishRun(finished);
     this.store.updateRun(local.run_id, { applied: 1, status: snapshot.status });
@@ -1023,6 +1157,7 @@ export class PersonalAgent {
       activity_seen: 0,
       summary: snapshot.summary ?? null,
       source_thread_id: snapshot.source_thread_id ?? null,
+      output_state: null,
       items_cursor: 0,
     });
   }
@@ -1033,17 +1168,24 @@ export class PersonalAgent {
     const summary = [...page.items].reverse().map(resultItemSummary).find((item) => item);
     const source = page.items.map(sourceThreadId).find((item) => item);
     const observed = page.items.some(transcriptShowsWork);
-    if (page.cursor !== run.items_cursor || (observed && !run.activity_seen) || (summary && !run.summary?.trim()) || (source && source !== run.source_thread_id)) {
+    const stored = this.store.runs().find((item) => item.run_id === run.run_id) ?? run;
+    const unresolved = page.items.some(sourceOutputUnresolved)
+      && !summary
+      && !stored.summary?.trim()
+      && !RELEASED.has(stored.output_state ?? "");
+    if (page.cursor !== run.items_cursor || (observed && !run.activity_seen) || (summary && !run.summary?.trim()) || (source && source !== run.source_thread_id) || unresolved) {
       this.store.updateRun(run.run_id, {
         items_cursor: page.cursor,
         ...(summary && !run.summary?.trim() ? { summary } : {}),
         ...(source && source !== run.source_thread_id ? { source_thread_id: source } : {}),
         ...(observed ? { activity_seen: 1 } : {}),
+        ...(unresolved ? { output_state: "unresolved" } : {}),
       });
       run.items_cursor = page.cursor;
       if (observed) run.activity_seen = 1;
       if (summary && !run.summary?.trim()) run.summary = summary;
       if (source && source !== run.source_thread_id) run.source_thread_id = source;
+      if (unresolved) run.output_state = "unresolved";
     }
     const task = run.task_id ? this.store.tasks().find((item) => item.id === run.task_id) : undefined;
     if (task && task.status === "running") {

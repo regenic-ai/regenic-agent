@@ -190,7 +190,7 @@ export function agentPageHtml(): string {
     .bubble.user .note { color: #ffffffd0; opacity: 1; }
     .activity { display: flex; align-items: center; gap: 9px; color: var(--muted); font-size: 13px; }
     .activity-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; animation: activity-pulse 1.4s ease-in-out infinite; }
-    .activity.waiting .activity-dot { animation: none; }
+    .activity.waiting .activity-dot, .activity.unresolved .activity-dot { animation: none; }
     @keyframes activity-pulse { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
     @media (prefers-reduced-motion: reduce) { .activity-dot { animation: none; } }
     .bubble.agent, .bubble.system, .bubble.card.is-starter {
@@ -764,10 +764,24 @@ export function agentPageHtml(): string {
       const client = bubble.client_id ? ' data-client="' + escapeAttr(bubble.client_id) + '"' : "";
       if (!card) {
         const activity = activities.find((item) => item.bubble_id === bubble.id);
-        const state = activity && activity.state === "waiting" ? "waiting" : activity && activity.state === "working" ? "working" : "pending";
+        const state = activity && activity.state === "waiting"
+          ? "waiting"
+          : activity && activity.state === "working"
+            ? "working"
+            : activity && activity.state === "unresolved"
+              ? "unresolved"
+              : "pending";
         const starting = bubble.turn_state === "pending" && bubble.start_request && !bubble.note;
         const showActivity = bubble.role === "user" && (bubble.turn_state === "running" || starting);
-        const label = starting ? "正在启动" : state === "waiting" ? "等待你的回答" : state === "working" ? "执行器正在运行" : "等待执行器响应";
+        const label = starting
+          ? "正在启动"
+          : state === "waiting"
+            ? "等待你的回答"
+            : state === "unresolved"
+              ? "结果尚未确认"
+              : state === "working"
+                ? "执行器正在运行"
+                : "等待执行器响应";
         const indicator = showActivity
           ? '<div class="bubble agent"><div class="activity ' + state + '" role="status"><span class="activity-dot" aria-hidden="true"></span>' + label + '</div></div>'
           : "";
@@ -790,9 +804,13 @@ export function agentPageHtml(): string {
         ).join(" ");
       }
       if (card.type === "source") {
-        return card.payload && card.payload.thread_id
+        const openThread = card.payload && card.payload.thread_id
           ? '<button class="quiet" data-act="thread" type="button">打开原会话</button>'
           : "";
+        const choice = card.payload && card.payload.output === "unresolved" && card.status === "open"
+          ? (openThread ? " " : "") + '<button data-act="release" type="button">继续</button> <button class="quiet" data-act="leave" type="button">退出</button>'
+          : "";
+        return openThread + choice;
       }
       const notice = card.payload && card.payload.notice
         ? '<div class="note">' + escapeText(card.payload.notice) + "</div>"
