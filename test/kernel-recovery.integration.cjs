@@ -129,7 +129,11 @@ describe("sealed DSH answer through the real kernel", { skip: harness ? false : 
       const sessionId = prompt.payload?.args?.request?.sessionId;
       assert.equal(typeof sessionId, "string");
       dsh.push(sessionId, turn("turn/start", 10, { turn: 1 }));
-      dsh.push(sessionId, turn("tool/call", 11, { name: "Read", args: { path: "a.ts" } }));
+      dsh.push(sessionId, turn("user/message", 11, {
+        content: [{ type: "text", text: "CASE-VISIBLE 看一下" }],
+        source: { kind: "user", rpcId: "echo-rpc" },
+      }));
+      dsh.push(sessionId, turn("tool/call", 14, { name: "Read", args: { path: "a.ts" } }));
       dsh.push(sessionId, turn("assistant/message", 12, {
         turn: 1,
         message: { content: [{ type: "text", text: "可见回答" }] },
@@ -147,8 +151,21 @@ describe("sealed DSH answer through the real kernel", { skip: harness ? false : 
       assert.equal(answer[0].kind, "source");
       assert.equal(answer[0].role, "system");
       assert.equal(answer[0].note, "来源会话，未归属到某一轮");
+      assert.equal(snapshot.bubbles.filter((item) => item.role !== "user" && item.body.includes("CASE-VISIBLE 看一下")).length, 0);
       assert.equal(snapshot.bubbles.some((item) => item.kind === "source" && item.body.includes("用下面的行首回复")), false);
       assert.equal(snapshot.bubbles.some((item) => item.body === "Still working."), false);
+      assert.equal(dsh.prompts.length, 1);
+      dsh.push(sessionId, turn("assistant/message", 15, {
+        turn: 2,
+        message: { content: [{ type: "text", text: "后到的回答" }] },
+      }));
+      ageRuns(database);
+      await waitForInbox(origin, "后到的回答");
+      await waitForAgent(agent, () => {
+        const late = agent.snapshot().bubbles.filter((item) => item.kind === "source" && item.body === "后到的回答");
+        return late.length === 1 ? true : undefined;
+      });
+      assert.equal(agent.snapshot().bubbles.filter((item) => item.kind === "source" && item.body === "可见回答").length, 1);
       assert.equal(dsh.prompts.length, 1);
       agent.close();
       closed = true;
@@ -160,6 +177,7 @@ describe("sealed DSH answer through the real kernel", { skip: harness ? false : 
       try {
         await restarted.start();
         assert.equal(restarted.snapshot().bubbles.filter((item) => item.kind === "source" && item.body === "可见回答").length, 1);
+        assert.equal(restarted.snapshot().bubbles.filter((item) => item.kind === "source" && item.body === "后到的回答").length, 1);
         assert.equal(dsh.prompts.length, 1);
       } finally {
         restarted.close();

@@ -164,6 +164,11 @@ export interface ThreadSourceMessage {
   /** Copied from the saved event. Absent when that event named none. */
   request_id?: string;
   occurred_at?: string;
+  /**
+   * Structured speaker copied from the event.
+   * Absent when the event did not say who sent it.
+   */
+  speaker?: "assistant" | "other";
 }
 
 export interface ThreadActivityPage {
@@ -540,12 +545,14 @@ export function readThreadActivityPage(body: unknown): ThreadActivityPage {
       continue;
     }
     const text = typeof record.body_text === "string" ? record.body_text.trim() : "";
-    if (visibleSourceMessage(record, text)) {
+    const speaker = messageSpeaker(record);
+    if (visibleSourceMessage(record, text, speaker)) {
       messages.push({
         id,
         text,
         ...(requestId ? { request_id: requestId } : {}),
         ...(occurred ? { occurred_at: occurred } : {}),
+        ...(speaker === "assistant" || speaker === "other" ? { speaker } : {}),
       });
     }
   }
@@ -557,18 +564,36 @@ function purposeOf(record: Record<string, unknown>): string {
 }
 
 /**
+ * Who the saved event says sent this line.
+ * A user or outbound line is the sender's own message, not an answer.
+ */
+function messageSpeaker(record: Record<string, unknown>): "user" | "assistant" | "other" | undefined {
+  const surface = asRecord(record.surface);
+  const kind = stringField(record.kind) || stringField(surface.kind);
+  const direction = stringField(record.direction) || stringField(surface.direction);
+  if (kind === "user" || direction === "outbound") return "user";
+  if (kind === "assistant") return "assistant";
+  if (kind === "system" || direction === "inbound") return "other";
+  return undefined;
+}
+
+/**
  * A user-visible message. `purpose: "message"` is explicit.
  * Older kernels store the assistant line as an utterance with no purpose.
  * A user line, a title, or a question is not this.
+ * The user's own outbound line is not projected again.
  */
-function visibleSourceMessage(record: Record<string, unknown>, text: string): boolean {
-  if (record.record_class !== "utterance" || !text) return false;
+function visibleSourceMessage(
+  record: Record<string, unknown>,
+  text: string,
+  speaker: "user" | "assistant" | "other" | undefined,
+): boolean {
+  if (record.record_class !== "utterance" || !text || speaker === "user") return false;
   const purpose = purposeOf(record);
   if (purpose === "question" || purpose === "status" || purpose === "tool" || purpose === "unknown") return false;
   if (purpose === "message") return true;
   if (purpose !== "") return false;
-  const kind = stringField(record.kind) || stringField(asRecord(record.surface).kind);
-  return kind === "assistant";
+  return speaker === "assistant";
 }
 
 function requestIdOf(record: Record<string, unknown>): string | undefined {

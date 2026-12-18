@@ -540,8 +540,8 @@ export class PersonalAgent {
   private showSourceMessage(threadId: string, message: ThreadSourceMessage, known: Set<string>): void {
     if (!message.id || !message.text.trim()) return;
     const id = `b-src-${message.id}`;
-    const associated = Boolean(message.request_id && known.has(message.request_id));
-    this.rememberFact(id, threadId, message.request_id, message.occurred_at);
+    const associated = message.speaker === "assistant" && Boolean(message.request_id && known.has(message.request_id));
+    this.rememberFact(id, threadId, message.request_id, message.occurred_at, message.speaker);
     const existing = this.store.bubble(id);
     const at = this.factAt(threadId, associated ? message.request_id : undefined, message.occurred_at, message.id)
       ?? existing?.created_at
@@ -607,8 +607,19 @@ export class PersonalAgent {
   }
 
   /** Remember which request a saved fact copied, so a later run item can attach it. */
-  private rememberFact(id: string, threadId: string, requestId: string | undefined, occurredAt: string | undefined): void {
-    const payload = JSON.stringify({ threadId, requestId: requestId ?? "", occurredAt: occurredAt ?? "" });
+  private rememberFact(
+    id: string,
+    threadId: string,
+    requestId: string | undefined,
+    occurredAt: string | undefined,
+    speaker?: string,
+  ): void {
+    const payload = JSON.stringify({
+      threadId,
+      requestId: requestId ?? "",
+      occurredAt: occurredAt ?? "",
+      speaker: speaker ?? "",
+    });
     if (this.store.meta(`fact_bind:${id}`) !== payload) this.store.setMeta(`fact_bind:${id}`, payload);
   }
 
@@ -626,15 +637,16 @@ export class PersonalAgent {
       if (!eventId) continue;
       const raw = this.store.meta(`fact_bind:${bubble.id}`);
       if (!raw) continue;
-      let bound: { threadId?: unknown; requestId?: unknown; occurredAt?: unknown };
+      let bound: { threadId?: unknown; requestId?: unknown; occurredAt?: unknown; speaker?: unknown };
       try {
-        bound = JSON.parse(raw) as { threadId?: unknown; requestId?: unknown; occurredAt?: unknown };
+        bound = JSON.parse(raw) as { threadId?: unknown; requestId?: unknown; occurredAt?: unknown; speaker?: unknown };
       } catch {
         continue;
       }
       const threadId = typeof bound.threadId === "string" ? bound.threadId : "";
       const requestId = typeof bound.requestId === "string" && bound.requestId ? bound.requestId : undefined;
       const occurredAt = typeof bound.occurredAt === "string" && bound.occurredAt ? bound.occurredAt : undefined;
+      const speaker = typeof bound.speaker === "string" ? bound.speaker : "";
       const owned = Boolean(requestId && known.has(requestId));
       const anchor = (owned && requestId ? this.bubbleForRequest(requestId) : null) ?? this.bubbleForThread(threadId);
       if (!anchor) continue;
@@ -646,7 +658,7 @@ export class PersonalAgent {
         if (bubble.body !== body || bubble.created_at !== at) this.store.updateBubble(bubble.id, { body, created_at: at });
         continue;
       }
-      if (!owned) continue;
+      if (speaker !== "assistant" || !owned) continue;
       if (bubble.kind !== "text" || bubble.role !== "agent" || bubble.note !== null || bubble.created_at !== at) {
         this.store.updateBubble(bubble.id, { kind: "text", role: "agent", note: null, created_at: at });
       }

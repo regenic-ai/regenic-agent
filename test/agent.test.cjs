@@ -880,10 +880,21 @@ describe("personal agent", () => {
     kernel.pushThreadEvent("sess-shared", {
       record_class: "utterance",
       purpose: "message",
+      kind: "assistant",
+      direction: "inbound",
       body_text: "TASK 再跑一次\n去做",
       title: "不该当标题",
       surface: { request_id: requestB },
       event: { id: "evt-owned-msg", ingested_at: "2026-12-18T03:03:00.000Z", occurred_at: "2026-12-18T03:03:00.000Z" },
+    });
+    kernel.pushThreadEvent("sess-shared", {
+      record_class: "utterance",
+      purpose: "message",
+      kind: "user",
+      direction: "outbound",
+      body_text: "第一件",
+      surface: { request_id: requestA },
+      event: { id: "evt-echo", ingested_at: "2026-12-18T03:03:30.000Z", occurred_at: "2026-12-18T03:03:30.000Z" },
     });
     kernel.pushThreadEvent("sess-shared", {
       record_class: "utterance",
@@ -903,6 +914,8 @@ describe("personal agent", () => {
     assert.equal(other.kind, "source");
     assert.equal(other.note, "来源会话，未归属到某一轮");
     assert.equal(other.body, "别人的句子");
+    assert.equal(snapshot.bubbles.some((bubble) => bubble.id === "b-src-evt-echo"), false);
+    assert.equal(snapshot.bubbles.filter((bubble) => bubble.body === "第一件" && bubble.role !== "user").length, 0);
     const order = snapshot.bubbles.map((bubble) => bubble.id);
     assert.ok(order.indexOf(first.id) < order.indexOf("b-act-evt-own"));
     assert.ok(order.indexOf("b-act-evt-own") < order.indexOf("b-act-evt-out"));
@@ -936,9 +949,20 @@ describe("personal agent", () => {
     kernel.pushThreadEvent("sess-vis", {
       record_class: "utterance",
       purpose: "message",
+      kind: "assistant",
+      direction: "inbound",
       request_id: "prompt-a",
       body_text: "已经核对过的回答",
       event: { id: "evt-answer", ingested_at: "2026-12-18T03:10:00.000Z", occurred_at: "2026-12-18T03:10:00.000Z" },
+    });
+    kernel.pushThreadEvent("sess-vis", {
+      record_class: "utterance",
+      purpose: "message",
+      kind: "user",
+      direction: "outbound",
+      request_id: "prompt-a",
+      body_text: "查一下",
+      event: { id: "evt-echo", ingested_at: "2026-12-18T03:10:30.000Z", occurred_at: "2026-12-18T03:10:30.000Z" },
     });
     kernel.pushThreadEvent("sess-vis", {
       record_class: "utterance",
@@ -958,6 +982,8 @@ describe("personal agent", () => {
     assert.equal(other.body, "别人的回答");
     assert.equal(snapshot.bubbles.find((bubble) => bubble.client_id === "verified-message").turn_state, "running");
     assert.equal(snapshot.bubbles.some((bubble) => bubble.body.includes("已经核对过的回答") && bubble.id !== "b-src-evt-answer"), false);
+    assert.equal(snapshot.bubbles.some((bubble) => bubble.id === "b-src-evt-echo"), false);
+    assert.equal(snapshot.bubbles.filter((bubble) => bubble.body === "查一下" && bubble.role !== "user").length, 0);
     assert.equal(kernel.starts.length, 1);
     agent.close();
   });
@@ -970,9 +996,18 @@ describe("personal agent", () => {
     kernel.pushThreadEvent("sess-late", {
       record_class: "utterance",
       purpose: "message",
+      kind: "assistant",
+      direction: "inbound",
       request_id: "prompt-late",
       body_text: "稍后对上的回答",
       event: { id: "evt-late", ingested_at: "2026-12-18T03:20:00.000Z", occurred_at: "2026-12-18T03:20:00.000Z" },
+    });
+    kernel.pushThreadEvent("sess-late", {
+      record_class: "utterance",
+      purpose: "message",
+      request_id: "prompt-late",
+      body_text: "没有说话人的句子",
+      event: { id: "evt-unsigned", ingested_at: "2026-12-18T03:20:30.000Z", occurred_at: "2026-12-18T03:20:30.000Z" },
     });
     await agent.poll();
     const first = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-late");
@@ -989,6 +1024,9 @@ describe("personal agent", () => {
     assert.equal(attached.role, "agent");
     assert.equal(attached.note, null);
     assert.equal(attached.body, "稍后对上的回答");
+    const unsigned = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-unsigned");
+    assert.equal(unsigned.kind, "source");
+    assert.equal(unsigned.note, "来源会话，未归属到某一轮");
     assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "late-bind").turn_state, "running");
     assert.equal(kernel.starts.length, 1);
     agent.close();
@@ -3197,6 +3235,15 @@ describe("kernel http client", () => {
         {
           record_class: "utterance",
           purpose: "message",
+          kind: "user",
+          direction: "outbound",
+          body_text: "用户请求原文",
+          surface: { request_id: "turn-b1" },
+          event: { id: "evt-echo", ingested_at: "2026-12-18T01:58:40.000Z" },
+        },
+        {
+          record_class: "utterance",
+          purpose: "message",
           title: "会话标题",
           body_text: "可见回答",
           surface: { request_id: "rpc-other" },
@@ -3260,6 +3307,7 @@ describe("kernel http client", () => {
           id: "evt-legacy",
           text: "旧内核回答",
           occurred_at: "2026-12-18T01:58:00.000Z",
+          speaker: "assistant",
         },
         {
           id: "evt-visible",
@@ -3269,6 +3317,7 @@ describe("kernel http client", () => {
         },
       ]);
       assert.equal(JSON.stringify(page).includes("用户自己的话"), false);
+      assert.equal(JSON.stringify(page).includes("用户请求原文"), false);
       assert.equal(page.facts[0].occurred_at, "2026-12-18T02:01:00.000Z");
       assert.equal(JSON.stringify(page).includes("会话标题"), false);
       assert.equal(JSON.stringify(page).includes("这是回答"), false);
