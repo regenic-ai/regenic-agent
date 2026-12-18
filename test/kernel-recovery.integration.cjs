@@ -1,0 +1,190 @@
+const assert = require("node:assert/strict");
+const { existsSync } = require("node:fs");
+const { mkdir } = require("node:fs/promises");
+const { join } = require("node:path");
+const { DatabaseSync } = require("node:sqlite");
+const { describe, it } = require("node:test");
+
+const repo = process.env.REGENIC_REPO;
+const harnessPath = repo ? join(repo, "apps/api/test/personal-api-harness.cjs") : "";
+const harness = harnessPath && existsSync(harnessPath) ? require(harnessPath) : null;
+const { PersonalAgent } = require("../dist/agent");
+const { createHttpKernel } = require("../dist/kernel");
+const { agentPageHtml } = require("../dist/page");
+
+describe("sealed DSH answer through the real kernel", { skip: harness ? false : "set REGENIC_REPO to a kernel checkout" }, () => {
+  it("shows a later turn answer once after restart and opens the kernel session", { timeout: 60_000 }, async () => {
+    const root = await harness.createRoot();
+    const dsh = await harness.startDshWebStub();
+    const database = join(root, "authority.db");
+    const { app, origin } = await harness.startPersonalApi(database, join(root, "blobs"), {
+      REGENIC_CONNECTOR_PULL_MS: "400",
+    });
+    const agentDir = join(root, "agent");
+    await mkdir(agentDir, { recursive: true });
+    const kernel = createHttpKernel({ origin, personalKey: harness.PERSONAL_API_KEY });
+    let closed = false;
+    const agent = new PersonalAgent({
+      dataDir: agentDir,
+      kernel,
+      now: () => new Date("2026-12-18T04:00:00.000Z"),
+    });
+    try {
+      const installed = await post(origin, "/v1/me/connectors", {
+        connector_type: "dsh-session",
+        config: { transport: "web", base_url: dsh.origin },
+      });
+      assert.equal(installed.status, 201, JSON.stringify(installed.body));
+      await agent.start();
+      await agent.postMessage("CASE-LATE 看一下结果", "late-1");
+      const prompt = await waitFor(dsh.prompts, (items) => items.find((item) => JSON.stringify(item).includes("CASE-LATE")));
+      const request = prompt.payload?.args?.request;
+      assert.equal(typeof request?.requestId, "string");
+      assert.equal(typeof request?.sessionId, "string");
+      const sessionId = request.sessionId;
+      const threadId = `dsh:${sessionId}`;
+      dsh.push(sessionId, turn("turn/start", 10, { turn: 1 }));
+      dsh.push(sessionId, turn("user/message", 11, {
+        content: [{ type: "text", text: "CASE-LATE 看一下结果" }],
+        source: { kind: "user", rpcId: request.requestId },
+      }));
+      dsh.push(sessionId, turn("turn/end", 12, { turn: 1, reason: { kind: "completed" } }));
+      ageRuns(database);
+      const runId = await waitForAgent(agent, () => readRunId(agentDir));
+      await waitForInbox(origin, `${sessionId}:12`);
+      await delay(4_000);
+      await agent.poll();
+      const before = await kernel.getRun(runId);
+      assert.equal(before.source_thread_id, threadId);
+      assert.notEqual(before.status, "completed");
+      assert.equal(agent.snapshot().bubbles.some((item) => item.body.includes("补回的回答")), false);
+      assert.equal(readSource(agentDir), threadId);
+      assert.match(agentPageHtml(), /data-act="thread"/);
+      assert.match(agentPageHtml(), /打开原会话/);
+      assert.equal(dsh.prompts.length, 1);
+      agent.close();
+      closed = true;
+
+      dsh.push(sessionId, turn("assistant/message", 13, {
+        turn: 1,
+        message: { content: [{ type: "text", text: "SAY\n补回的回答" }] },
+      }));
+      ageRuns(database);
+      const restarted = new PersonalAgent({
+        dataDir: agentDir,
+        kernel,
+        now: () => new Date("2026-12-18T04:05:00.000Z"),
+      });
+      try {
+        await restarted.start();
+        await waitForAgent(restarted, () => {
+          const bubbles = restarted.snapshot().bubbles;
+          return bubbles.some((item) => item.body.includes("补回的回答")) ? true : undefined;
+        });
+        const shown = restarted.snapshot().bubbles.filter((item) => item.body.includes("补回的回答"));
+        assert.equal(shown.length, 1);
+        assert.equal(restarted.snapshot().bubbles.some((item) => item.id.endsWith("-empty")), false);
+        assert.equal(dsh.prompts.length, 1);
+        await restarted.poll();
+        assert.equal(restarted.snapshot().bubbles.filter((item) => item.body.includes("补回的回答")).length, 1);
+        assert.equal(dsh.prompts.length, 1);
+      } finally {
+        restarted.close();
+      }
+    } catch (error) {
+      console.error(error);
+      throw error;
+    } finally {
+      if (!closed) agent.close();
+      await app.close();
+      await dsh.close();
+    }
+  });
+});
+
+function turn(type, seq, data) {
+  return { type, seq, time: Date.parse("2026-12-18T04:00:00.000Z") + seq, data };
+}
+
+function readRunId(agentDir) {
+  const db = new DatabaseSync(join(agentDir, "agent.db"));
+  try {
+    const row = db.prepare("SELECT run_id FROM runs WHERE role = 'front' ORDER BY rowid DESC LIMIT 1").get();
+    return row?.run_id;
+  } finally {
+    db.close();
+  }
+}
+
+function readSource(agentDir) {
+  const db = new DatabaseSync(join(agentDir, "agent.db"));
+  try {
+    const row = db.prepare("SELECT source_thread_id FROM runs WHERE role = 'front' ORDER BY rowid DESC LIMIT 1").get();
+    return row?.source_thread_id;
+  } finally {
+    db.close();
+  }
+}
+
+async function waitForInbox(origin, externalId) {
+  const started = Date.now();
+  while (Date.now() - started < 20_000) {
+    const response = await fetch(`${origin}/v1/me/inbox`, {
+      headers: { "x-regenic-personal-key": harness.PERSONAL_API_KEY },
+    });
+    const body = await response.json();
+    if (Array.isArray(body) && body.some((item) => item.event?.external_id === externalId)) return;
+    await delay(200);
+  }
+  throw new Error(`inbox never stored ${externalId}`);
+}
+
+function ageRuns(database) {
+  const old = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+  const db = new DatabaseSync(database);
+  try {
+    db.prepare("UPDATE work_runs SET created_at = ?").run(old);
+    db.prepare("UPDATE work_items SET created_at = ?").run(old);
+  } finally {
+    db.close();
+  }
+}
+
+async function waitFor(items, read) {
+  const started = Date.now();
+  while (Date.now() - started < 20_000) {
+    const found = read(items);
+    if (found) return found;
+    await delay(100);
+  }
+  throw new Error("timed out waiting for the DSH prompt");
+}
+
+async function waitForAgent(agent, read) {
+  const started = Date.now();
+  while (Date.now() - started < 25_000) {
+    await agent.poll();
+    const found = read();
+    if (found) return found;
+    await delay(250);
+  }
+  const bubbles = agent.snapshot().bubbles.map((item) => item.body).join("\n");
+  throw new Error(`timed out waiting for the assistant\n${bubbles}`);
+}
+
+async function post(origin, path, body) {
+  const response = await fetch(`${origin}${path}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-regenic-personal-key": harness.PERSONAL_API_KEY,
+    },
+    body: JSON.stringify(body),
+  });
+  const text = await response.text();
+  return { status: response.status, body: text ? JSON.parse(text) : undefined };
+}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
