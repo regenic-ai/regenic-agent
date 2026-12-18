@@ -241,21 +241,24 @@ export class AgentStore {
 
   updateBubble(
     id: string,
-    patch: Partial<Pick<BubbleRecord, "body" | "turn_state" | "note" | "client_request_id" | "steer_run_id" | "start_request">>,
+    patch: Partial<Pick<BubbleRecord, "role" | "kind" | "body" | "turn_state" | "note" | "client_request_id" | "steer_run_id" | "start_request" | "created_at">>,
   ): void {
     const current = this.one<BubbleRecord>(`SELECT * FROM bubbles WHERE id = ?`, id);
     if (!current) return;
     this.db.prepare(`
       UPDATE bubbles
-      SET body = ?, turn_state = ?, note = ?, client_request_id = ?, steer_run_id = ?, start_request = ?
+      SET role = ?, kind = ?, body = ?, turn_state = ?, note = ?, client_request_id = ?, steer_run_id = ?, start_request = ?, created_at = ?
       WHERE id = ?
     `).run(
+      patch.role ?? current.role,
+      patch.kind ?? current.kind,
       patch.body ?? current.body,
       patch.turn_state ?? current.turn_state,
       patch.note === undefined ? current.note : patch.note,
       patch.client_request_id === undefined ? current.client_request_id : patch.client_request_id,
       patch.steer_run_id === undefined ? current.steer_run_id : patch.steer_run_id,
       patch.start_request === undefined ? current.start_request : patch.start_request,
+      patch.created_at ?? current.created_at,
       id,
     );
   }

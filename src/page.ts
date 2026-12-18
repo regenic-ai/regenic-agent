@@ -198,9 +198,23 @@ export function agentPageHtml(): string {
     .activity-fact { margin: 0; color: var(--muted); font-size: 12px; line-height: 18px; }
     .activity-fact summary { cursor: pointer; }
     .activity-fact pre { margin: 6px 0 0; max-height: 160px; overflow: auto; white-space: pre-wrap; word-break: break-word; color: var(--subtle); font: 12px/18px ui-monospace, monospace; }
-    .source-message { align-self: flex-start; max-width: 80%; padding: 8px 12px; border-radius: 12px; box-shadow: inset 0 0 0 1px var(--line-8); }
+    .source-trail {
+      align-self: stretch;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-left: 40px;
+      padding: 8px 12px;
+      border-radius: 12px;
+      box-shadow: inset 0 0 0 1px var(--line-8);
+    }
+    .source-trail.is-plain { padding: 0; border-radius: 0; box-shadow: none; gap: 2px; }
+    .bubble.agent:has(.activity) + .source-trail { margin-top: -12px; }
     .source-label { color: var(--subtle); font-size: 12px; line-height: 18px; }
-    .source-body { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); font-size: 14px; line-height: 22px; }
+    .source-body { max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); font-size: 14px; line-height: 22px; }
+    .source-trail .source-body + .source-body,
+    .source-trail .activity-fact + .source-body,
+    .source-trail .source-body + .activity-fact { padding-top: 6px; box-shadow: inset 0 1px 0 var(--line-8); }
     .bubble.card.unresolved { box-shadow: var(--shadow-inline), inset 3px 0 0 var(--orange); }
     .bubble.card.settled { background: transparent; box-shadow: inset 0 0 0 1px var(--line-8); color: var(--muted); }
     .card-title { display: block; margin-bottom: 2px; color: var(--text); font-size: 14px; font-weight: 600; }
@@ -769,7 +783,7 @@ export function agentPageHtml(): string {
           ? ' <button class="quiet" data-act="stop" data-task="' + escapeAttr(task.id) + '" type="button">停止</button>'
           : "";
         return '<div class="task">' + escapeText(task.title) + " · " + escapeText(task.status_line || task.status) + stop + "</div>";
-      }).join("") + state.bubbles.map((bubble) => renderBubble(bubble, state.cards, state.activities || [])).join(""));
+      }).join("") + renderConversation(state.bubbles, state.cards, state.activities || []));
       outgoing = outgoing.filter((item) => !state.bubbles.some((bubble) => bubble.client_id === item.clientId));
       renderOutgoing();
       if (nearBottom) conversation.scrollTop = conversation.scrollHeight;
@@ -781,16 +795,45 @@ export function agentPageHtml(): string {
         memory.setAttribute("data-markup", nextMemory);
       }
     }
+    function renderConversation(bubbles, cards, activities) {
+      let html = "";
+      for (let index = 0; index < bubbles.length; ) {
+        const bubble = bubbles[index];
+        const quoted = bubble.kind === "source" || (bubble.kind === "activity" && bubble.body.indexOf("来源会话 · ") === 0);
+        const owned = bubble.kind === "activity" && !quoted;
+        if (quoted || owned) {
+          const group = [];
+          while (index < bubbles.length) {
+            const next = bubbles[index];
+            const nextQuoted = next.kind === "source" || (next.kind === "activity" && next.body.indexOf("来源会话 · ") === 0);
+            if (quoted ? !nextQuoted : next.kind !== "activity" || nextQuoted) break;
+            group.push(next);
+            index += 1;
+          }
+          html += renderSourceTrail(group, quoted);
+          continue;
+        }
+        html += renderBubble(bubble, cards, activities);
+        index += 1;
+      }
+      return html;
+    }
+    function renderSourceTrail(group, quoted) {
+      const message = group.find((item) => item.kind === "source");
+      const caption = message ? (message.note || "来源会话，未归属到某一轮") : (quoted ? "来源会话" : "");
+      const lines = group.map((item) => {
+        if (item.kind === "activity") {
+          const text = caption && item.body.indexOf("来源会话 · ") === 0 ? item.body.slice("来源会话 · ".length) : item.body;
+          return item.note
+            ? '<div class="activity-fact"><details><summary>' + escapeText(text) + '</summary><pre>' + escapeText(item.note) + '</pre></details></div>'
+            : '<div class="activity-fact">' + escapeText(text) + '</div>';
+        }
+        return '<div class="source-body">' + escapeText(item.body) + '</div>';
+      }).join("");
+      const head = caption ? '<div class="source-label">' + escapeText(caption) + '</div>' : "";
+      return '<div class="source-trail' + (message ? "" : " is-plain") + '">' + head + lines + '</div>';
+    }
     function renderBubble(bubble, cards, activities) {
-      if (bubble.kind === "activity") {
-        return bubble.note
-          ? '<div class="activity-fact"><details><summary>' + escapeText(bubble.body) + '</summary><pre>' + escapeText(bubble.note) + '</pre></details></div>'
-          : '<div class="activity-fact">' + escapeText(bubble.body) + '</div>';
-      }
-      if (bubble.kind === "source") {
-        return '<div class="source-message"><div class="source-label">' + escapeText(bubble.note || "来源会话，未归属到某一轮")
-          + '</div><div class="source-body">' + escapeText(bubble.body) + '</div></div>';
-      }
       const card = cards.find((item) => item.bubble_id === bubble.id);
       // Older welcome messages may contain a stale executor warning; the live banner owns this state.
       const body = card && card.type === "starter"

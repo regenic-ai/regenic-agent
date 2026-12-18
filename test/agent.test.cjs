@@ -903,6 +903,10 @@ describe("personal agent", () => {
     assert.equal(other.kind, "source");
     assert.equal(other.note, "来源会话，未归属到某一轮");
     assert.equal(other.body, "别人的句子");
+    const order = snapshot.bubbles.map((bubble) => bubble.id);
+    assert.ok(order.indexOf(first.id) < order.indexOf("b-act-evt-own"));
+    assert.ok(order.indexOf("b-act-evt-own") < order.indexOf("b-act-evt-out"));
+    assert.ok(order.indexOf("b-act-evt-out") < order.indexOf(second.id));
     assert.equal(snapshot.bubbles.some((bubble) => bubble.body.includes("不该当标题")), false);
     assert.equal(snapshot.bubbles.find((bubble) => bubble.id === second.id).turn_state, "running");
     assert.equal(snapshot.cards.some((card) => card.payload.output === "unresolved"), true);
@@ -954,6 +958,38 @@ describe("personal agent", () => {
     assert.equal(other.body, "别人的回答");
     assert.equal(snapshot.bubbles.find((bubble) => bubble.client_id === "verified-message").turn_state, "running");
     assert.equal(snapshot.bubbles.some((bubble) => bubble.body.includes("已经核对过的回答") && bubble.id !== "b-src-evt-answer"), false);
+    assert.equal(kernel.starts.length, 1);
+    agent.close();
+  });
+
+  it("attaches a source message once a later run item copies its request id", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.postMessage("查一下", "late-bind");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.pushItem(runId, { seq: 1, kind: "source", body: { thread_id: "sess-late", output: "unresolved" } });
+    kernel.pushThreadEvent("sess-late", {
+      record_class: "utterance",
+      purpose: "message",
+      request_id: "prompt-late",
+      body_text: "稍后对上的回答",
+      event: { id: "evt-late", ingested_at: "2026-12-18T03:20:00.000Z", occurred_at: "2026-12-18T03:20:00.000Z" },
+    });
+    await agent.poll();
+    const first = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-late");
+    assert.equal(first.kind, "source");
+    assert.equal(first.note, "来源会话，未归属到某一轮");
+    kernel.pushItem(runId, {
+      seq: 2,
+      kind: "source",
+      body: { thread_id: "sess-late", output: "unresolved", request_id: "prompt-late" },
+    });
+    await agent.poll();
+    const attached = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-src-evt-late");
+    assert.equal(attached.kind, "text");
+    assert.equal(attached.role, "agent");
+    assert.equal(attached.note, null);
+    assert.equal(attached.body, "稍后对上的回答");
+    assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "late-bind").turn_state, "running");
     assert.equal(kernel.starts.length, 1);
     agent.close();
   });
@@ -3085,8 +3121,10 @@ describe("kernel http client", () => {
     assert.match(html, /class="activity-fact"/);
     assert.match(html, /<details><summary>/);
     assert.match(html, /bubble\.kind === "source"/);
-    assert.match(html, /class="source-message"/);
+    assert.match(html, /class="source-trail/);
     assert.match(html, /未归属到某一轮/);
+    assert.match(html, /来源会话 · /);
+    assert.match(html, /is-plain/);
   });
 
   it("posts recent conversation on the context field, not inside the task", async () => {

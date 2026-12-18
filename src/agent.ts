@@ -454,8 +454,9 @@ export class PersonalAgent {
       const threadId = run.source_thread_id?.trim();
       if (run.role === "front" && threadId) threads.add(threadId);
     }
-    if (threads.size === 0) return;
     const known = this.knownRequestIds();
+    this.reconcileBoundFacts(known);
+    if (threads.size === 0) return;
     for (const threadId of threads) {
       let page;
       try {
@@ -463,8 +464,8 @@ export class PersonalAgent {
       } catch {
         continue;
       }
-      for (const fact of page.facts) this.showActivityFact(fact, known);
-      for (const message of page.messages) this.showSourceMessage(message, known);
+      for (const fact of page.facts) this.showActivityFact(threadId, fact, known);
+      for (const message of page.messages) this.showSourceMessage(threadId, message, known);
       if (page.cursor) this.store.setMeta(sourceCursorKey(threadId), JSON.stringify(page.cursor));
     }
   }
@@ -501,16 +502,21 @@ export class PersonalAgent {
     return ids;
   }
 
-  private showActivityFact(fact: ThreadActivityFact, known: Set<string>): void {
+  private showActivityFact(threadId: string, fact: ThreadActivityFact, known: Set<string>): void {
     if (!fact.id) return;
     const label = activityFactLabel(fact);
     if (label === "activity" && !fact.payload) return;
-    const body = fact.request_id && known.has(fact.request_id) ? label : `来源会话 · ${label}`;
+    const owned = Boolean(fact.request_id && known.has(fact.request_id));
+    const body = owned ? label : `来源会话 · ${label}`;
     const id = `b-act-${fact.id}`;
+    this.rememberFact(id, threadId, fact.request_id, fact.occurred_at);
     const existing = this.store.bubble(id);
+    const at = this.factAt(threadId, owned ? fact.request_id : undefined, fact.occurred_at, fact.id)
+      ?? existing?.created_at
+      ?? this.stamp();
     if (existing) {
-      if (existing.body !== body || existing.note !== (fact.payload ?? null)) {
-        this.store.updateBubble(id, { body, note: fact.payload ?? null });
+      if (existing.body !== body || existing.note !== (fact.payload ?? null) || existing.created_at !== at) {
+        this.store.updateBubble(id, { body, note: fact.payload ?? null, created_at: at });
       }
       return;
     }
@@ -527,19 +533,23 @@ export class PersonalAgent {
       steer_run_id: null,
       start_request: null,
       seq: null,
-      created_at: fact.occurred_at ?? this.stamp(),
+      created_at: at,
     });
   }
 
-  private showSourceMessage(message: ThreadSourceMessage, known: Set<string>): void {
+  private showSourceMessage(threadId: string, message: ThreadSourceMessage, known: Set<string>): void {
     if (!message.id || !message.text.trim()) return;
     const id = `b-src-${message.id}`;
     const associated = Boolean(message.request_id && known.has(message.request_id));
+    this.rememberFact(id, threadId, message.request_id, message.occurred_at);
     const existing = this.store.bubble(id);
+    const at = this.factAt(threadId, associated ? message.request_id : undefined, message.occurred_at, message.id)
+      ?? existing?.created_at
+      ?? this.stamp();
     if (associated) {
       if (existing) {
-        if (existing.body !== message.text || existing.kind !== "text") {
-          this.store.updateBubble(id, { body: message.text, note: null });
+        if (existing.body !== message.text || existing.note !== null || existing.created_at !== at || existing.kind !== "text" || existing.role !== "agent") {
+          this.store.updateBubble(id, { body: message.text, note: null, created_at: at, kind: "text", role: "agent" });
         }
         return;
       }
@@ -556,14 +566,14 @@ export class PersonalAgent {
         steer_run_id: null,
         start_request: null,
         seq: null,
-        created_at: message.occurred_at ?? this.stamp(),
+        created_at: at,
       });
       return;
     }
     const note = "来源会话，未归属到某一轮";
     if (existing) {
-      if (existing.body !== message.text || existing.note !== note) {
-        this.store.updateBubble(id, { body: message.text, note });
+      if (existing.body !== message.text || existing.note !== note || existing.created_at !== at) {
+        this.store.updateBubble(id, { body: message.text, note, created_at: at });
       }
       return;
     }
@@ -580,8 +590,86 @@ export class PersonalAgent {
       steer_run_id: null,
       start_request: null,
       seq: null,
-      created_at: message.occurred_at ?? this.stamp(),
+      created_at: at,
     });
+  }
+
+  /**
+   * Sit a fact just after the message it belongs to.
+   * The link is the run's source session, or a copied request id.
+   * The event time only orders facts within that message.
+   * Without that message yet, keep the previous place instead of inventing a new one.
+   */
+  private factAt(threadId: string, requestId: string | undefined, occurredAt: string | undefined, eventId: string): string | null {
+    const anchor = (requestId ? this.bubbleForRequest(requestId) : null) ?? this.bubbleForThread(threadId);
+    const when = occurredAt && Number.isFinite(Date.parse(occurredAt)) ? occurredAt : "";
+    return anchor ? `${anchor.created_at}/${when}/${eventId}` : null;
+  }
+
+  /** Remember which request a saved fact copied, so a later run item can attach it. */
+  private rememberFact(id: string, threadId: string, requestId: string | undefined, occurredAt: string | undefined): void {
+    const payload = JSON.stringify({ threadId, requestId: requestId ?? "", occurredAt: occurredAt ?? "" });
+    if (this.store.meta(`fact_bind:${id}`) !== payload) this.store.setMeta(`fact_bind:${id}`, payload);
+  }
+
+  /**
+   * A fact may arrive before the run item that copies its request id.
+   * Attach it once that id is one this assistant stored. Do not use the text to decide.
+   */
+  private reconcileBoundFacts(known: Set<string>): void {
+    for (const bubble of this.store.bubbles()) {
+      const eventId = bubble.id.startsWith("b-src-")
+        ? bubble.id.slice("b-src-".length)
+        : bubble.id.startsWith("b-act-")
+          ? bubble.id.slice("b-act-".length)
+          : "";
+      if (!eventId) continue;
+      const raw = this.store.meta(`fact_bind:${bubble.id}`);
+      if (!raw) continue;
+      let bound: { threadId?: unknown; requestId?: unknown; occurredAt?: unknown };
+      try {
+        bound = JSON.parse(raw) as { threadId?: unknown; requestId?: unknown; occurredAt?: unknown };
+      } catch {
+        continue;
+      }
+      const threadId = typeof bound.threadId === "string" ? bound.threadId : "";
+      const requestId = typeof bound.requestId === "string" && bound.requestId ? bound.requestId : undefined;
+      const occurredAt = typeof bound.occurredAt === "string" && bound.occurredAt ? bound.occurredAt : undefined;
+      const owned = Boolean(requestId && known.has(requestId));
+      const anchor = (owned && requestId ? this.bubbleForRequest(requestId) : null) ?? this.bubbleForThread(threadId);
+      if (!anchor) continue;
+      const when = occurredAt && Number.isFinite(Date.parse(occurredAt)) ? occurredAt : "";
+      const at = `${anchor.created_at}/${when}/${eventId}`;
+      if (bubble.id.startsWith("b-act-")) {
+        const bare = bubble.body.replace(/^来源会话 · /, "");
+        const body = owned ? bare : `来源会话 · ${bare}`;
+        if (bubble.body !== body || bubble.created_at !== at) this.store.updateBubble(bubble.id, { body, created_at: at });
+        continue;
+      }
+      if (!owned) continue;
+      if (bubble.kind !== "text" || bubble.role !== "agent" || bubble.note !== null || bubble.created_at !== at) {
+        this.store.updateBubble(bubble.id, { kind: "text", role: "agent", note: null, created_at: at });
+      }
+    }
+  }
+
+  private bubbleForThread(threadId: string): BubbleRecord | null {
+    const run = this.store.runs().find((item) =>
+      item.role === "front" && item.source_thread_id === threadId && item.bubble_id);
+    return run?.bubble_id ? this.store.bubble(run.bubble_id) ?? null : null;
+  }
+
+  private bubbleForRequest(requestId: string): BubbleRecord | null {
+    for (const bubble of this.store.bubbles()) {
+      if (bubble.client_request_id === requestId) return bubble;
+      const saved = bubble.start_request ? parseStartRequest(bubble.start_request) : null;
+      if (saved?.clientRequestId === requestId) return bubble;
+    }
+    for (const run of this.store.runs()) {
+      if (this.store.meta(`prompt_request:${run.run_id}`) !== requestId || !run.bubble_id) continue;
+      return this.store.bubble(run.bubble_id);
+    }
+    return null;
   }
 
   /** First open: one introduction and three suggestions, without calling a model. */
