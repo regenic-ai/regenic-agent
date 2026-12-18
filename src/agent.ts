@@ -1389,7 +1389,9 @@ export class PersonalAgent {
     if (terminalSummary) local.summary = terminalSummary;
     const caughtUp = await this.pullItems(local);
     const stopped = this.taskStopped(local);
-    if (!stopped) this.syncQuestions(local, snapshot.questions);
+    this.rememberSource(local.run_id, snapshot.source_thread_id);
+    const sourced = this.store.runs().find((run) => run.run_id === local.run_id) ?? local;
+    if (!stopped) this.syncQuestions(sourced, snapshot.questions);
     const held = this.store.runs().find((run) => run.run_id === local.run_id);
     if (held && !TERMINAL.has(held.status) && held.role === "front") {
       if (held.output_state === "unresolved" && held.activity_state !== "working" && !held.summary?.trim()) {
@@ -1439,7 +1441,9 @@ export class PersonalAgent {
         card.type === "question" && card.run_id === run.run_id && card.question_id === question.question_id
       );
       const bundled = existing.some((card) => this.readQuestion(card).items.length > 1);
-      const unnamed = items.some((item) => !item.id);
+      const unnamed = items.some((item) => !item.id || item.read_only);
+      const threadId = run.source_thread_id?.trim() || undefined;
+      if (existing.length > 0) this.noteQuestionThread(existing, threadId);
       if (bundled || unnamed || items.length <= 1) {
         if (existing.length > 0) continue;
         this.openQuestionCard(
@@ -1448,6 +1452,8 @@ export class PersonalAgent {
           question,
           items,
           task ? `${task.title}需要你确认` : (question.prompt || "需要你回答"),
+          undefined,
+          threadId,
         );
         continue;
       }
@@ -1460,6 +1466,7 @@ export class PersonalAgent {
           [item],
           task ? `${task.title}需要你确认` : (item.prompt || "需要你回答"),
           index,
+          threadId,
         );
       });
     }
@@ -1484,6 +1491,7 @@ export class PersonalAgent {
     items: ReturnType<typeof questionItems>,
     body: string,
     ordinal?: number,
+    threadId?: string,
   ): void {
     const bubble = this.system("card", body, task?.id ?? null);
     this.store.insertCard({
@@ -1502,9 +1510,20 @@ export class PersonalAgent {
         prompt: question.prompt,
         options: question.options,
         items,
+        ...(threadId ? { thread_id: threadId } : {}),
         ...(ordinal !== undefined ? { ordinal } : {}),
       }),
     });
+  }
+
+  /** A session learned after the card opened still belongs on that card. */
+  private noteQuestionThread(cards: readonly CardRecord[], threadId: string | undefined): void {
+    if (!threadId) return;
+    for (const card of cards) {
+      const raw = JSON.parse(card.payload) as { thread_id?: string };
+      if (raw.thread_id === threadId) continue;
+      this.saveQuestion(card.id, { thread_id: threadId });
+    }
   }
 
   /** Cards that share one host question. A single card stays a group of one. */

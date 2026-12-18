@@ -1802,6 +1802,8 @@ describe("personal agent", () => {
     assert.match(page, /data-unnamed/);
     assert.match(page, /data-progress/);
     assert.match(page, /没有可提交的身份/);
+    assert.match(page, /item\.read_only === true/);
+    assert.match(page, /payload\.thread_id/);
     const progress = {
       open: true,
       getAttribute(name) {
@@ -1985,6 +1987,50 @@ describe("personal agent", () => {
       );
       assert.equal(kernel.answers.length, 0);
       assert.equal(agent.snapshot().cards.find((item) => item.id === cards[0].id).status, "open");
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("keeps a read-only question beside an answerable one and names the session", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("两道题", "ask-ro");
+      const run = kernel.runs.get(kernel.starts[0].returned.run_id);
+      run.status = "waiting_human";
+      run.source_thread_id = "sess-ro";
+      run.questions = [{
+        question_id: "q_cccccccccccccccccccccccc",
+        prompt: "只读和可答",
+        options: [],
+        items: [
+          { id: "q-ok", prompt: "可以答", options: ["好"], multi: false, custom: false },
+          { id: "dup", prompt: "重复身份", options: ["甲"], multi: false, custom: false, read_only: true },
+        ],
+      }];
+      await agent.poll();
+      const cards = agent.snapshot().cards.filter((item) => item.type === "question");
+      assert.equal(cards.length, 1);
+      assert.equal(cards[0].payload.thread_id, "sess-ro");
+      assert.equal(cards[0].payload.items[1].read_only, true);
+      assert.equal(cards[0].payload.items[1].id, "dup");
+      await assert.rejects(
+        () => agent.answer(cards[0].id, [{ id: "q-ok", selected: ["好"] }]),
+        /没有可提交的身份/,
+      );
+      assert.equal(kernel.answers.length, 0);
+      assert.equal(agent.snapshot().cards.find((item) => item.id === cards[0].id).status, "open");
+      const other = {
+        question_id: "q_dddddddddddddddddddddddd",
+        prompt: "另一问",
+        options: ["继续"],
+        items: [{ id: "channel", prompt: "另一问", options: ["继续"], multi: false, custom: false }],
+      };
+      run.questions = [run.questions[0], other];
+      await agent.poll();
+      const open = agent.snapshot().cards.filter((item) => item.type === "question" && item.status === "open");
+      assert.equal(open.length, 2);
+      assert.equal(open.find((item) => item.question_id === other.question_id).payload.items[0].id, "channel");
     } finally {
       agent.close();
     }
@@ -3869,6 +3915,13 @@ describe("question answers", () => {
       ),
       ["有一道题没有可提交的身份，不能提交其余回答"],
     );
+    assert.deepEqual(
+      validateAnswers(
+        [{ id: "q", options: ["好"], custom: false, read_only: true }, { id: "ok", options: ["好"], custom: false }],
+        [{ id: "ok", selected: ["好"] }],
+      ),
+      ["有一道题没有可提交的身份，不能提交其余回答"],
+    );
   });
 });
 
@@ -3898,6 +3951,7 @@ describe("kernel http client", () => {
               { id: "q", prompt: "继续吗？", multi_select: true, allow_custom: true, options: [{ label: "继续" }] },
               { id: "note", prompt: "补充" },
               { prompt: "不能提交的题", options: [{ label: "甲" }] },
+              { id: "shown", prompt: "只读", read_only: true, options: [{ label: "乙" }] },
             ],
           },
         }],
@@ -3923,6 +3977,9 @@ describe("kernel http client", () => {
       assert.equal(run.questions[0].items[1].multi, false);
       assert.equal(run.questions[0].items[2].id, "");
       assert.equal(run.questions[0].items[2].prompt, "不能提交的题");
+      assert.equal(run.questions[0].items[2].read_only, true);
+      assert.equal(run.questions[0].items[3].id, "shown");
+      assert.equal(run.questions[0].items[3].read_only, true);
       assert.equal(run.source_thread_id, "sess-http");
     } finally {
       server.close();

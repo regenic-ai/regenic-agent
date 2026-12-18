@@ -9,7 +9,7 @@ export interface RunQuestion {
   question_id: string;
   prompt: string;
   options: string[];
-  items: Array<{ id: string; prompt: string; options: string[]; multi: boolean; custom: boolean }>;
+  items: Array<{ id: string; prompt: string; options: string[]; multi: boolean; custom: boolean; read_only?: boolean }>;
 }
 
 export interface RunSnapshot {
@@ -471,12 +471,14 @@ function questionFrom(value: unknown): RunQuestion | null {
     const prompt = stringField(question.prompt);
     if (!id && !prompt) return [];
     const options = optionLabels(question.options);
+    const readOnly = question.read_only === true || !id;
     return [{
       id,
       prompt,
       options,
       multi: question.multi_select === true,
       custom: question.allow_custom === true || options.length === 0,
+      ...(readOnly ? { read_only: true } : {}),
     }];
   }) : [];
   if (!questionId || items.length === 0) return null;

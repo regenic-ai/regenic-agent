@@ -1059,7 +1059,15 @@ export function agentPageHtml(): string {
           multi: false,
           custom: !(card.payload.options || []).length,
         }];
-      return notice + items.map((item) => {
+      const openThread = card.payload && card.payload.thread_id
+        ? '<button class="quiet" data-act="thread" type="button">打开原会话</button>'
+        : "";
+      const rendered = items.map((item) => {
+        const blocked = !item.id || item.read_only === true;
+        if (blocked) {
+          return '<div data-unnamed="1"><div>' + escapeText(item.prompt || "")
+            + '</div><div class="note">这道题没有可提交的身份，不能在这里回答。</div></div>';
+        }
         const options = item.options || [];
         const multi = item.multi === true;
         const custom = item.custom === true || options.length === 0;
@@ -1071,13 +1079,12 @@ export function agentPageHtml(): string {
         const field = custom
           ? '<input data-custom type="text" value="" placeholder="' + (options.length ? "其他" : "填写回答") + '">'
           : "";
-        if (!item.id) {
-          return '<div data-unnamed="1"><div>' + escapeText(item.prompt || "")
-            + '</div><div class="note">这道题没有可提交的身份，不能在这里回答。</div></div>';
-        }
         return '<div data-question="' + escapeAttr(item.id) + '"><div>' + escapeText(item.prompt || "")
           + "</div>" + choices + field + "</div>";
-      }).join("") + '<button data-act="answer" type="button">回答</button>';
+      }).join("");
+      const answerable = items.some((item) => item.id && item.read_only !== true);
+      const answer = answerable ? '<button data-act="answer" type="button">回答</button>' : "";
+      return notice + rendered + openThread + (openThread && answer ? " " : "") + answer;
     }
     function statusLabel(card) {
       if (card.type !== "question") {
