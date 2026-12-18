@@ -810,7 +810,7 @@ describe("personal agent", () => {
     });
     await agent.poll();
     const rows = agent.snapshot().bubbles.filter((bubble) => bubble.kind === "activity");
-    assert.deepEqual(rows.map((bubble) => bubble.body), ["tool/call · Read", "message/delta · SAY 这不是回答"]);
+    assert.deepEqual(rows.map((bubble) => bubble.body), ["来源会话 · tool/call · Read", "来源会话 · message/delta · SAY 这不是回答"]);
     assert.equal(rows.every((bubble) => bubble.role === "system"), true);
     assert.equal(rows[0].note, JSON.stringify({ path: "a.ts" }));
     assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.role === "agent" && bubble.body.includes("这不是回答")), false);
@@ -844,9 +844,118 @@ describe("personal agent", () => {
     await restarted.poll();
     assert.equal(restarted.snapshot().bubbles.some((bubble) => bubble.body.includes("下一步")), false);
     await restarted.poll();
-    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body === "plan · 下一步").length, 1);
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body === "来源会话 · plan · 下一步").length, 1);
     assert.equal(kernel.starts.length, 2);
     restarted.close();
+  });
+
+  it("attributes source facts only when the event copies a known request id", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.postMessage("第一件", "attr-a");
+    const first = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "attr-a");
+    const requestA = JSON.parse(first.start_request).clientRequestId;
+    const runA = kernel.starts[0].returned.run_id;
+    kernel.pushItem(runA, { seq: 1, kind: "source", body: { thread_id: "sess-shared", output: "unresolved" } });
+    kernel.complete(runA, "");
+    await agent.poll();
+    await agent.postMessage("第二件", "attr-b");
+    const second = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "attr-b");
+    const requestB = JSON.parse(second.start_request).clientRequestId;
+    const runB = kernel.starts[1].returned.run_id;
+    kernel.pushItem(runB, { seq: 1, kind: "source", body: { thread_id: "sess-shared", output: "unresolved" } });
+    kernel.pushThreadEvent("sess-shared", {
+      record_class: "activity",
+      native_type: "tool/call",
+      body_text: "Read",
+      surface: { request_id: requestA },
+      event: { id: "evt-own", ingested_at: "2026-12-18T03:01:00.000Z", occurred_at: "2026-12-18T03:01:00.000Z" },
+    });
+    kernel.pushThreadEvent("sess-shared", {
+      record_class: "activity",
+      native_type: "tool/call",
+      body_text: "Write",
+      surface: { request_id: "outside-client" },
+      event: { id: "evt-out", ingested_at: "2026-12-18T03:02:00.000Z", occurred_at: "2026-12-18T03:02:00.000Z" },
+    });
+    kernel.pushThreadEvent("sess-shared", {
+      record_class: "utterance",
+      purpose: "message",
+      body_text: "TASK 再跑一次\n去做",
+      title: "不该当标题",
+      surface: { request_id: requestB },
+      event: { id: "evt-owned-msg", ingested_at: "2026-12-18T03:03:00.000Z", occurred_at: "2026-12-18T03:03:00.000Z" },
+    });
+    kernel.pushThreadEvent("sess-shared", {
+      record_class: "utterance",
+      purpose: "message",
+      body_text: "别人的句子",
+      event: { id: "evt-other-msg", ingested_at: "2026-12-18T03:04:00.000Z", occurred_at: "2026-12-18T03:04:00.000Z" },
+    });
+    await agent.poll();
+    const snapshot = agent.snapshot();
+    assert.equal(snapshot.bubbles.filter((bubble) => bubble.body === "tool/call · Read").length, 1);
+    assert.equal(snapshot.bubbles.filter((bubble) => bubble.body === "来源会话 · tool/call · Write").length, 1);
+    const owned = snapshot.bubbles.find((bubble) => bubble.id === "b-src-evt-owned-msg");
+    assert.equal(owned.role, "agent");
+    assert.equal(owned.kind, "text");
+    assert.equal(owned.body, "TASK 再跑一次\n去做");
+    const other = snapshot.bubbles.find((bubble) => bubble.id === "b-src-evt-other-msg");
+    assert.equal(other.kind, "source");
+    assert.equal(other.note, "来源会话，未归属到某一轮");
+    assert.equal(other.body, "别人的句子");
+    assert.equal(snapshot.bubbles.some((bubble) => bubble.body.includes("不该当标题")), false);
+    assert.equal(snapshot.bubbles.find((bubble) => bubble.id === second.id).turn_state, "running");
+    assert.equal(snapshot.cards.some((card) => card.payload.output === "unresolved"), true);
+    assert.equal(kernel.starts.length, 2);
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.id === "b-src-evt-owned-msg").length, 1);
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.id === "b-act-evt-out").length, 1);
+    agent.close();
+    const restarted = new PersonalAgent({ dataDir, kernel });
+    await restarted.start();
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body === "tool/call · Read").length, 1);
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body === "来源会话 · tool/call · Write").length, 1);
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.kind === "source" && bubble.body === "别人的句子").length, 1);
+    assert.equal(kernel.starts.length, 2);
+    restarted.close();
+  });
+
+  it("shows a message that copies the run request id without finishing", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.postMessage("查一下", "verified-message");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.pushItem(runId, {
+      seq: 1,
+      kind: "source",
+      body: { thread_id: "sess-vis", output: "unresolved", claimed_status: "completed", request_id: "prompt-a" },
+    });
+    kernel.pushThreadEvent("sess-vis", {
+      record_class: "utterance",
+      purpose: "message",
+      request_id: "prompt-a",
+      body_text: "已经核对过的回答",
+      event: { id: "evt-answer", ingested_at: "2026-12-18T03:10:00.000Z", occurred_at: "2026-12-18T03:10:00.000Z" },
+    });
+    kernel.pushThreadEvent("sess-vis", {
+      record_class: "utterance",
+      purpose: "message",
+      request_id: "prompt-b",
+      body_text: "别人的回答",
+      event: { id: "evt-other", ingested_at: "2026-12-18T03:11:00.000Z", occurred_at: "2026-12-18T03:11:00.000Z" },
+    });
+    await agent.poll();
+    const snapshot = agent.snapshot();
+    const answer = snapshot.bubbles.find((bubble) => bubble.id === "b-src-evt-answer");
+    assert.equal(answer.role, "agent");
+    assert.equal(answer.kind, "text");
+    assert.equal(answer.body, "已经核对过的回答");
+    const other = snapshot.bubbles.find((bubble) => bubble.id === "b-src-evt-other");
+    assert.equal(other.kind, "source");
+    assert.equal(other.body, "别人的回答");
+    assert.equal(snapshot.bubbles.find((bubble) => bubble.client_id === "verified-message").turn_state, "running");
+    assert.equal(snapshot.bubbles.some((bubble) => bubble.body.includes("已经核对过的回答") && bubble.id !== "b-src-evt-answer"), false);
+    assert.equal(kernel.starts.length, 1);
+    agent.close();
   });
 
   it("keeps an unresolved empty result until the kernel names a session", async () => {
@@ -2975,6 +3084,9 @@ describe("kernel http client", () => {
     assert.match(html, /bubble\.kind === "activity"/);
     assert.match(html, /class="activity-fact"/);
     assert.match(html, /<details><summary>/);
+    assert.match(html, /bubble\.kind === "source"/);
+    assert.match(html, /class="source-message"/);
+    assert.match(html, /未归属到某一轮/);
   });
 
   it("posts recent conversation on the context field, not inside the task", async () => {
@@ -3033,10 +3145,37 @@ describe("kernel http client", () => {
           event: { id: "evt-msg", ingested_at: "2026-12-18T02:00:00.000Z", occurred_at: "2026-12-18T02:00:00.000Z" },
         },
         {
+          record_class: "utterance",
+          kind: "assistant",
+          body_text: "旧内核回答",
+          event: { id: "evt-legacy", ingested_at: "2026-12-18T01:58:00.000Z", occurred_at: "2026-12-18T01:58:00.000Z" },
+        },
+        {
+          record_class: "utterance",
+          kind: "user",
+          body_text: "用户自己的话",
+          event: { id: "evt-user", ingested_at: "2026-12-18T01:58:30.000Z" },
+        },
+        {
+          record_class: "utterance",
+          purpose: "message",
+          title: "会话标题",
+          body_text: "可见回答",
+          surface: { request_id: "rpc-other" },
+          event: { id: "evt-visible", ingested_at: "2026-12-18T01:59:00.000Z", occurred_at: "2026-12-18T01:59:00.000Z" },
+        },
+        {
+          record_class: "utterance",
+          purpose: "question",
+          body_text: "选一个",
+          event: { id: "evt-q", ingested_at: "2026-12-18T01:59:30.000Z" },
+        },
+        {
           record_class: "activity",
           title: "不该当标题",
           native_type: "tool/call",
           body_text: "Read",
+          surface: { request_id: "turn-b1" },
           event: {
             id: "evt-tool",
             ingested_at: "2026-12-18T02:01:00.000Z",
@@ -3076,7 +3215,22 @@ describe("kernel http client", () => {
       assert.deepEqual(page.facts.map((fact) => fact.id), ["evt-tool", "evt-delta"]);
       assert.equal(page.facts[0].native_type, "tool/call");
       assert.equal(page.facts[0].text, "Read");
+      assert.equal(page.facts[0].request_id, "turn-b1");
       assert.equal(page.facts[0].payload, JSON.stringify({ path: "a.ts" }));
+      assert.deepEqual(page.messages, [
+        {
+          id: "evt-legacy",
+          text: "旧内核回答",
+          occurred_at: "2026-12-18T01:58:00.000Z",
+        },
+        {
+          id: "evt-visible",
+          text: "可见回答",
+          request_id: "rpc-other",
+          occurred_at: "2026-12-18T01:59:00.000Z",
+        },
+      ]);
+      assert.equal(JSON.stringify(page).includes("用户自己的话"), false);
       assert.equal(page.facts[0].occurred_at, "2026-12-18T02:01:00.000Z");
       assert.equal(JSON.stringify(page).includes("会话标题"), false);
       assert.equal(JSON.stringify(page).includes("这是回答"), false);

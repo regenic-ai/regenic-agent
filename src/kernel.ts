@@ -104,6 +104,14 @@ export function sourceOutputUnresolved(item: RunItemView): boolean {
   return item.kind === "source" && item.body.output === "unresolved";
 }
 
+const REQUEST_ID = /^[\x21-\x7e]{1,128}$/;
+
+/** Request id stored on a source fact. Absent when the source did not record one. */
+export function sourceRequestId(item: RunItemView): string | undefined {
+  if (item.kind !== "source" || typeof item.body.request_id !== "string") return undefined;
+  return REQUEST_ID.test(item.body.request_id) ? item.body.request_id : undefined;
+}
+
 /**
  * Finish the executor claimed on a source fact.
  * Absent when that fact does not name one. Transcript text is not a claim.
@@ -144,11 +152,23 @@ export interface ThreadActivityFact {
   text?: string;
   /** Bounded payload. Absent when there is nothing further to open. */
   payload?: string;
+  /** Copied from the saved event. Absent when that event named none. */
+  request_id?: string;
+  occurred_at?: string;
+}
+
+/** A saved user-visible message. Not proof that it answers a run. */
+export interface ThreadSourceMessage {
+  id: string;
+  text: string;
+  /** Copied from the saved event. Absent when that event named none. */
+  request_id?: string;
   occurred_at?: string;
 }
 
 export interface ThreadActivityPage {
   facts: ThreadActivityFact[];
+  messages: ThreadSourceMessage[];
   /** Last saved event on this page. The next read starts after it. */
   cursor?: { at: string; id: string };
 }
@@ -159,7 +179,7 @@ export interface KernelPort {
   listRecentThreads(): Promise<Array<{ title: string }>>;
   /**
    * Saved events on one source session.
-   * Only `record_class === "activity"` is returned. This does not start a run.
+   * Activity facts and user-visible messages are returned. This does not start a run.
    */
   listThreadActivities(threadId: string, after?: { at: string; id: string }): Promise<ThreadActivityPage>;
   startRun(input: StartRunInput): Promise<RunSnapshot>;
@@ -481,10 +501,14 @@ export function activityFactLabel(fact: { native_type?: string; text?: string })
   return native || "activity";
 }
 
-/** Keep activity facts from a saved inbox page. Other record classes stay out. */
+/**
+ * Keep activity facts and user-visible messages from a saved inbox page.
+ * A title, a status, or a question is not a message. Request identity is copied, not inferred.
+ */
 export function readThreadActivityPage(body: unknown): ThreadActivityPage {
   const rows = Array.isArray(body) ? body : [];
   const facts: ThreadActivityFact[] = [];
+  const messages: ThreadSourceMessage[] = [];
   let cursor: { at: string; id: string } | undefined;
   for (const row of rows) {
     const record = asRecord(row);
@@ -494,23 +518,62 @@ export function readThreadActivityPage(body: unknown): ThreadActivityPage {
     if (id && ingestedAt && (!cursor || ingestedAt > cursor.at || (ingestedAt === cursor.at && id > cursor.id))) {
       cursor = { at: ingestedAt, id };
     }
-    if (record.record_class !== "activity" || !id) continue;
-    const nativeType = stringField(record.native_type);
-    const text = typeof record.body_text === "string" ? record.body_text : "";
-    const fact = {
-      ...(nativeType ? { native_type: nativeType } : {}),
-      ...(text.trim() ? { text } : {}),
-    };
-    const payload = limitedActivityPayload(asRecord(event.attrs).payload, activityFactLabel(fact));
+    if (!id) continue;
+    const requestId = requestIdOf(record);
     const occurredAt = stringField(event.occurred_at);
-    facts.push({
-      id,
-      ...fact,
-      ...(payload ? { payload } : {}),
-      ...(occurredAt && Number.isFinite(Date.parse(occurredAt)) ? { occurred_at: occurredAt } : {}),
-    });
+    const occurred = occurredAt && Number.isFinite(Date.parse(occurredAt)) ? occurredAt : undefined;
+    if (record.record_class === "activity") {
+      const nativeType = stringField(record.native_type);
+      const text = typeof record.body_text === "string" ? record.body_text : "";
+      const fact = {
+        ...(nativeType ? { native_type: nativeType } : {}),
+        ...(text.trim() ? { text } : {}),
+      };
+      const payload = limitedActivityPayload(asRecord(event.attrs).payload, activityFactLabel(fact));
+      facts.push({
+        id,
+        ...fact,
+        ...(payload ? { payload } : {}),
+        ...(requestId ? { request_id: requestId } : {}),
+        ...(occurred ? { occurred_at: occurred } : {}),
+      });
+      continue;
+    }
+    const text = typeof record.body_text === "string" ? record.body_text.trim() : "";
+    if (visibleSourceMessage(record, text)) {
+      messages.push({
+        id,
+        text,
+        ...(requestId ? { request_id: requestId } : {}),
+        ...(occurred ? { occurred_at: occurred } : {}),
+      });
+    }
   }
-  return { facts, ...(cursor ? { cursor } : {}) };
+  return { facts, messages, ...(cursor ? { cursor } : {}) };
+}
+
+function purposeOf(record: Record<string, unknown>): string {
+  return stringField(record.purpose) || stringField(asRecord(record.surface).purpose);
+}
+
+/**
+ * A user-visible message. `purpose: "message"` is explicit.
+ * Older kernels store the assistant line as an utterance with no purpose.
+ * A user line, a title, or a question is not this.
+ */
+function visibleSourceMessage(record: Record<string, unknown>, text: string): boolean {
+  if (record.record_class !== "utterance" || !text) return false;
+  const purpose = purposeOf(record);
+  if (purpose === "question" || purpose === "status" || purpose === "tool" || purpose === "unknown") return false;
+  if (purpose === "message") return true;
+  if (purpose !== "") return false;
+  const kind = stringField(record.kind) || stringField(asRecord(record.surface).kind);
+  return kind === "assistant";
+}
+
+function requestIdOf(record: Record<string, unknown>): string | undefined {
+  const value = stringField(asRecord(record.surface).request_id) || stringField(record.request_id);
+  return /^[\x21-\x7e]{1,128}$/.test(value) ? value : undefined;
 }
 
 function limitedActivityPayload(payload: unknown, label: string): string | undefined {

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
-import { activityFactLabel, KernelRequestError, resultItemSummary, sourceClaim, sourceOutputUnresolved, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput, type ThreadActivityFact } from "./kernel";
+import { activityFactLabel, KernelRequestError, resultItemSummary, sourceClaim, sourceOutputUnresolved, sourceRequestId, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput, type ThreadActivityFact, type ThreadSourceMessage } from "./kernel";
 import { MemoryFiles } from "./memory";
 import { dropStoredOutgoing, readOutgoing, rememberOutgoing } from "./outbox";
 import { chatEnvelope, composeInstruction, parseAgentText, parseLegacyAgentText, parseRecentConversationContext, recentConversationContext, type AgentAction } from "./protocol";
@@ -443,8 +443,10 @@ export class PersonalAgent {
   }
 
   /**
-   * Activity facts already saved on a run's source session.
-   * They stay expandable rows. They are not replies, titles, or a new run.
+   * Saved activity and message facts on a run's source session.
+   * A request id copied from the event can attach a fact to that request.
+   * Anything else stays a labeled source view. Text and time never decide this.
+   * Neither kind starts a run or marks the turn complete.
    */
   private async projectSourceActivities(): Promise<void> {
     const threads = new Set<string>();
@@ -452,6 +454,8 @@ export class PersonalAgent {
       const threadId = run.source_thread_id?.trim();
       if (run.role === "front" && threadId) threads.add(threadId);
     }
+    if (threads.size === 0) return;
+    const known = this.knownRequestIds();
     for (const threadId of threads) {
       let page;
       try {
@@ -459,13 +463,14 @@ export class PersonalAgent {
       } catch {
         continue;
       }
-      for (const fact of page.facts) this.showActivityFact(fact);
-      if (page.cursor) this.store.setMeta(`activity_cursor:${threadId}`, JSON.stringify(page.cursor));
+      for (const fact of page.facts) this.showActivityFact(fact, known);
+      for (const message of page.messages) this.showSourceMessage(message, known);
+      if (page.cursor) this.store.setMeta(sourceCursorKey(threadId), JSON.stringify(page.cursor));
     }
   }
 
   private activityCursor(threadId: string): { at: string; id: string } | undefined {
-    const raw = this.store.meta(`activity_cursor:${threadId}`);
+    const raw = this.store.meta(sourceCursorKey(threadId));
     if (!raw) return undefined;
     try {
       const parsed = JSON.parse(raw) as { at?: unknown; id?: unknown };
@@ -478,15 +483,42 @@ export class PersonalAgent {
     return undefined;
   }
 
-  private showActivityFact(fact: ThreadActivityFact): void {
-    if (!fact.id || this.store.bubble(`b-act-${fact.id}`)) return;
+  /**
+   * Request ids this assistant stored before sending, plus the id the kernel
+   * stored on the run before the prompt left. A source event must copy one of these.
+   */
+  private knownRequestIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const bubble of this.store.bubbles()) {
+      if (bubble.client_request_id) ids.add(bubble.client_request_id);
+      const saved = bubble.start_request ? parseStartRequest(bubble.start_request) : null;
+      if (saved?.clientRequestId) ids.add(saved.clientRequestId);
+    }
+    for (const run of this.store.runs()) {
+      const stored = this.store.meta(`prompt_request:${run.run_id}`);
+      if (stored) ids.add(stored);
+    }
+    return ids;
+  }
+
+  private showActivityFact(fact: ThreadActivityFact, known: Set<string>): void {
+    if (!fact.id) return;
     const label = activityFactLabel(fact);
     if (label === "activity" && !fact.payload) return;
+    const body = fact.request_id && known.has(fact.request_id) ? label : `来源会话 · ${label}`;
+    const id = `b-act-${fact.id}`;
+    const existing = this.store.bubble(id);
+    if (existing) {
+      if (existing.body !== body || existing.note !== (fact.payload ?? null)) {
+        this.store.updateBubble(id, { body, note: fact.payload ?? null });
+      }
+      return;
+    }
     this.store.insertBubble({
-      id: `b-act-${fact.id}`,
+      id,
       role: "system",
       kind: "activity",
-      body: label,
+      body,
       client_id: null,
       task_id: null,
       turn_state: "done",
@@ -496,6 +528,59 @@ export class PersonalAgent {
       start_request: null,
       seq: null,
       created_at: fact.occurred_at ?? this.stamp(),
+    });
+  }
+
+  private showSourceMessage(message: ThreadSourceMessage, known: Set<string>): void {
+    if (!message.id || !message.text.trim()) return;
+    const id = `b-src-${message.id}`;
+    const associated = Boolean(message.request_id && known.has(message.request_id));
+    const existing = this.store.bubble(id);
+    if (associated) {
+      if (existing) {
+        if (existing.body !== message.text || existing.kind !== "text") {
+          this.store.updateBubble(id, { body: message.text, note: null });
+        }
+        return;
+      }
+      this.store.insertBubble({
+        id,
+        role: "agent",
+        kind: "text",
+        body: message.text,
+        client_id: null,
+        task_id: null,
+        turn_state: "done",
+        note: null,
+        client_request_id: null,
+        steer_run_id: null,
+        start_request: null,
+        seq: null,
+        created_at: message.occurred_at ?? this.stamp(),
+      });
+      return;
+    }
+    const note = "来源会话，未归属到某一轮";
+    if (existing) {
+      if (existing.body !== message.text || existing.note !== note) {
+        this.store.updateBubble(id, { body: message.text, note });
+      }
+      return;
+    }
+    this.store.insertBubble({
+      id,
+      role: "system",
+      kind: "source",
+      body: message.text,
+      client_id: null,
+      task_id: null,
+      turn_state: "done",
+      note,
+      client_request_id: null,
+      steer_run_id: null,
+      start_request: null,
+      seq: null,
+      created_at: message.occurred_at ?? this.stamp(),
     });
   }
 
@@ -1306,6 +1391,10 @@ export class PersonalAgent {
     });
     const summary = summaries[0];
     const source = page.items.map(sourceThreadId).find((item) => item);
+    const boundRequest = [...page.items].reverse().map(sourceRequestId).find((item) => item);
+    if (boundRequest && this.store.meta(`prompt_request:${run.run_id}`) !== boundRequest) {
+      this.store.setMeta(`prompt_request:${run.run_id}`, boundRequest);
+    }
     const observed = page.items.some(transcriptShowsWork);
     const transcript = [...page.items].reverse().map(transcriptActivityState).find((item) => item);
     const claim = [...page.items].reverse().map(sourceClaim).find((item) => item);
@@ -1791,6 +1880,10 @@ function orderBubbles(rows: BubbleRecord[]): BubbleRecord[] {
   }
   while (index < sequenced.length) ordered.push(sequenced[index++]!);
   return ordered;
+}
+
+function sourceCursorKey(threadId: string): string {
+  return `source_cursor:${threadId}`;
 }
 
 function chainDay(now: Date): string {

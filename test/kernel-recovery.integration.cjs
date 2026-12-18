@@ -100,6 +100,76 @@ describe("sealed DSH answer through the real kernel", { skip: harness ? false : 
       await dsh.close();
     }
   });
+
+  it("shows an assistant line from the source session once, without a second run", { timeout: 60_000 }, async () => {
+    const root = await harness.createRoot();
+    const dsh = await harness.startDshWebStub();
+    const database = join(root, "authority.db");
+    const { app, origin } = await harness.startPersonalApi(database, join(root, "blobs"), {
+      REGENIC_CONNECTOR_PULL_MS: "400",
+    });
+    const agentDir = join(root, "agent");
+    await mkdir(agentDir, { recursive: true });
+    const kernel = createHttpKernel({ origin, personalKey: harness.PERSONAL_API_KEY });
+    let closed = false;
+    const agent = new PersonalAgent({
+      dataDir: agentDir,
+      kernel,
+      now: () => new Date("2026-12-18T05:00:00.000Z"),
+    });
+    try {
+      const installed = await post(origin, "/v1/me/connectors", {
+        connector_type: "dsh-session",
+        config: { transport: "web", base_url: dsh.origin },
+      });
+      assert.equal(installed.status, 201, JSON.stringify(installed.body));
+      await agent.start();
+      await agent.postMessage("CASE-VISIBLE 看一下", "visible-1");
+      const prompt = await waitFor(dsh.prompts, (items) => items.find((item) => JSON.stringify(item).includes("CASE-VISIBLE")));
+      const sessionId = prompt.payload?.args?.request?.sessionId;
+      assert.equal(typeof sessionId, "string");
+      dsh.push(sessionId, turn("turn/start", 10, { turn: 1 }));
+      dsh.push(sessionId, turn("tool/call", 11, { name: "Read", args: { path: "a.ts" } }));
+      dsh.push(sessionId, turn("assistant/message", 12, {
+        turn: 1,
+        message: { content: [{ type: "text", text: "可见回答" }] },
+      }));
+      dsh.push(sessionId, turn("turn/end", 13, { turn: 1, reason: { kind: "completed" } }));
+      ageRuns(database);
+      await waitForInbox(origin, "可见回答");
+      await waitForAgent(agent, () => {
+        const shown = agent.snapshot().bubbles.filter((item) => item.kind === "source" && item.body === "可见回答");
+        return shown.length === 1 ? true : undefined;
+      });
+      const snapshot = agent.snapshot();
+      const answer = snapshot.bubbles.filter((item) => item.body === "可见回答");
+      assert.equal(answer.length, 1);
+      assert.equal(answer[0].kind, "source");
+      assert.equal(answer[0].role, "system");
+      assert.equal(answer[0].note, "来源会话，未归属到某一轮");
+      assert.equal(snapshot.bubbles.some((item) => item.kind === "source" && item.body.includes("用下面的行首回复")), false);
+      assert.equal(snapshot.bubbles.some((item) => item.body === "Still working."), false);
+      assert.equal(dsh.prompts.length, 1);
+      agent.close();
+      closed = true;
+      const restarted = new PersonalAgent({
+        dataDir: agentDir,
+        kernel,
+        now: () => new Date("2026-12-18T05:05:00.000Z"),
+      });
+      try {
+        await restarted.start();
+        assert.equal(restarted.snapshot().bubbles.filter((item) => item.kind === "source" && item.body === "可见回答").length, 1);
+        assert.equal(dsh.prompts.length, 1);
+      } finally {
+        restarted.close();
+      }
+    } finally {
+      if (!closed) agent.close();
+      await app.close();
+      await dsh.close();
+    }
+  });
 });
 
 function turn(type, seq, data) {
@@ -133,7 +203,7 @@ async function waitForInbox(origin, externalId) {
       headers: { "x-regenic-personal-key": harness.PERSONAL_API_KEY },
     });
     const body = await response.json();
-    if (Array.isArray(body) && body.some((item) => item.event?.external_id === externalId)) return;
+    if (Array.isArray(body) && body.some((item) => item.event?.external_id === externalId || item.body_text === externalId)) return;
     await delay(200);
   }
   throw new Error(`inbox never stored ${externalId}`);

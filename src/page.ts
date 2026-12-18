@@ -198,6 +198,9 @@ export function agentPageHtml(): string {
     .activity-fact { margin: 0; color: var(--muted); font-size: 12px; line-height: 18px; }
     .activity-fact summary { cursor: pointer; }
     .activity-fact pre { margin: 6px 0 0; max-height: 160px; overflow: auto; white-space: pre-wrap; word-break: break-word; color: var(--subtle); font: 12px/18px ui-monospace, monospace; }
+    .source-message { align-self: flex-start; max-width: 80%; padding: 8px 12px; border-radius: 12px; box-shadow: inset 0 0 0 1px var(--line-8); }
+    .source-label { color: var(--subtle); font-size: 12px; line-height: 18px; }
+    .source-body { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); font-size: 14px; line-height: 22px; }
     .bubble.card.unresolved { box-shadow: var(--shadow-inline), inset 3px 0 0 var(--orange); }
     .bubble.card.settled { background: transparent; box-shadow: inset 0 0 0 1px var(--line-8); color: var(--muted); }
     .card-title { display: block; margin-bottom: 2px; color: var(--text); font-size: 14px; font-weight: 600; }
@@ -783,6 +786,10 @@ export function agentPageHtml(): string {
         return bubble.note
           ? '<div class="activity-fact"><details><summary>' + escapeText(bubble.body) + '</summary><pre>' + escapeText(bubble.note) + '</pre></details></div>'
           : '<div class="activity-fact">' + escapeText(bubble.body) + '</div>';
+      }
+      if (bubble.kind === "source") {
+        return '<div class="source-message"><div class="source-label">' + escapeText(bubble.note || "来源会话，未归属到某一轮")
+          + '</div><div class="source-body">' + escapeText(bubble.body) + '</div></div>';
       }
       const card = cards.find((item) => item.bubble_id === bubble.id);
       // Older welcome messages may contain a stale executor warning; the live banner owns this state.
