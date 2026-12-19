@@ -61,7 +61,7 @@ async function handle(
       return;
     }
     const body = request.method === "POST" ? await readJson(request) : {};
-    const card = url.pathname.match(/^\/api\/cards\/([^/]+)\/(answer|confirm|cancel|dismiss)$/);
+    const card = url.pathname.match(/^\/api\/cards\/([^/]+)\/(answer|confirm|cancel|dismiss|release|leave)$/);
     if (request.method === "POST" && url.pathname === "/api/messages") {
       await agent.acceptMessages(messageList(body));
       send(response, 201, agent.snapshot());
@@ -84,6 +84,16 @@ async function handle(
     }
     if (request.method === "POST" && card?.[2] === "dismiss") {
       await agent.dismissStarter(decodeURIComponent(card[1] ?? ""));
+      send(response, 200, agent.snapshot());
+      return;
+    }
+    if (request.method === "POST" && card?.[2] === "release") {
+      await agent.releaseUnresolved(decodeURIComponent(card[1] ?? ""));
+      send(response, 200, agent.snapshot());
+      return;
+    }
+    if (request.method === "POST" && card?.[2] === "leave") {
+      await agent.leaveUnresolved(decodeURIComponent(card[1] ?? ""));
       send(response, 200, agent.snapshot());
       return;
     }

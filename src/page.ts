@@ -38,6 +38,24 @@ export function retainCardChoices(
       texts.push({ card: cardId, question: questionId, value: input.value });
     }
   }
+  const open: string[] = [];
+  for (const details of chat.querySelectorAll("details[open]")) {
+    const key = details.getAttribute("data-progress");
+    if (key) open.push(key);
+  }
+  const doc = (chat as { ownerDocument?: RetainDocument }).ownerDocument;
+  const active = doc && doc.activeElement ? doc.activeElement : null;
+  const draft = doc && doc.getElementById ? doc.getElementById("draft") : null;
+  const draftFocused = Boolean(active && draft && active === draft);
+  const draftStart = draftFocused && active && typeof active.selectionStart === "number" ? active.selectionStart : null;
+  const draftEnd = draftFocused && active && typeof active.selectionEnd === "number" ? active.selectionEnd : null;
+  const customHost = active && active !== draft ? active : null;
+  const customQuestion = customHost && customHost.getAttribute("data-custom") != null ? customHost.closest("[data-question]") : null;
+  const customCard = customHost && customQuestion ? customHost.closest("[data-card]") : null;
+  const focusCustom = customCard && customQuestion
+    && customCard.getAttribute("data-card") && customQuestion.getAttribute("data-question")
+    ? { card: customCard.getAttribute("data-card") ?? "", question: customQuestion.getAttribute("data-question") ?? "" }
+    : null;
   if (chat.getAttribute("data-markup") === html) return;
   chat.setAttribute("data-markup", html);
   chat.innerHTML = html;
@@ -59,6 +77,36 @@ export function retainCardChoices(
     const field = question ? question.querySelector("input[data-custom]") : null;
     if (field) field.value = item.value;
   }
+  for (const key of open) {
+    const details = chat.querySelector('details[data-progress="' + quoted(key) + '"]') as { open?: boolean } | null;
+    if (details) details.open = true;
+  }
+  if (draftFocused && draft) {
+    if (typeof draft.focus === "function") draft.focus();
+    if (draftStart != null && draftEnd != null && typeof draft.setSelectionRange === "function") {
+      draft.setSelectionRange(draftStart, draftEnd);
+    }
+  }
+  if (focusCustom) {
+    const question = locate(focusCustom);
+    const field = question ? question.querySelector("input[data-custom]") as { focus?: () => void } | null : null;
+    if (field && typeof field.focus === "function") field.focus();
+  }
+}
+
+interface RetainDocument {
+  activeElement: null | {
+    selectionStart?: number | null;
+    selectionEnd?: number | null;
+    getAttribute(name: string): string | null;
+    closest(selector: string): { getAttribute(name: string): string | null } | null;
+    focus?: () => void;
+    setSelectionRange?: (start: number, end: number) => void;
+  };
+  getElementById(id: string): null | {
+    focus?: () => void;
+    setSelectionRange?: (start: number, end: number) => void;
+  };
 }
 
 export function agentPageHtml(): string {
@@ -188,9 +236,46 @@ export function agentPageHtml(): string {
       color: #fff;
     }
     .bubble.user .note { color: #ffffffd0; opacity: 1; }
-    .activity { display: flex; align-items: center; gap: 9px; color: var(--muted); font-size: 13px; }
-    .activity-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; animation: activity-pulse 1.4s ease-in-out infinite; }
-    .activity.waiting .activity-dot { animation: none; }
+    .activity { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px; color: var(--muted); font-size: 13px; }
+    .activity-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: currentColor; animation: activity-pulse 1.4s ease-in-out infinite; }
+    .activity.waiting .activity-dot, .activity.unresolved .activity-dot, .activity.ended .activity-dot, .activity.failed .activity-dot { animation: none; }
+    .activity.waiting, .activity.unresolved { color: var(--orange); }
+    .activity.failed { color: var(--orange); }
+    .activity-meta { color: var(--subtle); font-size: 12px; }
+    .activity-meta::before { content: "·"; margin-right: 9px; }
+    .activity-fact { margin: 0; color: var(--muted); font-size: 12px; line-height: 18px; }
+    .activity-fact summary, .activity-progress > summary, .card-hint summary, .raw-record > summary { cursor: pointer; }
+    .activity-progress > summary, .card-hint summary, .raw-record > summary { color: var(--subtle); font-size: 12px; }
+    .bubble.answer { font-size: 15px; }
+    .activity-fact pre, .raw-record pre { margin: 6px 0 0; max-height: 160px; overflow: auto; white-space: pre-wrap; word-break: break-word; color: var(--subtle); font: 12px/18px ui-monospace, monospace; }
+    .source-trail {
+      align-self: stretch;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-left: 40px;
+      padding: 8px 12px;
+      border-radius: 12px;
+      box-shadow: inset 0 0 0 1px var(--line-8);
+    }
+    .source-trail.is-plain { padding: 0; border-radius: 0; box-shadow: none; gap: 2px; }
+    .source-trail.source-section { margin-top: 8px; }
+    .bubble.agent:has(.activity) + .source-trail { margin-top: -12px; }
+    .source-label { color: var(--subtle); font-size: 12px; line-height: 18px; }
+    .source-body { max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); font-size: 14px; line-height: 22px; }
+    .source-trail .source-body + .source-body,
+    .source-trail .activity-fact + .source-body,
+    .source-trail .source-body + .activity-fact { padding-top: 6px; box-shadow: inset 0 1px 0 var(--line-8); }
+    .source-trail .source-open { align-self: flex-start; margin: 2px 0 0; padding: 0; }
+    .bubble.card.unresolved { box-shadow: var(--shadow-inline), inset 3px 0 0 var(--orange); }
+    .bubble.card.settled { background: transparent; box-shadow: inset 0 0 0 1px var(--line-8); color: var(--muted); }
+    .card-title { display: block; margin-bottom: 2px; color: var(--text); font-size: 14px; font-weight: 600; }
+    .card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+    .card-actions button:not(.quiet):not(#send):not(.retry) { margin: 0; }
+    .card-actions button.outline:not(#send):not(.retry) { background: transparent; color: var(--text); box-shadow: inset 0 0 0 1px var(--line-8); }
+    .card-actions button.outline:not(#send):not(.retry):hover:not(:disabled) { background: var(--wash-6); }
+    .card-hint { margin-top: 8px; color: var(--subtle); font-size: 12px; line-height: 18px; }
+    button:disabled { opacity: .5; }
     @keyframes activity-pulse { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
     @media (prefers-reduced-motion: reduce) { .activity-dot { animation: none; } }
     .bubble.agent, .bubble.system, .bubble.card.is-starter {
@@ -428,7 +513,7 @@ export function agentPageHtml(): string {
       --chevron: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'><path d='M3 4.5 6 7.5 9 4.5' fill='none' stroke='%23f2f2f266' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/></svg>");
       --spark: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M8 2.2c.4 2.6 1.4 3.6 4 4-2.6.4-3.6 1.4-4 4-.4-2.6-1.4-3.6-4-4 2.6-.4 3.6-1.4 4-4Z' fill='none' stroke='%23f2f2f2' stroke-width='1.3' stroke-linejoin='round'/><path d='M12.6 10.6c.15.9.5 1.25 1.4 1.4-.9.15-1.25.5-1.4 1.4-.15-.9-.5-1.25-1.4-1.4.9-.15 1.25-.5 1.4-1.4Z' fill='%23f2f2f2'/></svg>");
     }
-    :root[data-theme="dark"] button:not(.quiet):not(#send):not(.retry):hover:not(:disabled),
+    :root[data-theme="dark"] button:not(.quiet):not(#send):not(.retry):not(.outline):hover:not(:disabled),
     :root[data-theme="dark"] #send:hover:not(:disabled) { background: #fff; color: #1c1c1c; }
   </style>
 </head>
@@ -672,7 +757,7 @@ export function agentPageHtml(): string {
         return;
       }
       if (button.dataset.act === "thread") {
-        const threadId = card.dataset.thread || "";
+        const threadId = button.dataset.thread || (card && card.dataset.thread) || "";
         const bridge = window.regenic;
         if (threadId && bridge && typeof bridge.openRecord === "function") {
           bridge.openRecord({ target: "thread", record_id: threadId, thread_id: threadId });
@@ -689,6 +774,21 @@ export function agentPageHtml(): string {
           ...(custom ? { custom } : {}),
         };
       });
+      const lock = () => {
+        const group = [...card.querySelectorAll("button[data-act]")].filter((item) => item.dataset.act !== "thread");
+        for (const item of group) item.disabled = true;
+        return () => { for (const item of group) item.disabled = false; };
+      };
+      if (button.dataset.act === "answer" && card.querySelector("[data-unnamed]")) {
+        let note = card.querySelector(".note");
+        if (!note) {
+          note = document.createElement("div");
+          note.className = "note";
+          card.insertBefore(note, card.firstChild);
+        }
+        note.textContent = "有一道题没有可提交的身份，不能提交其余回答";
+        return;
+      }
       if (button.dataset.act === "answer") {
         const problems = validateAnswers([...card.querySelectorAll("[data-question]")].map((item) => ({
           id: item.dataset.question,
@@ -707,11 +807,16 @@ export function agentPageHtml(): string {
           return;
         }
       }
-      await fetch(path, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ answers }),
-      });
+      const unlock = lock();
+      try {
+        await fetch(path, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ answers }),
+        });
+      } finally {
+        unlock();
+      }
       await refresh();
     };
     async function refresh() {
@@ -740,7 +845,7 @@ export function agentPageHtml(): string {
           ? ' <button class="quiet" data-act="stop" data-task="' + escapeAttr(task.id) + '" type="button">停止</button>'
           : "";
         return '<div class="task">' + escapeText(task.title) + " · " + escapeText(task.status_line || task.status) + stop + "</div>";
-      }).join("") + state.bubbles.map((bubble) => renderBubble(bubble, state.cards, state.activities || [])).join(""));
+      }).join("") + renderConversation(state.bubbles, state.cards, state.activities || [], state.sessions || []));
       outgoing = outgoing.filter((item) => !state.bubbles.some((bubble) => bubble.client_id === item.clientId));
       renderOutgoing();
       if (nearBottom) conversation.scrollTop = conversation.scrollHeight;
@@ -752,24 +857,155 @@ export function agentPageHtml(): string {
         memory.setAttribute("data-markup", nextMemory);
       }
     }
+    function renderConversation(bubbles, cards, activities, sessions) {
+      let html = "";
+      const loose = [];
+      for (let index = 0; index < bubbles.length; ) {
+        const bubble = bubbles[index];
+        const projection = bubble.projection;
+        if (projection && projection.association === "unbound") {
+          loose.push(bubble);
+          index += 1;
+          continue;
+        }
+        if (isBoundProgress(bubble) || isShownAnswer(bubble)) {
+          const facts = [];
+          const answers = [];
+          while (index < bubbles.length && (isBoundProgress(bubbles[index]) || isShownAnswer(bubbles[index]))) {
+            if (isShownAnswer(bubbles[index])) answers.push(bubbles[index]);
+            else facts.push(bubbles[index]);
+            index += 1;
+          }
+          for (const answer of answers) html += renderBubble(answer, cards, activities);
+          if (facts.length) html += renderSourceTrail(facts, false, "");
+          continue;
+        }
+        html += renderBubble(bubble, cards, activities);
+        index += 1;
+      }
+      html += renderLooseSources(loose);
+      return html;
+    }
+    function isBoundProgress(bubble) {
+      return bubble.projection && bubble.projection.association === "bound"
+        && (bubble.kind === "activity" || bubble.projection.display === "record");
+    }
+    function isShownAnswer(bubble) {
+      return bubble.kind === "text" && bubble.projection
+        && bubble.projection.entry_kind === "message"
+        && bubble.projection.delivery === "shown";
+    }
+    function renderLooseSources(bubbles) {
+      const groups = [];
+      for (const bubble of bubbles) {
+        const threadId = bubble.projection && bubble.projection.source_thread_id
+          ? bubble.projection.source_thread_id
+          : "";
+        let group = null;
+        for (const item of groups) {
+          if (item.threadId === threadId) group = item;
+        }
+        if (!group) {
+          group = { threadId: threadId, bubbles: [] };
+          groups.push(group);
+        }
+        group.bubbles.push(bubble);
+      }
+      return groups.map((group) => renderSourceTrail(group.bubbles, true, group.threadId)).join("");
+    }
+    function protocolRecord(note) {
+      return typeof note === "string" && /(^|\\n)(?:SAY|NOTE|QUIET|ASK|SEND|TASK|REMEMBER)(?:\\n| )/.test(note);
+    }
+    function renderSourceTrail(group, quoted, threadId) {
+      const message = group.find((item) => item.kind === "source");
+      const boundRecord = message && message.projection && message.projection.display === "record";
+      const boundNotes = boundRecord
+        ? group.filter((item) => item.kind === "source" && item.projection && item.projection.display === "record" && item.note)
+        : [];
+      const rawNote = !boundRecord && message && (message.projection && message.projection.fold_note || protocolRecord(message.note))
+        ? message.note
+        : "";
+      const caption = boundRecord
+        ? ""
+        : message
+          ? (rawNote ? "来源会话，未归属到某一轮" : (message.note || "来源会话，未归属到某一轮"))
+          : (quoted ? "来源会话" : "");
+      const answers = [];
+      const facts = [];
+      for (const item of group) {
+        if (item.kind === "activity") {
+          const text = caption && item.body.indexOf("来源会话 · ") === 0 ? item.body.slice("来源会话 · ".length) : item.body;
+          facts.push(item.note
+            ? '<div class="activity-fact"><details data-progress="' + escapeAttr(item.id) + '"><summary>' + escapeText(text) + '</summary><pre>' + escapeText(item.note) + '</pre></details></div>'
+            : '<div class="activity-fact">' + escapeText(text) + '</div>');
+        } else if (item.body) {
+          answers.push('<div class="source-body">' + escapeText(item.body) + '</div>');
+        }
+      }
+      const factLines = facts.join("");
+      const progressKey = group.map((item) => item.id).join(" ");
+      const progress = factLines
+        ? '<details class="activity-progress" data-progress="' + escapeAttr(progressKey) + '"><summary>进度</summary>' + factLines + '</details>'
+        : "";
+      const record = boundRecord
+        ? boundNotes.map((item) => '<details class="raw-record" data-progress="' + escapeAttr(item.id) + '"><summary>原始记录</summary><pre>' + escapeText(item.note) + "</pre></details>").join("")
+        : (rawNote
+          ? '<details class="raw-record" data-progress="' + escapeAttr(message.id) + '"><summary>原始记录</summary><pre>' + escapeText(rawNote) + "</pre></details>"
+          : "");
+      const head = caption ? '<div class="source-label">' + escapeText(caption) + '</div>' : "";
+      const open = threadId
+        ? '<button class="quiet source-open" data-act="thread" data-thread="' + escapeAttr(threadId) + '" type="button">打开原会话</button>'
+        : "";
+      const section = quoted ? " source-section" : "";
+      return '<div class="source-trail' + section + (message ? "" : " is-plain") + '" data-association="' + (quoted ? "unbound" : "bound") + '">' + head + answers.join("") + record + progress + open + '</div>';
+    }
     function renderBubble(bubble, cards, activities) {
       const card = cards.find((item) => item.bubble_id === bubble.id);
       // Older welcome messages may contain a stale executor warning; the live banner owns this state.
       const body = card && card.type === "starter"
         ? bubble.body.replace(/\\n*还没有能对话的执行器。去应用里装一个 Agent，你留下的话会在它就绪后接着处理。/, "")
         : bubble.body;
-      const klass = bubble.role === "user" ? "user" : "agent";
+      const shownAnswer = bubble.projection && bubble.projection.entry_kind === "message" && bubble.projection.delivery === "shown";
+      const klass = bubble.role === "user" ? "user" : (shownAnswer ? "agent answer" : "agent");
       const status = bubble.note || "";
-      const note = status ? '<span class="note">' + escapeText(status) + "</span>" : "";
+      const raw = bubble.projection && bubble.projection.fold_note
+        || status && /(^|\\n)(?:SAY|NOTE|QUIET|ASK|SEND|TASK|REMEMBER)(?:\\n| )/.test(status);
+      const note = raw
+        ? '<details class="raw-record" data-progress="' + escapeAttr(bubble.id) + '"><summary>原始记录</summary><pre>' + escapeText(status) + "</pre></details>"
+        : (status ? '<span class="note">' + escapeText(status) + "</span>" : "");
       const client = bubble.client_id ? ' data-client="' + escapeAttr(bubble.client_id) + '"' : "";
       if (!card) {
         const activity = activities.find((item) => item.bubble_id === bubble.id);
-        const state = activity && activity.state === "waiting" ? "waiting" : "working";
+        const state = activity && activity.state === "waiting"
+          ? "waiting"
+          : activity && activity.state === "working"
+            ? "working"
+            : activity && activity.state === "unresolved"
+              ? "unresolved"
+              : activity && activity.state === "ended"
+                ? "ended"
+                : activity && activity.state === "failed"
+                  ? "failed"
+                  : "pending";
         const starting = bubble.turn_state === "pending" && bubble.start_request && !bubble.note;
         const showActivity = bubble.role === "user" && (bubble.turn_state === "running" || starting);
-        const label = starting ? "正在启动" : state === "waiting" ? "等待你的回答" : "正在处理";
+        const label = starting
+          ? "正在启动"
+          : state === "waiting"
+            ? "等待你的回答"
+            : state === "unresolved"
+              ? "结果尚未确认"
+              : state === "ended"
+                ? "这一轮已结束"
+                : state === "failed"
+                  ? "这一轮没有完成"
+                  : state === "working"
+                  ? "执行器正在运行"
+                  : "等待执行器响应";
+        const meta = showActivity && !starting ? activityMeta(bubble, activity, state) : "";
         const indicator = showActivity
-          ? '<div class="bubble agent"><div class="activity ' + state + '" role="status"><span class="activity-dot" aria-hidden="true"></span>' + label + '</div></div>'
+          ? '<div class="bubble agent"><div class="activity ' + state + '" role="status"><span class="activity-dot" aria-hidden="true"></span>' + label
+            + (meta ? '<span class="activity-meta">' + escapeText(meta) + "</span>" : "") + '</div></div>'
           : "";
         return '<div class="bubble ' + klass + '"' + client + ">" + escapeText(body) + note + "</div>" + indicator;
       }
@@ -777,8 +1013,26 @@ export function agentPageHtml(): string {
         ? ' data-thread="' + escapeAttr(card.payload.thread_id) + '"'
         : "";
       const starter = card.type === "starter" ? " is-starter" : "";
-      return '<div class="bubble card' + starter + '" data-card="' + escapeAttr(card.id) + '"' + thread + '><div>'
+      const source = card.type === "source"
+        ? (card.payload && card.payload.output === "unresolved" && card.status === "open" ? " unresolved" : " settled")
+        : "";
+      return '<div class="bubble card' + starter + source + '" data-card="' + escapeAttr(card.id) + '"' + thread + '><div>'
         + escapeText(body) + "</div>" + renderCard(card) + "</div>";
+    }
+    function minutesSince(value, now) {
+      const time = Date.parse(String(value || "").split("#")[0]);
+      return Number.isFinite(time) ? Math.max(0, Math.floor((now - time) / 60000)) : null;
+    }
+    function activityMeta(bubble, activity, state) {
+      const now = Date.now();
+      const parts = [];
+      const elapsed = minutesSince(bubble.created_at, now);
+      if (elapsed !== null && elapsed >= 1) parts.push("已 " + elapsed + " 分钟");
+      const updated = activity && activity.updated_at ? minutesSince(activity.updated_at, now) : null;
+      if (updated !== null && (state === "working" || state === "pending")) {
+        parts.push(updated < 1 ? "刚有更新" : "最近更新 " + updated + " 分钟前");
+      }
+      return parts.join(" · ");
     }
     function renderCard(card) {
       if (card.type === "starter") {
@@ -788,6 +1042,25 @@ export function agentPageHtml(): string {
           '<button data-act="suggest" data-text="' + escapeAttr(text) + '" type="button">'
           + escapeText(text) + "</button>"
         ).join(" ");
+      }
+      if (card.type === "source") {
+        const open = card.payload && card.payload.output === "unresolved" && card.status === "open";
+        const waiting = open && Boolean(card.payload.requested);
+        const disabled = waiting ? " disabled" : "";
+        const openThread = card.payload && card.payload.thread_id
+          ? '<button' + (open ? "" : ' class="quiet"') + ' data-act="thread" type="button">打开原会话</button>'
+          : "";
+        const choice = open
+          ? '<button class="outline" data-act="release" type="button"' + disabled + '>先继续</button>'
+            + '<button class="quiet" data-act="leave" type="button"' + disabled + '>结束这一轮</button>'
+          : "";
+        const notice = open && card.payload.notice
+          ? '<div class="note">' + escapeText(card.payload.notice) + "</div>"
+          : "";
+        const hint = open
+          ? '<details class="card-hint"><summary>说明</summary>先继续：不再等这一轮，接着处理你的下一条。结束这一轮：停止并退出。都不会重新执行。</details>'
+          : "";
+        return openThread || choice ? '<div class="card-actions">' + openThread + choice + "</div>" + notice + hint : "";
       }
       const notice = card.payload && card.payload.notice
         ? '<div class="note">' + escapeText(card.payload.notice) + "</div>"
@@ -810,7 +1083,15 @@ export function agentPageHtml(): string {
           multi: false,
           custom: !(card.payload.options || []).length,
         }];
-      return notice + items.map((item) => {
+      const openThread = card.payload && card.payload.thread_id
+        ? '<button class="quiet" data-act="thread" type="button">打开原会话</button>'
+        : "";
+      const rendered = items.map((item) => {
+        const blocked = !item.id || item.read_only === true;
+        if (blocked) {
+          return '<div data-unnamed="1"><div>' + escapeText(item.prompt || "")
+            + '</div><div class="note">这道题没有可提交的身份，不能在这里回答。</div></div>';
+        }
         const options = item.options || [];
         const multi = item.multi === true;
         const custom = item.custom === true || options.length === 0;
@@ -824,7 +1105,10 @@ export function agentPageHtml(): string {
           : "";
         return '<div data-question="' + escapeAttr(item.id) + '"><div>' + escapeText(item.prompt || "")
           + "</div>" + choices + field + "</div>";
-      }).join("") + '<button data-act="answer" type="button">回答</button>';
+      }).join("");
+      const answerable = items.some((item) => item.id && item.read_only !== true);
+      const answer = answerable ? '<button data-act="answer" type="button">回答</button>' : "";
+      return notice + rendered + openThread + (openThread && answer ? " " : "") + answer;
     }
     function statusLabel(card) {
       if (card.type !== "question") {

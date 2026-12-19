@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 export interface BubbleRecord {
   id: string;
   role: "user" | "agent" | "system";
-  kind: "text" | "card" | "handover" | "memory";
+  kind: "text" | "card" | "handover" | "memory" | "activity" | "source";
   body: string;
   client_id: string | null;
   task_id: string | null;
@@ -33,7 +33,22 @@ export interface RunRecord {
   apply_cursor: number;
   /** Version of the action parser used for this run's durable cursor. */
   parser_version: number;
+  /** Whether the executor has reported an open or working turn. */
+  activity_seen: number;
+  /** Latest structured transcript face: working, awaiting_user, or ended. */
+  activity_state: string | null;
   summary: string | null;
+  /** Session the kernel attached to this run. Null when the run has no openable source. */
+  source_thread_id: string | null;
+  /**
+   * `unresolved`: the kernel said output is not proven.
+   * `released`: the user continued or left, so this run no longer blocks the next turn.
+   */
+  output_state: string | null;
+  /** Serialized result projection and citations, committed with items_cursor. Legacy rows contain string arrays. */
+  more_messages: string | null;
+  /** Newest kernel time on an item of this run. Not proof of output. */
+  last_item_at: string | null;
   items_cursor: number;
 }
 
@@ -49,10 +64,22 @@ export interface TaskRecord {
   start_request: string | null;
 }
 
+/** One trigger of a schedule. Saved before the assistant decides whether to show it. */
+export interface DeliveryRecord {
+  key: string;
+  schedule_id: string;
+  run_id: string;
+  destination_id: string;
+  body: string | null;
+  disposition: "notify" | "quiet" | "cancelled";
+  shown: number;
+  created_at: string;
+}
+
 export interface CardRecord {
   id: string;
   bubble_id: string;
-  type: "question" | "send" | "starter";
+  type: "question" | "send" | "starter" | "source";
   status: string;
   run_id: string | null;
   question_id: string | null;
@@ -99,7 +126,13 @@ export class AgentStore {
         applied INTEGER NOT NULL,
         apply_cursor INTEGER NOT NULL DEFAULT 0,
         parser_version INTEGER NOT NULL DEFAULT 1,
+        activity_seen INTEGER NOT NULL DEFAULT 0,
+        activity_state TEXT,
         summary TEXT,
+        source_thread_id TEXT,
+        output_state TEXT,
+        more_messages TEXT,
+        last_item_at TEXT,
         items_cursor INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS tasks (
@@ -122,6 +155,16 @@ export class AgentStore {
         client_request_id TEXT,
         payload TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS deliveries (
+        key TEXT PRIMARY KEY,
+        schedule_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        destination_id TEXT NOT NULL,
+        body TEXT,
+        disposition TEXT NOT NULL,
+        shown INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
     `);
     this.ensureColumn(
       "runs",
@@ -133,6 +176,16 @@ export class AgentStore {
       "parser_version",
       "ALTER TABLE runs ADD COLUMN parser_version INTEGER NOT NULL DEFAULT 1",
     );
+    this.ensureColumn(
+      "runs",
+      "activity_seen",
+      "ALTER TABLE runs ADD COLUMN activity_seen INTEGER NOT NULL DEFAULT 0",
+    );
+    this.ensureColumn("runs", "source_thread_id", "ALTER TABLE runs ADD COLUMN source_thread_id TEXT");
+    this.ensureColumn("runs", "output_state", "ALTER TABLE runs ADD COLUMN output_state TEXT");
+    this.ensureColumn("runs", "activity_state", "ALTER TABLE runs ADD COLUMN activity_state TEXT");
+    this.ensureColumn("runs", "more_messages", "ALTER TABLE runs ADD COLUMN more_messages TEXT");
+    this.ensureColumn("runs", "last_item_at", "ALTER TABLE runs ADD COLUMN last_item_at TEXT");
     this.ensureColumn("tasks", "start_request", "ALTER TABLE tasks ADD COLUMN start_request TEXT");
     this.ensureColumn("bubbles", "start_request", "ALTER TABLE bubbles ADD COLUMN start_request TEXT");
     this.ensureColumn("bubbles", "seq", "ALTER TABLE bubbles ADD COLUMN seq INTEGER");
@@ -182,6 +235,10 @@ export class AgentStore {
     return this.one<BubbleRecord>(`SELECT * FROM bubbles WHERE id = ?`, id);
   }
 
+  deleteBubble(id: string): void {
+    this.db.prepare(`DELETE FROM bubbles WHERE id = ?`).run(id);
+  }
+
   insertBubble(row: BubbleRecord): void {
     this.db.prepare(`
       INSERT INTO bubbles (
@@ -206,20 +263,25 @@ export class AgentStore {
 
   updateBubble(
     id: string,
-    patch: Partial<Pick<BubbleRecord, "turn_state" | "note" | "client_request_id" | "steer_run_id" | "start_request">>,
+    patch: Partial<Pick<BubbleRecord, "role" | "kind" | "body" | "task_id" | "turn_state" | "note" | "client_request_id" | "steer_run_id" | "start_request" | "created_at">>,
   ): void {
     const current = this.one<BubbleRecord>(`SELECT * FROM bubbles WHERE id = ?`, id);
     if (!current) return;
     this.db.prepare(`
       UPDATE bubbles
-      SET turn_state = ?, note = ?, client_request_id = ?, steer_run_id = ?, start_request = ?
+      SET role = ?, kind = ?, body = ?, task_id = ?, turn_state = ?, note = ?, client_request_id = ?, steer_run_id = ?, start_request = ?, created_at = ?
       WHERE id = ?
     `).run(
+      patch.role ?? current.role,
+      patch.kind ?? current.kind,
+      patch.body ?? current.body,
+      patch.task_id === undefined ? current.task_id : patch.task_id,
       patch.turn_state ?? current.turn_state,
       patch.note === undefined ? current.note : patch.note,
       patch.client_request_id === undefined ? current.client_request_id : patch.client_request_id,
       patch.steer_run_id === undefined ? current.steer_run_id : patch.steer_run_id,
       patch.start_request === undefined ? current.start_request : patch.start_request,
+      patch.created_at ?? current.created_at,
       id,
     );
   }
@@ -262,11 +324,11 @@ export class AgentStore {
   insertRun(row: RunRecord): void {
     this.db.prepare(`
       INSERT INTO runs (
-        run_id, chain_id, role, bubble_id, task_id, executor_id, status, applied, apply_cursor, parser_version, summary, items_cursor
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        run_id, chain_id, role, bubble_id, task_id, executor_id, status, applied, apply_cursor, parser_version, activity_seen, activity_state, summary, source_thread_id, output_state, more_messages, last_item_at, items_cursor
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       row.run_id, row.chain_id, row.role, row.bubble_id, row.task_id,
-      row.executor_id, row.status, row.applied, row.apply_cursor, row.parser_version, row.summary, row.items_cursor,
+      row.executor_id, row.status, row.applied, row.apply_cursor, row.parser_version, row.activity_seen, row.activity_state, row.summary, row.source_thread_id, row.output_state, row.more_messages, row.last_item_at, row.items_cursor,
     );
   }
 
@@ -276,17 +338,23 @@ export class AgentStore {
 
   updateRun(
     runId: string,
-    patch: Partial<Pick<RunRecord, "status" | "applied" | "apply_cursor" | "summary" | "items_cursor">>,
+    patch: Partial<Pick<RunRecord, "status" | "applied" | "apply_cursor" | "activity_seen" | "activity_state" | "summary" | "source_thread_id" | "output_state" | "more_messages" | "last_item_at" | "items_cursor">>,
   ): void {
     const current = this.one<RunRecord>(`SELECT * FROM runs WHERE run_id = ?`, runId);
     if (!current) return;
     this.db.prepare(`
-      UPDATE runs SET status = ?, applied = ?, apply_cursor = ?, summary = ?, items_cursor = ? WHERE run_id = ?
+      UPDATE runs SET status = ?, applied = ?, apply_cursor = ?, activity_seen = ?, activity_state = ?, summary = ?, source_thread_id = ?, output_state = ?, more_messages = ?, last_item_at = ?, items_cursor = ? WHERE run_id = ?
     `).run(
       patch.status ?? current.status,
       patch.applied ?? current.applied,
       patch.apply_cursor ?? current.apply_cursor,
+      patch.activity_seen ?? current.activity_seen,
+      patch.activity_state === undefined ? current.activity_state : patch.activity_state,
       patch.summary === undefined ? current.summary : patch.summary,
+      patch.source_thread_id === undefined ? current.source_thread_id : patch.source_thread_id,
+      patch.output_state === undefined ? current.output_state : patch.output_state,
+      patch.more_messages === undefined ? current.more_messages : patch.more_messages,
+      patch.last_item_at === undefined ? current.last_item_at : patch.last_item_at,
       patch.items_cursor ?? current.items_cursor,
       runId,
     );
@@ -309,6 +377,41 @@ export class AgentStore {
 
   tasks(): TaskRecord[] {
     return this.db.prepare(`SELECT * FROM tasks ORDER BY id`).all() as unknown as TaskRecord[];
+  }
+
+  delivery(key: string): DeliveryRecord | null {
+    return this.one<DeliveryRecord>(`SELECT * FROM deliveries WHERE key = ?`, key);
+  }
+
+  deliveries(): DeliveryRecord[] {
+    return this.db.prepare(`SELECT * FROM deliveries ORDER BY created_at, key`).all() as unknown as DeliveryRecord[];
+  }
+
+  updateDelivery(
+    key: string,
+    patch: Partial<Pick<DeliveryRecord, "body" | "disposition" | "shown">>,
+  ): void {
+    const current = this.delivery(key);
+    if (!current) return;
+    this.db.prepare(`
+      UPDATE deliveries SET body = ?, disposition = ?, shown = ? WHERE key = ?
+    `).run(
+      patch.body === undefined ? current.body : patch.body,
+      patch.disposition ?? current.disposition,
+      patch.shown === undefined ? current.shown : patch.shown,
+      key,
+    );
+  }
+
+  insertDelivery(row: DeliveryRecord): void {
+    this.db.prepare(`
+      INSERT INTO deliveries (
+        key, schedule_id, run_id, destination_id, body, disposition, shown, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      row.key, row.schedule_id, row.run_id, row.destination_id,
+      row.body, row.disposition, row.shown, row.created_at,
+    );
   }
 
   updateTask(
@@ -345,6 +448,10 @@ export class AgentStore {
 
   card(id: string): CardRecord | null {
     return this.one<CardRecord>(`SELECT * FROM cards WHERE id = ?`, id);
+  }
+
+  deleteCard(id: string): void {
+    this.db.prepare(`DELETE FROM cards WHERE id = ?`).run(id);
   }
 
   cardByQuestion(runId: string, questionId: string): CardRecord | null {
