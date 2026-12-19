@@ -252,9 +252,16 @@ export interface KernelPort {
    * Absent when this kernel has no such feed. An empty page is not a new report.
    * This does not start a run.
    */
+  /**
+   * One page of schedule triggers.
+   * `page` still has a successor. `caught_up` is an empty page.
+   * `unavailable` keeps the cursor and must not be treated as caught up.
+   * `unsupported` means this process has never received the feed.
+   */
   listScheduleDeliveries?(after: string | null): Promise<{
     deliveries: ScheduleDelivery[];
     cursor: string | null;
+    status?: "page" | "caught_up" | "unavailable" | "unsupported";
   }>;
   stopRun(runId: string): Promise<RunSnapshot>;
   answerRun(runId: string, input: AnswerInput): Promise<AnswerReceipt>;
@@ -465,7 +472,7 @@ export function createHttpKernel(options: {
   const origin = options.origin.replace(/\/$/, "");
   const request = options.fetch ?? fetch;
   const moves = watchItemMoves(origin, options.personalKey);
-  let schedules: "unknown" | "absent" = "unknown";
+  let schedules: "unknown" | "present" | "unsupported" = "unknown";
   return {
     listExecutors: async () => {
       const body = await call(request, origin, options.personalKey, "GET", "/v1/me/executors");
@@ -537,19 +544,21 @@ export function createHttpKernel(options: {
     itemMoves: moves.itemMoves,
     close: moves.close,
     listScheduleDeliveries: async (after) => {
-      if (schedules === "absent") return { deliveries: [], cursor: after };
+      if (schedules === "unsupported") return { deliveries: [], cursor: after, status: "unsupported" };
       const query = after ? `?after=${encodeURIComponent(after)}` : "";
       try {
         const body = await call(request, origin, options.personalKey, "GET", `/v1/me/schedule-deliveries${query}`);
-        return readScheduleDeliveries(body, after);
+        schedules = "present";
+        const page = readScheduleDeliveries(body, after);
+        return { ...page, status: page.deliveries.length === 0 ? "caught_up" : "page" };
       } catch (error) {
         const missing = error instanceof KernelRequestError
           && (error.httpStatus === 404 || error.httpStatus === 405 || error.httpStatus === 501);
-        if (missing) {
-          schedules = "absent";
-          return { deliveries: [], cursor: after };
+        if (missing && schedules === "unknown") {
+          schedules = "unsupported";
+          return { deliveries: [], cursor: after, status: "unsupported" };
         }
-        throw error;
+        return { deliveries: [], cursor: after, status: "unavailable" };
       }
     },
     listItems: async (runId, after) => {

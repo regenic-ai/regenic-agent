@@ -71,10 +71,9 @@ export class DeliverySync {
   }
 
   /**
-   * Destination is the conversation. The original request is separate.
-   * An explicit message id, or a schedule already bound to one, is that request.
-   * A source thread names the conversation. One run on it is the request.
-   * Several runs leave the request unset instead of picking the earliest.
+   * The destination is confirmed on its own. A saved request binding cannot
+   * make an unknown destination deliverable. It is used as the citation only
+   * when that message belongs to the destination that was just confirmed.
    */
   private resolve(destinationId: string, scheduleId: string): { known: boolean; request: string | null } {
     const direct = this.store.bubble(destinationId);
@@ -82,11 +81,13 @@ export class DeliverySync {
       this.store.setMeta(`schedule_origin:${scheduleId}`, direct.id);
       return { known: true, request: requestText(direct) };
     }
-    const boundId = this.store.meta(`schedule_origin:${scheduleId}`);
-    const bound = boundId ? this.store.bubble(boundId) : null;
-    if (bound) return { known: true, request: requestText(bound) };
     const runs = this.store.runs().filter((item) => item.source_thread_id === destinationId && item.bubble_id);
     if (runs.length === 0) return { known: false, request: null };
+    const boundId = this.store.meta(`schedule_origin:${scheduleId}`);
+    const bound = boundId ? this.store.bubble(boundId) : null;
+    if (bound && runs.some((item) => item.bubble_id === bound.id)) {
+      return { known: true, request: requestText(bound) };
+    }
     if (runs.length > 1) return { known: true, request: null };
     const only = this.store.bubble(runs[0]?.bubble_id ?? "");
     if (!only) return { known: false, request: null };

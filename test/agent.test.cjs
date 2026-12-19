@@ -2947,6 +2947,167 @@ describe("personal agent", () => {
     }
   });
 
+  it("keeps the current task running while an older round is reread", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    let current = agent;
+    try {
+      await current.postMessage("订房", "room-live");
+      kernel.complete(kernel.starts[0].returned.run_id, "TASK 订房\n选酒店");
+      await current.poll();
+      const first = kernel.starts.find((item) => item.task.includes("选酒店"));
+      kernel.complete(first.returned.run_id, "ASK\n选房型？\n- 大床\n- 双床");
+      await current.poll();
+      const card = current.snapshot().cards.find((item) => item.type === "question");
+      await current.answer(card.id, [{ id: "choice", selected: ["大床"] }]);
+      const room = () => current.snapshot().tasks.find((task) => task.title === "订房");
+      const second = kernel.starts.filter((item) => item.chainId === first.chainId)[1].returned.run_id;
+      assert.equal(room().status, "running");
+      assert.equal(room().status_line, "正在继续");
+      assert.equal(room().run_id, second);
+      assert.equal(kernel.runs.get(second).status, "running");
+      kernel.pushItem(first.returned.run_id, {
+        seq: 1,
+        kind: "result",
+        body: { summary: "SAY\n大床已记下", evidence_event_ids: ["room-1"] },
+      });
+      await current.poll();
+      assert.equal(room().status, "running");
+      assert.equal(room().status_line, "正在继续");
+      assert.equal(room().run_id, second);
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("大床已记下")), true);
+      const starts = kernel.starts.length;
+      current.close();
+      current = new PersonalAgent({ dataDir, kernel });
+      await current.start();
+      const restored = () => current.snapshot().tasks.find((task) => task.title === "订房");
+      assert.equal(restored().status, "running");
+      assert.equal(restored().status_line, "正在继续");
+      assert.equal(restored().run_id, second);
+      await current.poll();
+      assert.equal(restored().status, "running");
+      assert.equal(restored().status_line, "正在继续");
+      kernel.complete(second, "SAY\n已订大床");
+      await current.poll();
+      assert.equal(restored().status, "done");
+      assert.equal(restored().status_line, "已完成");
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("已订大床")), true);
+      assert.equal(kernel.starts.length, starts);
+    } finally {
+      current.close();
+    }
+  });
+
+  it("does not deliver to an unknown destination on a known schedule", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    let current = agent;
+    try {
+      await current.postMessage("每天调研", "bind-daily");
+      const dailyRun = kernel.starts[0].returned.run_id;
+      kernel.runs.get(dailyRun).source_thread_id = "sess-daily";
+      kernel.complete(dailyRun, "SAY\n已设置每日调研");
+      await current.poll();
+      await current.postMessage("先汇总发票", "bind-other");
+      const otherRun = kernel.starts[1].returned.run_id;
+      kernel.runs.get(otherRun).source_thread_id = "sess-other";
+      kernel.complete(otherRun, "SAY\n发票好了");
+      await current.poll();
+      const dailyBubble = current.snapshot().bubbles.find((bubble) => bubble.body === "每天调研").id;
+      const starts = kernel.starts.length;
+      kernel.pushDelivery({
+        key: "daily/1",
+        schedule_id: "daily",
+        run_id: "run-daily-1",
+        destination_id: dailyBubble,
+        body: "今日调研",
+        disposition: "notify",
+      });
+      kernel.pushDelivery({
+        key: "daily/2",
+        schedule_id: "daily",
+        run_id: "run-daily-2",
+        destination_id: "never-seen-thread",
+        body: "不该出现",
+        disposition: "notify",
+      });
+      kernel.pushDelivery({
+        key: "daily/3",
+        schedule_id: "daily",
+        run_id: "run-daily-3",
+        destination_id: "sess-other",
+        body: "发票进展",
+        disposition: "notify",
+      });
+      await current.poll();
+      assert.equal(
+        current.snapshot().bubbles.find((bubble) => bubble.id === "b-del-daily/1").body,
+        "今日调研\n\n关于「每天调研」",
+      );
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("不该出现")), false);
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "daily/2").shown, 0);
+      assert.equal(
+        current.snapshot().bubbles.find((bubble) => bubble.id === "b-del-daily/3").body,
+        "发票进展\n\n关于「先汇总发票」",
+      );
+      current.close();
+      current = new PersonalAgent({ dataDir, kernel });
+      await current.start();
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("不该出现")), false);
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "daily/2").shown, 0);
+      kernel.pushDelivery({
+        key: "daily/1",
+        schedule_id: "daily",
+        run_id: "run-daily-1",
+        destination_id: dailyBubble,
+        body: "今日调研",
+        disposition: "notify",
+      });
+      kernel.pushDelivery({
+        key: "daily/2",
+        schedule_id: "daily",
+        run_id: "run-daily-2",
+        destination_id: "never-seen-thread",
+        body: "不该出现",
+        disposition: "cancelled",
+      });
+      kernel.pushDelivery({
+        key: "daily/4",
+        schedule_id: "daily",
+        run_id: "run-daily-4",
+        destination_id: "never-seen-thread",
+        body: "稍后出现",
+        disposition: "notify",
+      });
+      await current.poll();
+      assert.equal(current.snapshot().bubbles.filter((bubble) => bubble.id === "b-del-daily/1").length, 1);
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "daily/2").disposition, "cancelled");
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "daily/4").shown, 0);
+      current.close();
+      const { DatabaseSync } = require("node:sqlite");
+      const db = new DatabaseSync(join(dataDir, "agent.db"));
+      db.prepare("UPDATE runs SET source_thread_id = ? WHERE run_id = ?").run("never-seen-thread", dailyRun);
+      db.close();
+      current = new PersonalAgent({ dataDir, kernel });
+      await current.start();
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("不该出现")), false);
+      const later = current.snapshot().bubbles.filter((bubble) => bubble.id === "b-del-daily/4");
+      assert.equal(later.length, 1);
+      assert.equal(later[0].body, "稍后出现\n\n关于「每天调研」");
+      kernel.pushDelivery({
+        key: "daily/4",
+        schedule_id: "daily",
+        run_id: "run-daily-4",
+        destination_id: "never-seen-thread",
+        body: "稍后出现",
+        disposition: "notify",
+      });
+      await current.poll();
+      assert.equal(current.snapshot().bubbles.filter((bubble) => bubble.id === "b-del-daily/4").length, 1);
+      assert.equal(kernel.starts.length, starts);
+    } finally {
+      current.close();
+    }
+  });
+
   it("records a cancelled schedule without a reminder", async () => {
     const { agent, kernel } = await openAgent();
     try {
@@ -5819,6 +5980,141 @@ describe("kernel http client", () => {
       assert.deepEqual(page.cursor, { at: "2026-12-18T02:03:00.000Z", id: "evt-status" });
     } finally {
       server.close();
+    }
+  });
+
+  it("does not show a delivery when the next schedule page is unavailable", async () => {
+    const { createServer } = require("node:http");
+    const { mkdtemp } = require("node:fs/promises");
+    const { tmpdir } = require("node:os");
+    const { join } = require("node:path");
+    let destination = "";
+    let phase = "idle";
+    const server = createServer((request, response) => {
+      const url = new URL(request.url ?? "/", "http://127.0.0.1");
+      request.resume();
+      if (url.pathname === "/v1/me/executors") {
+        response.end(JSON.stringify([{
+          executor_type: "inst-http",
+          label: { literal: "Remote" },
+          capabilities: { interactive: true, steer: false, cancel: true, prompts: false },
+        }]));
+        return;
+      }
+      if (request.method === "POST" && url.pathname === "/v1/me/runs") {
+        response.end(JSON.stringify({
+          run_id: "run-feed",
+          chain_id: "front-feed",
+          executor_id: "inst-http",
+          status: "running",
+          questions: [],
+        }));
+        return;
+      }
+      if (request.method === "GET" && url.pathname === "/v1/me/runs/run-feed") {
+        response.end(JSON.stringify({
+          run_id: "run-feed",
+          chain_id: "front-feed",
+          executor_id: "inst-http",
+          status: "completed",
+          questions: [],
+          result: {},
+        }));
+        return;
+      }
+      if (request.method === "GET" && url.pathname === "/v1/me/runs/run-feed/items") {
+        response.end(JSON.stringify({ items: [], cursor: 0 }));
+        return;
+      }
+      if (url.pathname === "/v1/me/schedule-deliveries") {
+        const after = url.searchParams.get("after");
+        const send = (deliveries, cursor) => {
+          response.end(JSON.stringify({ deliveries, cursor }));
+        };
+        const notify = (key, body) => ({
+          key,
+          schedule_id: "daily",
+          run_id: `run-${key}`,
+          destination_id: destination,
+          body,
+          disposition: "notify",
+        });
+        if (phase === "idle" || !destination) {
+          send([], after);
+          return;
+        }
+        if (phase === "miss-page") {
+          if (!after) {
+            send([notify("daily/miss", "不该出现")], "1");
+            return;
+          }
+          phase = "miss-cancel";
+          response.writeHead(404, { "content-type": "application/json" });
+          response.end(JSON.stringify({ error: { code: "missing", message: "missing" } }));
+          return;
+        }
+        if (phase === "miss-cancel") {
+          if (after === "1") {
+            send([{ ...notify("daily/miss", "不该出现"), disposition: "cancelled" }], "2");
+            return;
+          }
+          phase = "ok-page";
+          send([], "2");
+          return;
+        }
+        if (phase === "ok-page") {
+          if (after === "2") {
+            send([notify("daily/ok", "可以出现")], "3");
+            return;
+          }
+          phase = "ok-recover";
+          response.writeHead(404, { "content-type": "application/json" });
+          response.end(JSON.stringify({ error: { code: "missing", message: "missing" } }));
+          return;
+        }
+        if (phase === "ok-recover") {
+          send([], after ?? "3");
+          return;
+        }
+      }
+      response.writeHead(404, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: { code: "missing", message: "missing" } }));
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-http-feed-"));
+    const kernel = createHttpKernel({
+      origin: `http://127.0.0.1:${server.address().port}`,
+      personalKey: "key",
+    });
+    const current = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-18T09:00:00.000Z"),
+    });
+    try {
+      await current.start();
+      await current.postMessage("每天调研", "http-feed");
+      await current.poll();
+      destination = current.snapshot().bubbles.find((bubble) => bubble.body === "每天调研").id;
+      phase = "miss-page";
+      await current.poll();
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("不该出现")), false);
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "daily/miss").shown, 0);
+      await current.poll();
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("不该出现")), false);
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "daily/miss").disposition, "cancelled");
+      await current.poll();
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("可以出现")), false);
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "daily/ok").shown, 0);
+      await current.poll();
+      const shown = current.snapshot().bubbles.filter((bubble) => bubble.body.includes("可以出现"));
+      assert.equal(shown.length, 1);
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "daily/ok").shown, 1);
+      await current.poll();
+      assert.equal(current.snapshot().bubbles.filter((bubble) => bubble.body.includes("可以出现")).length, 1);
+    } finally {
+      current.close();
+      await new Promise((resolve) => server.close(resolve));
     }
   });
 });

@@ -6,6 +6,7 @@ import { DELIVERY_READ_LIMIT, DeliverySync } from "./delivery-sync";
 import { KernelRequestError, sourceClaim, sourceOutputUnresolved, sourceRequestId, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput } from "./kernel";
 import type { EntryProjection } from "./projection";
 import { MessageProjector, collectResults } from "./message-projector";
+import { nextTaskFace } from "./task-state";
 import { parseStartRequest } from "./start-request";
 import { MemoryFiles } from "./memory";
 import { dropStoredOutgoing, readOutgoing, rememberOutgoing } from "./outbox";
@@ -900,17 +901,15 @@ export class PersonalAgent {
     }
     if (latest.role !== "task" || !latest.task_id) return;
     const task = this.store.task(latest.task_id);
-    if (!task || task.status === "stopped" || task.status === "stopping" || task.status === "failed") return;
-    if (this.taskWaiting(latest.run_id)) return;
-    if (face === "visible") {
-      this.store.updateTask(task.id, { status: "done", status_line: "已完成" });
-      return;
-    }
-    if (face === "silent") {
-      this.store.updateTask(task.id, { status: "done", status_line: "无新内容" });
-      return;
-    }
-    if (task.status === "done") this.store.updateTask(task.id, { status_line: "正在同步结果" });
+    if (!task) return;
+    const next = nextTaskFace({
+      taskRunId: task.run_id,
+      runId: latest.run_id,
+      taskStatus: task.status,
+      face,
+      waiting: this.taskWaiting(latest.run_id),
+    });
+    if (next) this.store.updateTask(task.id, next);
   }
 
   /** A protocol question is still open, so the task line stays on that wait. */
@@ -937,12 +936,14 @@ export class PersonalAgent {
     try {
       for (let pageNo = 0; pageNo < DELIVERY_READ_LIMIT && !caughtUp; pageNo += 1) {
         const page = await this.step(() => this.kernel.listScheduleDeliveries!(after));
-        if (page.deliveries.length === 0) {
+        const status = page.status ?? (page.deliveries.length === 0 ? "caught_up" : "page");
+        if (status === "unavailable") return;
+        if (status === "unsupported" || status === "caught_up") {
           caughtUp = true;
           break;
         }
         for (const delivery of page.deliveries) this.deliveries.ingest(delivery);
-        if (!page.cursor || page.cursor === after) break;
+        if (!page.cursor || page.cursor === after) return;
         this.store.setMeta("delivery_cursor", page.cursor);
         after = page.cursor;
       }
