@@ -1,0 +1,143 @@
+# Regenic Agent architecture
+
+[Overview](../README.md) · [简体中文](ARCHITECTURE.zh-CN.md)
+
+A run can finish before its answer arrives. The app tracks execution, the messages it has read, and what the user can see separately. If an executor finishes with an empty summary, the app can show a pending result and later display the answer without starting the task again.
+
+## 1. Component boundaries
+
+```mermaid
+flowchart TB
+  UI["Desktop page · page.ts"] -->|"Post a message or read state"| API["Local HTTP server · server.ts"]
+  API --> A["PersonalAgent · agent.ts"]
+  A --> K["Kernel client · kernel.ts"]
+  K <-->|"HTTP and SSE"| Core["Regenic core"]
+  Core <--> E["Executor connector"]
+  A --> S["Read selection · conversation-sync.ts"]
+  A --> P["MessageProjector · message-projector.ts"]
+  P --> D["Entry identity and display · projection.ts"]
+  P --> T["Reply parsing · protocol.ts"]
+  A --> T
+  A --> DB[("Local SQLite · store.ts")]
+  P --> DB
+```
+
+The desktop page posts to `/api/messages` and reads `/api/state`. The [server](../src/server.ts) polls the [agent](../src/agent.ts) every two seconds by default, even while the page is closed if the app process is running. The [kernel client](../src/kernel.ts) owns the connection to Regenic. The page never needs to open an executor session.
+
+[Conversation sync](../src/conversation-sync.ts) selects runs to read. The agent still drives pagination, retries and persistence. The [projector](../src/message-projector.ts) updates local entries. Replaying sealed results must never send a message, create a task or write a memory.
+
+## 2. Messages, events and evidence
+
+```mermaid
+flowchart TD
+  C["Core"] --> M["Source message"]
+  C --> A["Activity event"]
+  C --> R["Run item"]
+  C --> W["run.updated"]
+  W -->|"Wake reader"| Q["Read items after cursor"]
+  Q --> R
+  M --> B{"Request matches in this thread?"}
+  B -->|Yes| V["Bound answer or folded record"]
+  B -->|No| U["Unbound source"]
+  U -->|"Binding arrives"| B
+  A --> P["Progress and activity details"]
+  R -->|"Source binding"| B
+  R -->|"Result with one cited event"| V
+  C -->|"Run snapshot with questions"| H["Question card"]
+```
+
+A source message carries content. Activity describes work. An SSE event wakes the reader. These have different effects even when they refer to one run. [Entry projection](../src/projection.ts) keeps association, entry kind, delivery and display separate.
+
+| Identity | Purpose |
+| --- | --- |
+| `run_id` and item `seq` | Resume one execution log after the stored cursor. |
+| Source thread and `request_id` | Match a turn within a reused session. Leave uncertain ownership visible in the source section. |
+| Source event ID | Use `b-src-…` for a message and `b-act-…` for an activity. Identical text can come from separate events. |
+| `evidence_event_ids` | Exactly one distinct ID can link a result to a source bubble. Multiple IDs do not identify one primary message. |
+
+The [text protocol](../src/protocol.ts) still interprets directives in executor replies. A bound `SAY` supplies visible text, `NOTE` can be folded, and `QUIET` contributes no answer. An operation in the source record does not prove it succeeded. Use request identity for ownership and execution receipts for outcomes.
+
+## 3. Late answers and reconnects
+
+```mermaid
+sequenceDiagram
+  participant K as Core
+  participant C as Kernel client
+  participant A as Agent
+  participant S as Local store
+  A->>S: Save completed run and item cursor
+  C->>K: GET /v1/me/events
+  alt Update received
+    K-->>C: run.updated with run_id
+    A->>C: Collect pending IDs on poll
+    C-->>A: Runs to wake
+  else Missed notice or unavailable stream
+    A->>S: Read rotating scan position and unfinished reads
+  end
+  loop Each selected run
+    A->>C: Read after saved sequence
+    C->>K: GET /v1/me/runs/{id}/items?after=N
+    K-->>C: Items and cursor
+    C-->>A: Page
+    A->>S: Persist cursor and result plan, project replies
+  end
+  opt Page budget reached or read failed
+    A->>S: Save follow-up for a later poll
+  end
+```
+
+The rotation covers **completed, applied front runs**. Each poll selects notified and unfinished runs plus up to four other eligible cursors. This limit applies to the extra scan only. A selected run can read 20 pages of up to 100 items per pass. A full page at the pass limit sets `item_more`. Failures set `item_retry`. The next pass can continue without another event.
+
+Transient stream errors trigger reconnects with backoff. Unsupported endpoints use polling. After restart, saved cursors and follow-up flags survive, while in-memory SSE notices do not. A quiet poll says nothing about future arrivals.
+
+## 4. Message revisions and replay
+
+```mermaid
+flowchart TD
+  R["Result with summary"] --> I{"Single cited identity?"}
+  I -->|No| F["Unlinked reply fallback"]
+  I -->|Yes| N{"New ID or higher revision?"}
+  N -->|No| X["Keep current version"]
+  N -->|Yes| H["Retain highest revision"]
+  H --> P{"Visible paragraphs?"}
+  P -->|Yes| V["Replace all paragraphs for this ID"]
+  P -->|No| Z["Remove paragraphs and keep revision"]
+  F --> D["Save result plan"]
+  V --> D
+  Z --> D
+  D --> B["Update conversation bubbles"]
+```
+
+For example, revision 2 replaces both paragraphs of revision 1. A revision 3 with only `QUIET` hides them. Replaying revision 1 must not restore them. The [projector](../src/message-projector.ts) records the highest seen revision even when no paragraph remains.
+
+**Compatibility limit.** Revision ordering requires the producer to supply a comparable `revision`. Missing versions default to zero. A producer sending only a summary and evidence IDs cannot express a later edit through this field. Unlinked replies also lack a stable source identity.
+
+## 5. Background work and proactive delivery
+
+Solid arrows show current app-managed work. Dashed arrows show the proposed path for independent schedules and notification preferences.
+
+```mermaid
+flowchart TD
+  U["User request"] --> T["Task with origin_bubble_id"]
+  T --> R["Background run"]
+  R --> Q{"Needs user input?"}
+  Q -->|Yes| C["Question card"]
+  C -->|"Answer"| R
+  Q -->|No| P["Project task result with task_id"]
+  P --> B["Conversation with original request"]
+  U -.-> G["Schedule and destination conversation"]
+  G -.-> F["New run per trigger"]
+  F -.-> D["Durable delivery record"]
+  D -.-> B
+  D -.-> N["Unread or notification policy"]
+  N -.-> L["User feedback"]
+  L -.-> N
+```
+
+A task can finish while the user is discussing something else. Its result keeps the task ID and refers to the originating request. A confirmation that a daily report was scheduled covers only the setup turn.
+
+**Planned.** Each scheduled execution needs its own run ID, a durable destination and a deduplication key. Save the result before deciding whether to notify. Test offline catch-up, repeated delivery, cancellation and quiet runs before promising proactive delivery.
+
+## Verification
+
+Run `npm test` and `npm run typecheck`. The [agent tests](../test/agent.test.cjs) cover a quiet event stream, page continuation, revisions and task attribution. The [protocol tests](../test/protocol.test.cjs) exercise text parsing. For cross-repository recovery, run `REGENIC_REPO=/path/to/regenic node --experimental-sqlite --test test/kernel-recovery.integration.cjs` after building both repositories and confirm the [integration test](../test/kernel-recovery.integration.cjs) ran without skipping.
