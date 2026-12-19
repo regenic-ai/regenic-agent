@@ -341,66 +341,76 @@ function watchItemMoves(
     retryAt = Date.now() + wait;
   };
 
-  const connect = async (): Promise<void> => {
-    if (stopped) return;
+  const connect = (): Promise<void> => {
+    if (stopped || reading) return Promise.resolve();
     reading = true;
-    try {
-      const opened = await openEventStream(origin, personalKey, (destroy) => {
-        destroyActive = destroy;
-      });
-      const stream = opened.status >= 200 && opened.status < 300 && opened.contentType.includes("text/event-stream");
-      const unsupported = opened.status === 404 || opened.status === 405 || opened.status === 501
-        || (opened.status >= 200 && opened.status < 300 && !opened.contentType.includes("text/event-stream"));
-      if (stopped || !stream) {
-        opened.destroy();
-        if (!stopped && unsupported) {
-          mode = "absent";
-          backoff = 0;
-        } else if (!stopped) scheduleRetry();
-        return;
-      }
-      mode = "events";
-      backoff = 0;
-      const decoder = new TextDecoder();
-      let buffer = "";
-      for await (const chunk of opened.stream) {
-        if (stopped) break;
-        buffer += decoder.decode(chunk, { stream: true });
-        const blocks = buffer.split(/\n\n/);
-        buffer = blocks.pop() ?? "";
-        for (const block of blocks) {
-          let event = "message";
-          let data = "";
-          for (const line of block.split(/\n/)) {
-            if (line.startsWith("event:")) event = line.slice(6).trim();
-            else if (line.startsWith("data:")) data += line.slice(5).trim();
-          }
-          if (event !== "run.updated" || !data || data === "heartbeat") continue;
-          try {
-            const body = JSON.parse(data) as { run_id?: unknown };
-            if (typeof body.run_id === "string" && body.run_id) pending.add(body.run_id);
-          } catch {
-            // Ignore a malformed event. The cursor reconcile still reads the run.
+    let finishHeaders = (): void => {};
+    const headers = new Promise<void>((resolve) => {
+      finishHeaders = () => resolve();
+    });
+    const settled = headers.then(() => undefined, () => undefined);
+    void (async () => {
+      try {
+        const opened = await openEventStream(origin, personalKey, (destroy) => {
+          destroyActive = destroy;
+        });
+        const stream = opened.status >= 200 && opened.status < 300 && opened.contentType.includes("text/event-stream");
+        const unsupported = opened.status === 404 || opened.status === 405 || opened.status === 501
+          || (opened.status >= 200 && opened.status < 300 && !opened.contentType.includes("text/event-stream"));
+        if (stopped || !stream) {
+          opened.destroy();
+          if (!stopped && unsupported) {
+            mode = "absent";
+            backoff = 0;
+          } else if (!stopped) scheduleRetry();
+          return;
+        }
+        mode = "events";
+        backoff = 0;
+        finishHeaders();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        for await (const chunk of opened.stream) {
+          if (stopped) break;
+          buffer += decoder.decode(chunk, { stream: true });
+          const blocks = buffer.split(/\n\n/);
+          buffer = blocks.pop() ?? "";
+          for (const block of blocks) {
+            let event = "message";
+            let data = "";
+            for (const line of block.split(/\n/)) {
+              if (line.startsWith("event:")) event = line.slice(6).trim();
+              else if (line.startsWith("data:")) data += line.slice(5).trim();
+            }
+            if (event !== "run.updated" || !data || data === "heartbeat") continue;
+            try {
+              const body = JSON.parse(data) as { run_id?: unknown };
+              if (typeof body.run_id === "string" && body.run_id) pending.add(body.run_id);
+            } catch {
+              // Ignore a malformed event. The cursor reconcile still reads the run.
+            }
           }
         }
+        opened.destroy();
+      } catch {
+        if (!stopped && mode !== "absent") scheduleRetry();
+      } finally {
+        finishHeaders();
+        destroyActive = null;
+        const dropped = mode === "events";
+        reading = false;
+        if (!stopped && dropped) scheduleRetry();
       }
-      opened.destroy();
-    } catch {
-      if (!stopped && mode !== "absent") scheduleRetry();
-    } finally {
-      destroyActive = null;
-      const dropped = mode === "events";
-      reading = false;
-      if (!stopped && dropped) scheduleRetry();
-    }
+    })();
+    return settled;
   };
 
   return {
-    // The event stream uses its own connection so a quiet stream cannot
-    // block the items and run requests on the shared client.
+    // Headers are awaited so a retry is visible to this poll. The open body
+    // keeps its own connection and does not block later item reads.
     // An empty list is not a completion boundary. The caller reconciles cursors.
     itemMoves: async (cursors) => {
-      if (!stopped && !reading && mode !== "absent" && Date.now() >= retryAt) void connect();
+      if (!stopped && !reading && mode !== "absent" && Date.now() >= retryAt) await connect();
       return cursors.map((cursor) => cursor.runId).filter((id) => pending.delete(id));
     },
     close: () => {

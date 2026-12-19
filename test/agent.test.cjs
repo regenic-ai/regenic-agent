@@ -1397,6 +1397,31 @@ describe("personal agent", () => {
     }
   });
 
+  it("does not run an indented code example", async () => {
+    const indented = ["示例代码：", "", "    REMEMBER rule", "    仅供示例"].join("\n");
+    const listed = ["- 示例代码：", "", "    REMEMBER rule", "    仅供示例"].join("\n");
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("示例", "indented-code");
+      const memory = agent.snapshot().memory;
+      kernel.complete(kernel.starts[0].returned.run_id, indented);
+      await agent.poll();
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body === indented), true);
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body === "示例代码："), false);
+      await agent.postMessage("列表", "indented-list");
+      kernel.complete(kernel.starts[1].returned.run_id, listed);
+      await agent.poll();
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body === listed), true);
+      assert.deepEqual(agent.snapshot().memory, memory);
+      assert.equal(agent.snapshot().tasks.length, 0);
+      assert.equal(agent.snapshot().cards.some((card) => card.type === "send"), false);
+      assert.equal(kernel.starts.length, 2);
+      assert.equal(kernel.replies.length, 0);
+    } finally {
+      agent.close();
+    }
+  });
+
   it("does not run a nested fence example", async () => {
     const sample = ["~~~~markdown", "~~~", "REMEMBER rule", "仅供示例", "~~~", "~~~~"].join("\n");
     const ticks = ["````", "```", "NOTE", "内容", "```", "````"].join("\n");
@@ -2367,6 +2392,64 @@ describe("personal agent", () => {
       assert.equal(answer.task_id, agent.snapshot().tasks[0].id);
     } finally {
       agent.close();
+    }
+  });
+
+  it("recovers a late background answer without starting another run", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    let current = agent;
+    try {
+      await current.postMessage("汇总一下", "late-task");
+      kernel.complete(kernel.starts[0].returned.run_id, "TASK 发票\n读报销\nTASK 订房\n选酒店\nSAY\n我去汇总");
+      await current.poll();
+      const tasks = kernel.starts.filter((start) => start.chainId.startsWith("task-"));
+      assert.equal(tasks.length, 2);
+      const invoice = tasks[0].returned.run_id;
+      const room = tasks[1].returned.run_id;
+      kernel.complete(invoice, "");
+      kernel.complete(room, "QUIET");
+      await current.poll();
+      await current.postMessage("另外问一句", "aside");
+      const invoiceTask = current.snapshot().tasks.find((task) => task.title === "发票");
+      const roomTask = current.snapshot().tasks.find((task) => task.title === "订房");
+      assert.equal(invoiceTask.status, "done");
+      assert.equal(invoiceTask.status_line, "正在同步结果");
+      assert.equal(roomTask.status_line, "无新内容");
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body === "另外问一句"), true);
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("合计")), false);
+      kernel.holdMoves = true;
+      const starts = kernel.starts.length;
+      current.close();
+      kernel.pushItem(invoice, {
+        seq: 1,
+        kind: "result",
+        body: { summary: "SAY\n合计 200", evidence_event_ids: ["inv"] },
+      });
+      kernel.pushItem(invoice, {
+        seq: 2,
+        kind: "result",
+        body: { summary: "SAY\n合计 200", evidence_event_ids: ["inv"] },
+      });
+      current = new PersonalAgent({ dataDir, kernel });
+      await current.start();
+      const answers = current.snapshot().bubbles.filter((bubble) => bubble.body.includes("合计 200"));
+      assert.equal(answers.length, 1);
+      assert.equal(answers[0].body, "合计 200\n\n关于「汇总一下」");
+      assert.equal(answers[0].task_id, invoiceTask.id);
+      assert.equal(current.snapshot().tasks.find((task) => task.id === invoiceTask.id).status_line, "已完成");
+      assert.equal(current.snapshot().tasks.find((task) => task.id === roomTask.id).status_line, "无新内容");
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("大床")), false);
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body === "另外问一句"), true);
+      kernel.pushItem(invoice, {
+        seq: 3,
+        kind: "result",
+        body: { summary: "SAY\n合计 200", evidence_event_ids: ["inv"] },
+      });
+      await current.poll();
+      assert.equal(current.snapshot().bubbles.filter((bubble) => bubble.body.includes("合计 200")).length, 1);
+      assert.equal(kernel.starts.length, starts);
+    } finally {
+      current.close();
     }
   });
 
@@ -5050,6 +5133,52 @@ describe("kernel http client", () => {
     }
   });
 
+  it("reads each sealed cursor once and still catches a late notice", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      const ids = [];
+      for (let index = 0; index < 7; index += 1) {
+        await agent.postMessage(`问${index}`, `empty-scan-${index}`);
+        const runId = kernel.starts[index].returned.run_id;
+        ids.push(runId);
+        kernel.complete(runId, "");
+        await agent.poll();
+      }
+      kernel.holdMoves = true;
+      const beforeItems = kernel.itemReads.length;
+      const beforeRuns = kernel.runReads.length;
+      await agent.poll();
+      const firstItems = kernel.itemReads.slice(beforeItems);
+      const firstRuns = kernel.runReads.slice(beforeRuns);
+      const firstKeys = firstItems.map((read) => `${read.runId}@${read.after}`);
+      assert.equal(new Set(firstKeys).size, firstKeys.length);
+      assert.equal(firstItems.length <= 4 && firstItems.length < 7, true);
+      assert.equal(firstRuns.length <= 4 && firstRuns.length < 7, true);
+      const target = ids[ids.length - 1];
+      kernel.pushItem(target, {
+        seq: 1,
+        kind: "result",
+        body: { summary: "SAY\n补上了", evidence_event_ids: ["late-notice"] },
+      });
+      let seen = false;
+      for (let turn = 0; turn < 4 && !seen; turn += 1) {
+        const itemMark = kernel.itemReads.length;
+        const runMark = kernel.runReads.length;
+        await agent.poll();
+        const reads = kernel.itemReads.slice(itemMark);
+        const keys = reads.map((read) => `${read.runId}@${read.after}`);
+        assert.equal(new Set(keys).size, keys.length);
+        assert.equal(reads.length <= 4, true);
+        assert.equal(kernel.runReads.slice(runMark).length <= 4, true);
+        seen = agent.snapshot().bubbles.some((bubble) => bubble.body === "补上了");
+      }
+      assert.equal(seen, true);
+      assert.equal(kernel.starts.length, 7);
+    } finally {
+      agent.close();
+    }
+  });
+
   it("bounds sealed item reads on a quiet poll", async () => {
     const { agent, kernel } = await openAgent();
     try {
@@ -5484,6 +5613,7 @@ class FakeKernel {
     this.inputs = [];
     this.itemLog = new Map();
     this.itemReads = [];
+    this.runReads = [];
     this.deliveryLog = [];
     this.replies = [];
     this.stops = [];
@@ -5600,6 +5730,7 @@ class FakeKernel {
   }
 
   async itemMoves(cursors) {
+    if (this.holdMoves) return [];
     return cursors.flatMap((cursor) => {
       const items = this.itemLog.get(cursor.runId) ?? [];
       return items.some((item) => item.seq > cursor.after) ? [cursor.runId] : [];
@@ -5613,6 +5744,7 @@ class FakeKernel {
   }
 
   async getRun(runId) {
+    this.runReads.push(runId);
     const run = this.runs.get(runId);
     if (!run) {
       const error = new Error("missing");

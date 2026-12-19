@@ -26,6 +26,15 @@ describe("agent text protocol", () => {
     assert.deepEqual(parseAgentText(ticks), [{ type: "say", text: ticks }]);
     const quotedRemember = ["> REMEMBER rule", "> 仅供示例", "说明还在。"].join("\n");
     assert.deepEqual(parseAgentText(quotedRemember), [{ type: "say", text: quotedRemember }]);
+    const indented = ["示例代码：", "", "    REMEMBER rule", "    仅供示例"].join("\n");
+    assert.deepEqual(parseAgentText(indented), [{ type: "say", text: indented }]);
+    const listed = ["- 示例代码：", "", "    REMEMBER rule", "    仅供示例"].join("\n");
+    assert.deepEqual(parseAgentText(listed), [{ type: "say", text: listed }]);
+    const tabbed = ["示例代码：", "\tREMEMBER rule", "\t仅供示例"].join("\n");
+    assert.deepEqual(parseAgentText(tabbed), [{ type: "say", text: tabbed }]);
+    assert.deepEqual(parseAgentText("   REMEMBER rule\n仍要记住"), [
+      { type: "remember", kind: "rule", text: "仍要记住" },
+    ]);
     assert.deepEqual(parseAgentText(["```", "NOTE", "内容", "``````", "NOTE", "外面"].join("\n")), [
       { type: "say", text: ["```", "NOTE", "内容", "``````"].join("\n") },
       { type: "note", text: "外面" },

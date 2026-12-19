@@ -1,10 +1,9 @@
 import type { RunRecord } from "./store";
 
 /**
- * Item cursor for a sealed run.
- * A quiet pull settles status polling only. It is not a message boundary:
- * a later item can still arrive, and the assistant does not infer completion
- * by counting empty polls.
+ * Whether a quiet pull of a sealed run still owes another status check.
+ * Message catch-up does not use this as a second pass. A later item stays
+ * on the item cursor, and an empty poll does not mean the answer is finished.
  */
 export function keepFollowingSealedItems(input: {
   beforeCursor: number;
@@ -22,14 +21,19 @@ export interface ItemCursor {
 }
 
 /**
- * Completed front runs whose item cursor stays open.
- * The caller asks the kernel which of these cursors moved, instead of
- * reading every historical run on each poll.
+ * Completed runs whose item cursor stays open.
+ * Front runs stay open. A background task stays open when it already has a
+ * delivery target, so a result appended after an empty completion is still read.
+ * The caller asks which of these cursors moved, instead of reading every run.
  */
-export function openItemCursors(runs: RunRecord[]): ItemCursor[] {
+export function openItemCursors(runs: RunRecord[], deliverableTaskIds: ReadonlySet<string> = new Set()): ItemCursor[] {
   return runs.flatMap((run) => {
-    if (run.role !== "front" || run.status !== "completed" || run.applied !== 1) return [];
-    return [{ runId: run.run_id, after: run.items_cursor }];
+    if (run.status !== "completed" || run.applied !== 1) return [];
+    if (run.role === "front") return [{ runId: run.run_id, after: run.items_cursor }];
+    if (run.role === "task" && !!run.task_id && deliverableTaskIds.has(run.task_id)) {
+      return [{ runId: run.run_id, after: run.items_cursor }];
+    }
+    return [];
   });
 }
 
@@ -37,10 +41,10 @@ export function openItemCursors(runs: RunRecord[]): ItemCursor[] {
 export const RECONCILE_BUDGET = 4;
 
 /**
- * Runs to read on this poll.
- * The stream's ids are a wake, not a completion boundary. A quiet or missing
- * notice still reconciles a bounded slice of open cursors, and a run that
- * stopped mid-page stays in `follow` until its cursor catches up.
+ * The only item-read plan for one poll.
+ * Empty-result recovery, event wakes, unfinished pages, failed reads, and the
+ * quiet rotation are selected here. The stream's ids are a wake, not a
+ * completion boundary. A run that stopped mid-page stays in `follow`.
  */
 export function runsToRead(input: {
   cursors: readonly ItemCursor[];

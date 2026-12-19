@@ -57,6 +57,8 @@ A source message carries content. Activity describes work. An SSE event wakes th
 
 The [text protocol](../src/protocol.ts) still interprets directives in executor replies. A bound `SAY` supplies visible text, `NOTE` can be folded, and `QUIET` contributes no answer. An operation in the source record does not prove it succeeded. Use request identity for ownership and execution receipts for outcomes.
 
+Display and live execution share one line classification. A directive is a line that starts an action, with at most three leading spaces, outside a fence and outside a quote. Four leading spaces or a tab leave the line in the body, including a code block nested under a list. A keyword written that way stays text: it does not write memory, open a task, or send a message. Runs saved before this rule keep the previous parser, so their action indexes stay stable.
+
 ## 3. Late answers and reconnects
 
 ```mermaid
@@ -86,7 +88,9 @@ sequenceDiagram
   end
 ```
 
-The rotation covers **completed, applied front runs**. Each poll selects notified and unfinished runs plus up to four other eligible cursors. This limit applies to the extra scan only. A selected run can read 20 pages of up to 100 items per pass. A full page at the pass limit sets `item_more`. Failures set `item_retry`. The next pass can continue without another event.
+Empty-result recovery, event wakes, unfinished pages, failed reads, and the quiet rotation are **one selection**. It covers completed, applied front runs and background task runs that already have a delivery target (`origin_bubble_id`). Each poll reads a run at one cursor at most once. It takes every notified run and every run still mid-page (`item_more`) or waiting to retry (`item_retry`), then up to four other open cursors. That limit applies to the extra scan only. A selected run can read 20 pages of up to 100 items per pass. A full page at the pass limit sets `item_more`. A failure sets `item_retry`. The next pass can continue without another event.
+
+A sealed front run that still has no session refreshes its snapshot on the first later poll that selects it. After that check, a quiet poll does not request the snapshot again. A cursor with nothing new is not re-read for every historical run in the same poll.
 
 Transient stream errors trigger reconnects with backoff. Unsupported endpoints use polling. After restart, saved cursors and follow-up flags survive, while in-memory SSE notices do not. A quiet poll says nothing about future arrivals.
 
@@ -123,7 +127,10 @@ flowchart TD
   R --> Q{"Needs user input?"}
   Q -->|Yes| C["Question card"]
   C -->|"Answer"| R
-  Q -->|No| P["Project task result with task_id"]
+  Q -->|No| S{"Answer or explicit quiet?"}
+  S -->|Answer| P["Project once with task_id and origin"]
+  S -->|Quiet| NQ["无新内容, no bubble"]
+  S -->|Still missing| Y["正在同步结果 on the same cursor"]
   P --> B["Conversation with original request"]
   U -.-> G["Schedule still comes from the kernel"]
   G -.-> F["Each trigger brings its own run"]
@@ -134,7 +141,7 @@ flowchart TD
   L -.-> N
 ```
 
-A task can finish while the user is discussing something else. Its result keeps the task ID and refers to the originating request. A confirmation that a daily report was scheduled covers only the setup turn.
+A task can finish while the user is discussing something else. When the run has ended and the answer is not stored yet, the task shows 正在同步结果 and stays on that run's item cursor. A later cited answer is projected once, with the task id and the original request, including after a missed notice or a restart. An explicit `QUIET` is 无新内容 and adds no answer bubble. Neither state starts another run. A confirmation that a daily report was scheduled covers only the setup turn.
 
 The assistant consumes a structured delivery from the kernel. Each fact has a deduplication key, that trigger's own run ID, a destination conversation, and text or nothing. The record is saved before the assistant decides whether to show it. The same key is shown once. A cancellation, or a trigger with nothing new, stays in the record and adds no bubble and no run. A fact that arrives while the app is closed is picked up on the next start.
 
@@ -142,4 +149,4 @@ The assistant consumes a structured delivery from the kernel. Each fact has a de
 
 ## Verification
 
-Run `npm test` and `npm run typecheck`. The [agent tests](../test/agent.test.cjs) cover a quiet event stream, page continuation, revisions, task attribution, and a scheduled delivery caught up after close, repeated once, cancelled, or kept quiet when it has nothing new. The [protocol tests](../test/protocol.test.cjs) exercise text parsing. For cross-repository recovery, run `REGENIC_REPO=/path/to/regenic node --experimental-sqlite --test test/kernel-recovery.integration.cjs` after building both repositories and confirm the [integration test](../test/kernel-recovery.integration.cjs) ran without skipping.
+Run `npm test` and `npm run typecheck`. The [agent tests](../test/agent.test.cjs) cover a quiet event stream, page continuation, revisions, task attribution, an indented example that stays text, a late background answer, one read of each sealed cursor per poll, and a scheduled delivery caught up after close, repeated once, cancelled, or kept quiet when it has nothing new. The [protocol tests](../test/protocol.test.cjs) exercise text parsing. For cross-repository recovery, run `REGENIC_REPO=/path/to/regenic node --experimental-sqlite --test test/kernel-recovery.integration.cjs` after building both repositories and confirm the [integration test](../test/kernel-recovery.integration.cjs) ran without skipping.

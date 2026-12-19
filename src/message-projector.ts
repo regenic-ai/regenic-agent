@@ -216,6 +216,24 @@ export class MessageProjector {
     return !!readPlan(run.more_messages).messages;
   }
 
+  /**
+   * What a sealed run can show.
+   * A result list with no paragraphs is explicit silence. An empty summary
+   * with no list is still missing, and is not treated as QUIET.
+   */
+  resultFace(run: RunRecord): "visible" | "silent" | "missing" {
+    const plan = readPlan(run.more_messages);
+    if (plan.messages) return plan.messages.length > 0 ? "visible" : "silent";
+    const summary = run.summary?.trim() ?? "";
+    if (!summary) return "missing";
+    if (sayParts(summary).length > 0) return "visible";
+    const actions = parseAgentText(summary);
+    if (actions.length > 0 && actions.every((action) => action.type === "quiet" || action.type === "note")) {
+      return "silent";
+    }
+    return "visible";
+  }
+
   showAdditional(run: RunRecord): void {
     const plan = readPlan(run.more_messages);
     const prefix = `b-${run.run_id}-`;

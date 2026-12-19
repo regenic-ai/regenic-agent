@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
-import { keepFollowingSealedItems, openItemCursors, runsToRead } from "./conversation-sync";
+import { openItemCursors, runsToRead, type ItemCursor } from "./conversation-sync";
 import { KernelRequestError, sourceClaim, sourceOutputUnresolved, sourceRequestId, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type ScheduleDelivery, type StartRunInput } from "./kernel";
 import type { EntryProjection } from "./projection";
 import { MessageProjector, collectResults } from "./message-projector";
@@ -77,6 +77,10 @@ export class PersonalAgent {
   private followUp = false;
   private readonly sending = new Set<string>();
   private readonly stopping = new Set<string>();
+  /** Item cursors already listed in this poll, so a sealed run is not read twice. */
+  private readonly pulledCursors = new Set<string>();
+  /** Runs whose snapshot was already fetched in this poll. */
+  private readonly snappedRuns = new Set<string>();
   private preferredExecutor: string | null = null;
   private executors: ExecutorChoice[] = [];
   private sequence = 0;
@@ -420,6 +424,8 @@ export class PersonalAgent {
   }
 
   private async refreshOpenRuns(): Promise<void> {
+    this.pulledCursors.clear();
+    this.snappedRuns.clear();
     this.importOutgoing();
     this.executors = await this.step(() => this.kernel.listExecutors());
     this.ensureExecutor();
@@ -451,18 +457,9 @@ export class PersonalAgent {
       });
     }
     for (const run of this.store.runs()) {
-      // A finished run with a result stays sealed. An empty one may still receive
-      // the kernel's own later result; that projection does not start a new run.
-      if (TERMINAL.has(run.status) && run.applied) {
-        if (this.pendingEmptyRun(run) || this.store.meta(`recovering:${run.run_id}`) === "1") {
-          try {
-            await this.reconcileSealedEmpty(run);
-          } catch (error) {
-            this.noteApplyWait(run, error);
-          }
-        }
-        continue;
-      }
+      // Sealed runs, including an empty one waiting for a later result, are read
+      // once in the shared item plan. That projection does not start a new run.
+      if (TERMINAL.has(run.status) && run.applied) continue;
       try {
         await this.observe(await this.step(() => this.kernel.getRun(run.run_id)));
       } catch (error) {
@@ -792,56 +789,12 @@ export class PersonalAgent {
   }
 
   /**
-   * Project a result item appended after this run was sealed. The terminal
-   * summary is not read again: changing it is not an append-only fact.
-   * This never calls startRun.
-   */
-  private async reconcileSealedEmpty(run: RunRecord): Promise<void> {
-    let snapshot: RunSnapshot;
-    try {
-      snapshot = await this.step(() => this.kernel.getRun(run.run_id));
-    } catch (error) {
-      if (error instanceof KernelRequestError && error.httpStatus === 404) return;
-      throw error;
-    }
-    if (snapshot.status !== "completed") return;
-    this.rememberSource(run.run_id, snapshot.source_thread_id);
-    const priorThread = run.source_thread_id;
-    const key = `recovering:${run.run_id}`;
-    if (this.store.meta(key) !== "1") this.store.setMeta(key, "1");
-    const before = run.items_cursor;
-    const caughtUp = await this.pullItems(run);
-    const latest = this.store.runs().find((item) => item.run_id === run.run_id) ?? run;
-    const summary = latest.summary?.trim() ?? "";
-    const listed = this.messages.usesResultList(latest);
-    if ((!summary && !listed) || !caughtUp) {
-      if (!this.store.bubble(`b-${run.run_id}-empty`) || latest.source_thread_id !== priorThread) {
-        this.showEmptyResult(latest);
-      }
-      return;
-    }
-    // Historical reconciliation is display-only. Do not replay sends or tasks.
-    this.store.transaction(() => {
-      this.projectSealedReplies(latest, summary);
-      this.clearEmptyResult(run.run_id);
-      this.clearUnresolved(run.run_id);
-      if (!keepFollowingSealedItems({
-        beforeCursor: before,
-        afterCursor: latest.items_cursor,
-        caughtUp,
-        hasSummary: !!summary || listed,
-      })) {
-        this.store.setMeta(key, "0");
-      }
-    });
-  }
-
-  /**
-   * Read items the kernel reported past the stored cursor.
-   * A quiet notice is not a completion boundary, and this does not read run status.
+   * Read items past the stored cursor for the runs selected this poll.
+   * Empty recovery, wakes, unfinished pages, retries, and the quiet rotation
+   * share this plan. A quiet notice is not a completion boundary.
    */
   private async syncMovedItems(): Promise<void> {
-    const cursors = openItemCursors(this.store.runs());
+    const cursors = this.itemCursors();
     if (cursors.length === 0) return;
     // A notice only wakes a run. A quiet or failed notice still reconciles
     // a bounded slice, and an unfinished page stays in the follow set.
@@ -870,14 +823,92 @@ export class PersonalAgent {
       const run = this.store.runs().find((item) => item.run_id === runId);
       if (!run) continue;
       try {
-        const caughtUp = await this.consumeSealedItems(run);
-        this.store.setMeta(`item_more:${runId}`, caughtUp ? "0" : "1");
-        if (this.store.meta(`item_retry:${runId}`) === "1") this.store.setMeta(`item_retry:${runId}`, "0");
+        await this.readPlannedRun(run);
       } catch (error) {
         this.store.setMeta(`item_retry:${runId}`, "1");
         this.store.setMeta(`item_more:${runId}`, "1");
         this.noteApplyWait(run, error);
       }
+    }
+  }
+
+  /**
+   * Front runs, plus background tasks that already have somewhere to deliver.
+   * A stopped task drops late products, so its cursor is not read again.
+   */
+  private itemCursors(): ItemCursor[] {
+    const deliverable = new Set(
+      this.store.tasks().flatMap((task) =>
+        task.origin_bubble_id && task.status !== "stopped" && task.status !== "stopping" ? [task.id] : []),
+    );
+    return openItemCursors(this.store.runs(), deliverable);
+  }
+
+  /**
+   * One selected run: refresh a missing session at most once, then read its
+   * item cursor. Display only. This does not start a run.
+   */
+  private async readPlannedRun(run: RunRecord): Promise<void> {
+    const priorThread = run.source_thread_id;
+    const current = await this.refreshSealedSource(run);
+    const caughtUp = await this.consumeSealedItems(current);
+    this.store.setMeta(`item_more:${run.run_id}`, caughtUp ? "0" : "1");
+    if (this.store.meta(`item_retry:${run.run_id}`) === "1") this.store.setMeta(`item_retry:${run.run_id}`, "0");
+    this.noteSealedFace(run.run_id, priorThread);
+  }
+
+  /**
+   * Learn the source session for an empty front run that has never been checked
+   * on a later poll. A snapshot fetched earlier in this poll is not fetched again.
+   */
+  private async refreshSealedSource(run: RunRecord): Promise<RunRecord> {
+    if (run.role !== "front" || run.source_thread_id?.trim() || run.summary?.trim() || !run.bubble_id) return run;
+    if (this.messages.usesResultList(run)) return run;
+    if (this.snappedRuns.has(run.run_id) || this.store.meta(`source_checked:${run.run_id}`) === "1") return run;
+    try {
+      const snapshot = await this.step(() => this.kernel.getRun(run.run_id));
+      if (snapshot.status === "completed") this.rememberSource(run.run_id, snapshot.source_thread_id);
+    } catch (error) {
+      if (error instanceof KernelRequestError && error.httpStatus === 404) {
+        this.store.setMeta(`source_checked:${run.run_id}`, "1");
+        return run;
+      }
+      throw error;
+    }
+    const latest = this.store.runs().find((item) => item.run_id === run.run_id) ?? run;
+    if (!latest.source_thread_id?.trim()) this.store.setMeta(`source_checked:${run.run_id}`, "1");
+    return latest;
+  }
+
+  /**
+   * Tell a sealed run what is still missing.
+   * A background task with no result yet shows 正在同步结果. Explicit quiet is
+   * 无新内容. A front run with no result keeps the empty notice.
+   */
+  private noteSealedFace(runId: string, priorThread: string | null): void {
+    const latest = this.store.runs().find((item) => item.run_id === runId);
+    if (!latest || latest.status !== "completed" || !latest.applied) return;
+    const face = this.messages.resultFace(latest);
+    if (latest.role === "front" && face === "missing") {
+      const notice = this.store.bubble(`b-${latest.run_id}-empty`);
+      if (!notice || latest.source_thread_id !== priorThread) this.showEmptyResult(latest);
+      return;
+    }
+    if (latest.role !== "task" || !latest.task_id) return;
+    const task = this.store.task(latest.task_id);
+    if (!task || task.status === "stopped" || task.status === "stopping" || task.status === "failed") return;
+    if (face === "visible") {
+      if (task.status_line === "正在同步结果") this.store.updateTask(task.id, { status_line: "已完成" });
+      return;
+    }
+    if (face === "silent") {
+      if (task.status_line === "正在同步结果" || task.status_line === "进行中") {
+        this.store.updateTask(task.id, { status_line: "无新内容" });
+      }
+      return;
+    }
+    if (task.status === "done" && task.status_line !== "无新内容") {
+      this.store.updateTask(task.id, { status_line: "正在同步结果" });
     }
   }
 
@@ -1158,6 +1189,7 @@ export class PersonalAgent {
   private async observe(snapshot: RunSnapshot): Promise<void> {
     const local = this.store.runs().find((run) => run.run_id === snapshot.run_id);
     if (!local) return;
+    this.snappedRuns.add(snapshot.run_id);
     if (RELEASED.has(local.output_state ?? "")) {
       await this.projectReleased(local);
       return;
@@ -1200,7 +1232,15 @@ export class PersonalAgent {
       this.showEmptyResult(this.store.runs().find((run) => run.run_id === local.run_id) ?? current);
     }
     const fresh = this.store.runs().find((run) => run.run_id === local.run_id) ?? local;
-    if (!stopped) await this.applyText(fresh, summary, { skipSay: this.messages.usesResultList(fresh) });
+    // An empty task summary is not QUIET. The result may still arrive on the item cursor.
+    const awaitingTaskResult = !stopped
+      && local.role === "task"
+      && snapshot.status === "completed"
+      && !summary.trim()
+      && !this.messages.usesResultList(fresh);
+    if (!stopped && !awaitingTaskResult) {
+      await this.applyText(fresh, summary, { skipSay: this.messages.usesResultList(fresh) });
+    }
     if (parseAgentText(summary).some((action) =>
       action.type === "say" || action.type === "ask" || action.type === "send" || action.type === "task")) {
       this.clearUnresolved(local.run_id);
@@ -1209,9 +1249,6 @@ export class PersonalAgent {
     const finished = this.store.runs().find((run) => run.run_id === local.run_id) ?? local;
     this.finishRun(finished);
     this.store.updateRun(local.run_id, { applied: 1, status: snapshot.status });
-    if (local.role === "front" && snapshot.status === "completed") {
-      this.store.setMeta(`recovering:${local.run_id}`, "1");
-    }
     if (local.parser_version === 1 && snapshot.status === "completed") this.recoverHiddenPlainReplies();
   }
 
@@ -1534,7 +1571,10 @@ export class PersonalAgent {
   }
 
   private async pullItems(run: RunRecord): Promise<boolean> {
+    const token = `${run.run_id}@${run.items_cursor}`;
+    if (this.pulledCursors.has(token)) return true;
     const page = await this.step(() => this.kernel.listItems(run.run_id, run.items_cursor));
+    this.pulledCursors.add(token);
     if (page.items.length > 0 && page.cursor <= run.items_cursor) throw new Error("运行条目游标没有推进");
     const source = page.items.map(sourceThreadId).find((item) => item);
     const boundRequest = [...page.items].reverse().map(sourceRequestId).find((item) => item);
