@@ -57,7 +57,7 @@ A source message carries content. Activity describes work. An SSE event wakes th
 
 The [text protocol](../src/protocol.ts) still interprets directives in executor replies. A bound `SAY` supplies visible text, `NOTE` can be folded, and `QUIET` contributes no answer. An operation in the source record does not prove it succeeded. Use request identity for ownership and execution receipts for outcomes.
 
-Display and live execution share one line classification. A directive is a line that starts an action, with at most three leading spaces, outside a fence and outside a quote. Four leading spaces or a tab leave the line in the body, including a code block nested under a list. A keyword written that way stays text: it does not write memory, open a task, or send a message. Runs saved before this rule keep the previous parser, so their action indexes stay stable.
+Display and live execution share one line classification. Indent is measured in columns, and a tab advances to the next multiple of four. A directive or a fence marker starts before column 4, outside a fence and outside a quote. Four columns, including one space followed by a tab, or a fence marker indented by four or more columns, stay in the body and do not open or close a fence. A keyword written that way stays text: it does not write memory, open a task, or send a message. Runs saved before this rule keep the previous parser, so their action indexes stay stable.
 
 ## 3. Late answers and reconnects
 
@@ -135,18 +135,20 @@ flowchart TD
   U -.-> G["Schedule still comes from the kernel"]
   G -.-> F["Each trigger brings its own run"]
   F --> D["Assistant saves the delivery first"]
-  D --> B
+  D --> Tgt{"Destination known?"}
+  Tgt -->|Yes| B
+  Tgt -->|Not yet| Hold["Saved, not shown here"]
   D --> N["Cancel or nothing new stays quiet"]
   N -.-> L["Reminder preference is still unwired"]
   L -.-> N
 ```
 
-A task can finish while the user is discussing something else. When the run has ended and the answer is not stored yet, the task shows 正在同步结果 and stays on that run's item cursor. A later cited answer is projected once, with the task id and the original request, including after a missed notice or a restart. An explicit `QUIET` is 无新内容 and adds no answer bubble. Neither state starts another run. A confirmation that a daily report was scheduled covers only the setup turn.
+A task can finish while the user is discussing something else. When the run has ended and the answer is not stored yet, the task shows 正在同步结果 and stays on that run's item cursor. A later cited answer is projected once, with the task id and the original request, including after a missed notice or a restart. An explicit `QUIET` is 无新内容 and adds no answer bubble. A late `QUIET` that cites no message ends the same wait and does not remove another confirmed answer. Neither state starts another run. A confirmation that a daily report was scheduled covers only the setup turn.
 
-The assistant consumes a structured delivery from the kernel. Each fact has a deduplication key, that trigger's own run ID, a destination conversation, and text or nothing. The record is saved before the assistant decides whether to show it. The same key is shown once. A cancellation, or a trigger with nothing new, stays in the record and adds no bubble and no run. A fact that arrives while the app is closed is picked up on the next start.
+The assistant consumes a structured delivery from the kernel. Each fact has a deduplication key, that trigger's own run ID, a destination conversation, and text or nothing. The record is saved before the assistant decides whether to show it. The destination is a known local message or a source thread already stored for a run. Until that destination can be confirmed, the record stays unshown and is not placed in the current chat. After it is known, a notify is shown once in that conversation. A later duplicate does not show again. A cancellation, or a trigger with nothing new, stays unshown even if the destination becomes known afterwards. A fact that arrives while the app is closed is picked up on the next start. This repository has not verified a live kernel trigger; `GET /v1/me/schedule-deliveries` is still produced by the kernel.
 
 **Still the kernel's job.** It decides when the next trigger exists. Without that fact, the assistant does not promise a later report. A reminder preference from the user is not wired to this record yet.
 
 ## Verification
 
-Run `npm test` and `npm run typecheck`. The [agent tests](../test/agent.test.cjs) cover a quiet event stream, page continuation, revisions, task attribution, an indented example that stays text, a late background answer, one read of each sealed cursor per poll, and a scheduled delivery caught up after close, repeated once, cancelled, or kept quiet when it has nothing new. The [protocol tests](../test/protocol.test.cjs) exercise text parsing. For cross-repository recovery, run `REGENIC_REPO=/path/to/regenic node --experimental-sqlite --test test/kernel-recovery.integration.cjs` after building both repositories and confirm the [integration test](../test/kernel-recovery.integration.cjs) ran without skipping.
+Run `npm test` and `npm run typecheck`. The [agent tests](../test/agent.test.cjs) cover a quiet event stream, page continuation, revisions, task attribution, an indented example that stays text, mixed indent and an indented fence closer, a late background answer, a late quiet result, one read of each sealed cursor per poll, and a scheduled delivery caught up after close, repeated once, cancelled, kept quiet, or held until its destination is known. The [protocol tests](../test/protocol.test.cjs) exercise text parsing. For cross-repository recovery, run `REGENIC_REPO=/path/to/regenic node --experimental-sqlite --test test/kernel-recovery.integration.cjs` after building both repositories and confirm the [integration test](../test/kernel-recovery.integration.cjs) ran without skipping.

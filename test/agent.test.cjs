@@ -1397,6 +1397,30 @@ describe("personal agent", () => {
     }
   });
 
+  it("does not run a mixed indent or indented fence example", async () => {
+    const mixed = ["示例代码：", "", " \tREMEMBER rule", "    测试"].join("\n");
+    const indentedClose = ["示例", "~~~", "    ~~~", "REMEMBER rule", "测试", "~~~"].join("\n");
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("混合缩进", "mixed-indent");
+      const memory = agent.snapshot().memory;
+      kernel.complete(kernel.starts[0].returned.run_id, mixed);
+      await agent.poll();
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body === mixed), true);
+      await agent.postMessage("缩进围栏", "indented-fence");
+      kernel.complete(kernel.starts[1].returned.run_id, indentedClose);
+      await agent.poll();
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body === indentedClose), true);
+      assert.deepEqual(agent.snapshot().memory, memory);
+      assert.equal(agent.snapshot().tasks.length, 0);
+      assert.equal(agent.snapshot().cards.some((card) => card.type === "send"), false);
+      assert.equal(kernel.starts.length, 2);
+      assert.equal(kernel.replies.length, 0);
+    } finally {
+      agent.close();
+    }
+  });
+
   it("does not run an indented code example", async () => {
     const indented = ["示例代码：", "", "    REMEMBER rule", "    仅供示例"].join("\n");
     const listed = ["- 示例代码：", "", "    REMEMBER rule", "    仅供示例"].join("\n");
@@ -2395,6 +2419,44 @@ describe("personal agent", () => {
     }
   });
 
+  it("ends a task wait on a late quiet result without hiding another answer", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    let current = agent;
+    try {
+      await current.postMessage("汇总一下", "late-quiet");
+      kernel.complete(kernel.starts[0].returned.run_id, "TASK 发票\n读报销\nTASK 订房\n选酒店\nSAY\n我去汇总");
+      await current.poll();
+      const tasks = kernel.starts.filter((start) => start.chainId.startsWith("task-"));
+      const invoice = tasks[0].returned.run_id;
+      const room = tasks[1].returned.run_id;
+      kernel.complete(invoice, "");
+      kernel.complete(room, "SAY\n合计 200");
+      await current.poll();
+      assert.equal(current.snapshot().tasks.find((task) => task.title === "发票").status_line, "正在同步结果");
+      const starts = kernel.starts.length;
+      kernel.pushItem(invoice, { seq: 1, kind: "result", body: { summary: "QUIET" } });
+      kernel.pushItem(room, { seq: 1, kind: "result", body: { summary: "QUIET" } });
+      await current.poll();
+      assert.equal(current.snapshot().tasks.find((task) => task.title === "发票").status_line, "无新内容");
+      const kept = current.snapshot().bubbles.filter((bubble) => bubble.body.includes("合计 200"));
+      assert.equal(kept.length, 1);
+      assert.equal(kept[0].body, "合计 200\n\n关于「汇总一下」");
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body === "QUIET"), false);
+      kernel.pushItem(invoice, { seq: 2, kind: "result", body: { summary: "QUIET" } });
+      await current.poll();
+      assert.equal(current.snapshot().bubbles.filter((bubble) => bubble.body.includes("合计 200")).length, 1);
+      assert.equal(kernel.starts.length, starts);
+      current.close();
+      current = new PersonalAgent({ dataDir, kernel });
+      await current.start();
+      assert.equal(current.snapshot().tasks.find((task) => task.title === "发票").status_line, "无新内容");
+      assert.equal(current.snapshot().bubbles.filter((bubble) => bubble.body.includes("合计 200")).length, 1);
+      assert.equal(kernel.starts.length, starts);
+    } finally {
+      current.close();
+    }
+  });
+
   it("recovers a late background answer without starting another run", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     let current = agent;
@@ -2584,6 +2646,95 @@ describe("personal agent", () => {
       assert.equal(kernel.starts.length, 1);
     } finally {
       agent.close();
+    }
+  });
+
+  it("keeps an unresolved delivery out of this chat until its conversation is known", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    let current = agent;
+    try {
+      await current.postMessage("每天调研", "dest-wait");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.complete(runId, "");
+      await current.poll();
+      const starts = kernel.starts.length;
+      kernel.pushDelivery({
+        key: "daily/missing",
+        schedule_id: "daily",
+        run_id: "run-daily-missing",
+        destination_id: "not-in-this-chat",
+        body: "日报",
+        disposition: "notify",
+      });
+      kernel.pushDelivery({
+        key: "daily/foreign",
+        schedule_id: "daily",
+        run_id: "run-daily-foreign",
+        destination_id: "sess-foreign",
+        body: "别的会话",
+        disposition: "notify",
+      });
+      kernel.pushDelivery({
+        key: "daily/stop",
+        schedule_id: "daily",
+        run_id: "run-daily-stop",
+        destination_id: "sess-daily",
+        body: "不该提醒",
+        disposition: "cancelled",
+      });
+      await current.poll();
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("日报")), false);
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("别的会话")), false);
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("不该提醒")), false);
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "daily/missing").shown, 0);
+      kernel.pushDelivery({
+        key: "daily/missing",
+        schedule_id: "daily",
+        run_id: "run-daily-missing",
+        destination_id: "not-in-this-chat",
+        body: "日报",
+        disposition: "cancelled",
+      });
+      kernel.pushDelivery({
+        key: "daily/wait",
+        schedule_id: "daily",
+        run_id: "run-daily-wait",
+        destination_id: "sess-daily",
+        body: "今日结论",
+        disposition: "notify",
+      });
+      await current.poll();
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "daily/missing").disposition, "cancelled");
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "daily/wait").shown, 0);
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("今日结论")), false);
+      current.close();
+      const { DatabaseSync } = require("node:sqlite");
+      const db = new DatabaseSync(join(dataDir, "agent.db"));
+      db.prepare("UPDATE runs SET source_thread_id = ? WHERE run_id = ?").run("sess-daily", runId);
+      db.close();
+      current = new PersonalAgent({ dataDir, kernel });
+      await current.start();
+      const shown = current.snapshot().bubbles.filter((bubble) => bubble.body.includes("今日结论"));
+      assert.equal(shown.length, 1);
+      assert.equal(shown[0].body, "今日结论\n\n关于「每天调研」");
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "daily/wait").shown, 1);
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "daily/missing").shown, 0);
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "daily/stop").shown, 0);
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("别的会话")), false);
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("不该提醒")), false);
+      kernel.pushDelivery({
+        key: "daily/wait",
+        schedule_id: "daily",
+        run_id: "run-daily-wait",
+        destination_id: "sess-daily",
+        body: "今日结论",
+        disposition: "notify",
+      });
+      await current.poll();
+      assert.equal(current.snapshot().bubbles.filter((bubble) => bubble.body.includes("今日结论")).length, 1);
+      assert.equal(kernel.starts.length, starts);
+    } finally {
+      current.close();
     }
   });
 

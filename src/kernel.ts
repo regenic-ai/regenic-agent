@@ -215,7 +215,10 @@ export interface ScheduleDelivery {
   schedule_id: string;
   /** This trigger's own run. Distinct from the turn that set the schedule up. */
   run_id: string;
-  /** Conversation the result belongs to. */
+  /**
+   * Conversation this trigger belongs to: a local message id or a source thread id.
+   * An id this chat cannot resolve stays saved and unshown.
+   */
   destination_id: string;
   /** Visible text. Empty means this trigger has nothing new. */
   body: string | null;

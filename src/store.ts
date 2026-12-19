@@ -387,6 +387,22 @@ export class AgentStore {
     return this.db.prepare(`SELECT * FROM deliveries ORDER BY created_at, key`).all() as unknown as DeliveryRecord[];
   }
 
+  updateDelivery(
+    key: string,
+    patch: Partial<Pick<DeliveryRecord, "body" | "disposition" | "shown">>,
+  ): void {
+    const current = this.delivery(key);
+    if (!current) return;
+    this.db.prepare(`
+      UPDATE deliveries SET body = ?, disposition = ?, shown = ? WHERE key = ?
+    `).run(
+      patch.body === undefined ? current.body : patch.body,
+      patch.disposition ?? current.disposition,
+      patch.shown === undefined ? current.shown : patch.shown,
+      key,
+    );
+  }
+
   insertDelivery(row: DeliveryRecord): void {
     this.db.prepare(`
       INSERT INTO deliveries (

@@ -2,7 +2,7 @@
 
 export const PROTOCOL_GUIDE = [
   "用下面的行首回复。不要改用执行器自己的格式。",
-  "行首空格不能达到四格。四格缩进、制表符、代码块和引用里的同名文字只是示例。",
+  "行首空格不能达到四列。空格与制表符按四列对齐；更深的缩进、代码块和引用里的同名文字只是示例。",
   "SAY",
   "给用户看的一句回复",
   "QUIET",
@@ -33,23 +33,29 @@ export type AgentAction =
 
 const DIRECTIVE = /^(?:(SAY|QUIET|ASK|NOTE)|(SEND|TASK|REMEMBER)[ \t]+(\S(?:.*\S)?))[ \t]*$/;
 
-/** Four spaces or a tab is an indented code line. Three spaces can still start a block. */
-function codeIndent(line: string): boolean {
-  return line.startsWith("\t") || /^ {4,}/.test(line);
+/** Leading columns. A tab advances to the next multiple of four. */
+function indentColumns(line: string): number {
+  let column = 0;
+  for (const char of line) {
+    if (char === " ") column += 1;
+    else if (char === "\t") column += 4 - (column % 4);
+    else break;
+  }
+  return column;
 }
 
 /**
- * Line classification shared by the visible reply and by live execution.
- * A directive sits at the start of a line, with at most three spaces, outside a
- * fence and outside a quote. Indented code, including code inside a list, stays
+ * Line classification only. It does not write memory, start a task, or send. Live execution reads this same classification, and a display path must not run an action.
+ * A directive or a fence marker starts before column 4, outside a fence and outside a quote.
+ * A deeper indent, including a space followed by a tab or an indented fence marker, stays
  * body text, so a keyword there cannot write memory, start a task, or send.
- * This does not decide who sent the message.
+ * This classification does not decide who sent the message.
  */
 function directiveLines(lines: string[]): Array<RegExpExecArray | null> {
   let fence: { mark: string; length: number } | null = null;
   return lines.map((line) => {
     const trimmed = line.trim();
-    if (fence === null && codeIndent(line)) return null;
+    if (indentColumns(line) >= 4) return null;
     const mark = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
     if (mark) {
       const token = mark[1] ?? "";

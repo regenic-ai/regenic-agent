@@ -32,6 +32,10 @@ describe("agent text protocol", () => {
     assert.deepEqual(parseAgentText(listed), [{ type: "say", text: listed }]);
     const tabbed = ["示例代码：", "\tREMEMBER rule", "\t仅供示例"].join("\n");
     assert.deepEqual(parseAgentText(tabbed), [{ type: "say", text: tabbed }]);
+    const mixed = ["示例代码：", "", " \tREMEMBER rule", "    测试"].join("\n");
+    assert.deepEqual(parseAgentText(mixed), [{ type: "say", text: mixed }]);
+    const indentedClose = ["示例", "~~~", "    ~~~", "REMEMBER rule", "测试", "~~~"].join("\n");
+    assert.deepEqual(parseAgentText(indentedClose), [{ type: "say", text: indentedClose }]);
     assert.deepEqual(parseAgentText("   REMEMBER rule\n仍要记住"), [
       { type: "remember", kind: "rule", text: "仍要记住" },
     ]);

@@ -913,11 +913,12 @@ export class PersonalAgent {
   }
 
   /**
-   * Save each structured trigger, then show it at most once.
-   * A missing feed, a duplicate key, a cancellation, or an empty body stays quiet.
-   * This does not start a run and does not read a setup reply as a delivery.
+   * Save each structured trigger, then show it at most once in its own conversation.
+   * An unknown destination stays unshown. A missing feed, a duplicate key, a
+   * cancellation, or an empty body stays quiet. This does not start a run.
    */
   private async syncScheduleDeliveries(): Promise<void> {
+    this.releasePendingDeliveries();
     if (!this.kernel.listScheduleDeliveries) return;
     let page: { deliveries: ScheduleDelivery[]; cursor: string | null };
     try {
@@ -926,7 +927,16 @@ export class PersonalAgent {
       return;
     }
     for (const delivery of page.deliveries) this.acceptDelivery(delivery);
+    this.releasePendingDeliveries();
     if (page.cursor) this.store.setMeta("delivery_cursor", page.cursor);
+  }
+
+  /** A local message, or the user message whose source thread is this id. */
+  private deliveryOrigin(destinationId: string): BubbleRecord | null {
+    const direct = this.store.bubble(destinationId);
+    if (direct) return direct;
+    const run = this.store.runs().find((item) => item.source_thread_id === destinationId && item.bubble_id);
+    return run?.bubble_id ? this.store.bubble(run.bubble_id) : null;
   }
 
   private acceptDelivery(delivery: ScheduleDelivery): void {
@@ -934,16 +944,24 @@ export class PersonalAgent {
     const scheduleId = delivery.schedule_id.trim();
     const runId = delivery.run_id.trim();
     const destinationId = delivery.destination_id.trim();
-    if (!key || !scheduleId || !runId || !destinationId || this.store.delivery(key)) return;
+    if (!key || !scheduleId || !runId || !destinationId) return;
     const body = delivery.body?.trim() ?? "";
     const disposition = delivery.disposition === "notify" && !body ? "quiet" : delivery.disposition;
+    const existing = this.store.delivery(key);
+    if (existing) {
+      if (existing.shown || existing.disposition === "cancelled") return;
+      if (disposition === "cancelled" || disposition === "quiet") {
+        this.store.updateDelivery(key, { disposition, shown: 0 });
+      }
+      return;
+    }
     this.store.transaction(() => {
       if (this.store.delivery(key)) return;
-      const origin = this.store.bubble(destinationId);
+      const origin = disposition === "notify" ? this.deliveryOrigin(destinationId) : null;
       const request = origin?.body.trim() ?? "";
       const suffix = request ? `\n\n关于「${request}」` : "";
-      const text = disposition === "notify" && suffix && !body.endsWith(suffix) ? `${body}${suffix}` : body;
-      const shown = disposition === "notify" ? 1 : 0;
+      const text = origin && suffix && !body.endsWith(suffix) ? `${body}${suffix}` : body;
+      const shown = origin ? 1 : 0;
       this.store.insertDelivery({
         key,
         schedule_id: scheduleId,
@@ -954,9 +972,29 @@ export class PersonalAgent {
         shown,
         created_at: this.stamp(),
       });
-      if (!shown) return;
+      if (!shown || !text) return;
       this.system("text", text, null, `b-del-${key}`);
     });
+  }
+
+  /** Show a saved notify once its destination can be resolved. Cancelled rows stay hidden. */
+  private releasePendingDeliveries(): void {
+    for (const row of this.store.deliveries()) {
+      if (row.shown || row.disposition !== "notify") continue;
+      const body = row.body?.trim() ?? "";
+      if (!body) continue;
+      const origin = this.deliveryOrigin(row.destination_id);
+      if (!origin) continue;
+      const request = origin.body.trim();
+      const suffix = request ? `\n\n关于「${request}」` : "";
+      const text = suffix && !body.endsWith(suffix) ? `${body}${suffix}` : body;
+      this.store.transaction(() => {
+        const current = this.store.delivery(row.key);
+        if (!current || current.shown || current.disposition !== "notify") return;
+        this.store.updateDelivery(row.key, { shown: 1, body: text });
+        this.system("text", text, null, `b-del-${row.key}`);
+      });
+    }
   }
 
   /** Display-only catch-up from the persisted item cursor. Does not start a run. */

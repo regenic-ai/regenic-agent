@@ -176,7 +176,14 @@ export function collectResults(run: RunRecord, items: RunItemView[]): { summary?
   const versions = new Map((plan.versions ?? []).map((item) => [item.entry, item.revision] as const));
   let changed = !plan.messages && list.length > 0;
   for (const result of results) {
-    const next = applyVersion(list, versions, result.entry, result.revision, sayParts(result.text));
+    const parts = sayParts(result.text);
+    // A quiet result with no message id ends an empty wait. It does not hide another answer.
+    if (!result.entry && parts.length === 0 && silentProtocol(result.text)) {
+      const summaryVisible = sayParts(run.summary?.trim() ?? "").length > 0;
+      if (!plan.messages && list.length === 0 && !summaryVisible) changed = true;
+      continue;
+    }
+    const next = applyVersion(list, versions, result.entry, result.revision, parts);
     if (next.changed) {
       list = next.list;
       changed = true;
@@ -218,8 +225,8 @@ export class MessageProjector {
 
   /**
    * What a sealed run can show.
-   * A result list with no paragraphs is explicit silence. An empty summary
-   * with no list is still missing, and is not treated as QUIET.
+   * An empty message list is explicit silence, including a quiet result that
+   * cited no message. No list and no summary is still missing.
    */
   resultFace(run: RunRecord): "visible" | "silent" | "missing" {
     const plan = readPlan(run.more_messages);
