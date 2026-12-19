@@ -114,7 +114,7 @@ flowchart TD
 
 ## 5. 后台任务与主动投递
 
-实线表示应用已管理的任务流程，虚线表示规划中的独立定时任务投递和提醒偏好。
+实线是助手已经做的事。虚线仍由内核产生触发，或等待用户的提醒偏好。
 
 ```mermaid
 flowchart TD
@@ -125,19 +125,21 @@ flowchart TD
   C -->|"用户回答"| R
   Q -->|否| P["按 task_id 展示任务结果"]
   P --> B["标明原始请求的会话"]
-  U -.-> G["定时安排与目标会话"]
-  G -.-> F["每次触发独立运行"]
-  F -.-> D["持久化投递记录"]
-  D -.-> B
-  D -.-> N["未读或提醒策略"]
-  N -.-> L["用户反馈"]
+  U -.-> G["定时安排仍由内核产生"]
+  G -.-> F["每次触发带来独立运行"]
+  F --> D["助手先保存投递记录"]
+  D --> B
+  D --> N["取消或没有新内容则不提醒"]
+  N -.-> L["提醒偏好仍待用户反馈"]
   L -.-> N
 ```
 
 用户切换话题后，后台任务仍可能完成。任务回答保留任务 ID，并标明原始请求。用户收到“已设置每日调研”只说明设置这一轮有了答复，不能据此判断后续报告已经送达。
 
-**规划中**：每次定时触发需要独立的运行 ID、持久化的目标会话和去重键。先保存结果，再决定是否提醒。上线前需验证离线补收、重复投递、取消任务和没有新内容时保持静默。
+助手只消费内核给出的结构化投递。每条事实带有去重键、这次触发自己的运行 ID、目标会话，以及正文或空。助手先把记录写入本地，再决定是否显示。同一去重键只显示一次。取消，或这次没有新正文，只留记录，不新增气泡，也不另开运行。应用关闭期间到达的事实，下次启动补上。
+
+**仍由内核负责**：何时产生下一次触发。没有这条结构化事实时，助手不承诺后续报告会送达。用户如何调整提醒偏好，也还没有接到这条记录上。
 
 ## 验证
 
-运行 `npm test` 和 `npm run typecheck`。[助手测试](../test/agent.test.cjs)覆盖事件流静默、分页续读、版本修订和任务归属。[协议测试](../test/protocol.test.cjs)覆盖正文解析。构建两个仓库后，运行 `REGENIC_REPO=/path/to/regenic node --experimental-sqlite --test test/kernel-recovery.integration.cjs`，确认[跨仓库恢复测试](../test/kernel-recovery.integration.cjs)没有跳过。
+运行 `npm test` 和 `npm run typecheck`。[助手测试](../test/agent.test.cjs)覆盖事件流静默、分页续读、版本修订、任务归属，以及离线补上的定时投递、重复投递、取消和没有新内容时保持静默。[协议测试](../test/protocol.test.cjs)覆盖正文解析。构建两个仓库后，运行 `REGENIC_REPO=/path/to/regenic node --experimental-sqlite --test test/kernel-recovery.integration.cjs`，确认[跨仓库恢复测试](../test/kernel-recovery.integration.cjs)没有跳过。

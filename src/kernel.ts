@@ -204,6 +204,24 @@ export interface ThreadActivityPage {
   cursor?: { at: string; id: string };
 }
 
+/**
+ * One trigger of a schedule, already persisted by the kernel.
+ * The assistant saves this before choosing whether to show it.
+ * A prose confirmation is not one of these facts.
+ */
+export interface ScheduleDelivery {
+  /** Deduplication key for this trigger. A repeat does not show again. */
+  key: string;
+  schedule_id: string;
+  /** This trigger's own run. Distinct from the turn that set the schedule up. */
+  run_id: string;
+  /** Conversation the result belongs to. */
+  destination_id: string;
+  /** Visible text. Empty means this trigger has nothing new. */
+  body: string | null;
+  disposition: "notify" | "quiet" | "cancelled";
+}
+
 export interface KernelPort {
   listExecutors(): Promise<ExecutorChoice[]>;
   /** Recent conversation titles. Empty when the directory cannot be read. */
@@ -225,6 +243,15 @@ export interface KernelPort {
   itemMoves?(cursors: Array<{ runId: string; after: number }>): Promise<string[]>;
   /** Drop the item wake stream. Later item reads use the stored cursors. */
   close?(): void;
+  /**
+   * Structured schedule triggers saved by the kernel.
+   * Absent when this kernel has no such feed. An empty page is not a new report.
+   * This does not start a run.
+   */
+  listScheduleDeliveries?(after: string | null): Promise<{
+    deliveries: ScheduleDelivery[];
+    cursor: string | null;
+  }>;
   stopRun(runId: string): Promise<RunSnapshot>;
   answerRun(runId: string, input: AnswerInput): Promise<AnswerReceipt>;
   getAnswer(runId: string, clientRequestId: string): Promise<AnswerReceipt | null>;
@@ -384,6 +411,38 @@ function watchItemMoves(
   };
 }
 
+export function readScheduleDeliveries(body: unknown, after: string | null): {
+  deliveries: ScheduleDelivery[];
+  cursor: string | null;
+} {
+  const record = asRecord(body);
+  const rows = Array.isArray(record.deliveries) ? record.deliveries : [];
+  const deliveries = rows.flatMap((row): ScheduleDelivery[] => {
+    const item = asRecord(row);
+    const key = stringField(item.key);
+    const scheduleId = stringField(item.schedule_id);
+    const runId = stringField(item.run_id);
+    const destinationId = stringField(item.destination_id);
+    const disposition = item.disposition;
+    if (!key || !scheduleId || !runId || !destinationId) return [];
+    if (disposition !== "notify" && disposition !== "quiet" && disposition !== "cancelled") return [];
+    const text = item.body;
+    if (text !== null && text !== undefined && typeof text !== "string") return [];
+    return [{
+      key,
+      schedule_id: scheduleId,
+      run_id: runId,
+      destination_id: destinationId,
+      body: typeof text === "string" ? text : null,
+      disposition,
+    }];
+  });
+  return {
+    deliveries,
+    cursor: typeof record.cursor === "string" ? record.cursor : after,
+  };
+}
+
 export function createHttpKernel(options: {
   origin: string;
   personalKey: string;
@@ -392,6 +451,7 @@ export function createHttpKernel(options: {
   const origin = options.origin.replace(/\/$/, "");
   const request = options.fetch ?? fetch;
   const moves = watchItemMoves(origin, options.personalKey);
+  let schedules: "unknown" | "absent" = "unknown";
   return {
     listExecutors: async () => {
       const body = await call(request, origin, options.personalKey, "GET", "/v1/me/executors");
@@ -462,6 +522,22 @@ export function createHttpKernel(options: {
     },
     itemMoves: moves.itemMoves,
     close: moves.close,
+    listScheduleDeliveries: async (after) => {
+      if (schedules === "absent") return { deliveries: [], cursor: after };
+      const query = after ? `?after=${encodeURIComponent(after)}` : "";
+      try {
+        const body = await call(request, origin, options.personalKey, "GET", `/v1/me/schedule-deliveries${query}`);
+        return readScheduleDeliveries(body, after);
+      } catch (error) {
+        const missing = error instanceof KernelRequestError
+          && (error.httpStatus === 404 || error.httpStatus === 405 || error.httpStatus === 501);
+        if (missing) {
+          schedules = "absent";
+          return { deliveries: [], cursor: after };
+        }
+        throw error;
+      }
+    },
     listItems: async (runId, after) => {
       const body = asRecord(await call(
         request,

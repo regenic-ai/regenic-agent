@@ -64,6 +64,18 @@ export interface TaskRecord {
   start_request: string | null;
 }
 
+/** One trigger of a schedule. Saved before the assistant decides whether to show it. */
+export interface DeliveryRecord {
+  key: string;
+  schedule_id: string;
+  run_id: string;
+  destination_id: string;
+  body: string | null;
+  disposition: "notify" | "quiet" | "cancelled";
+  shown: number;
+  created_at: string;
+}
+
 export interface CardRecord {
   id: string;
   bubble_id: string;
@@ -142,6 +154,16 @@ export class AgentStore {
         question_id TEXT,
         client_request_id TEXT,
         payload TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS deliveries (
+        key TEXT PRIMARY KEY,
+        schedule_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        destination_id TEXT NOT NULL,
+        body TEXT,
+        disposition TEXT NOT NULL,
+        shown INTEGER NOT NULL,
+        created_at TEXT NOT NULL
       );
     `);
     this.ensureColumn(
@@ -355,6 +377,25 @@ export class AgentStore {
 
   tasks(): TaskRecord[] {
     return this.db.prepare(`SELECT * FROM tasks ORDER BY id`).all() as unknown as TaskRecord[];
+  }
+
+  delivery(key: string): DeliveryRecord | null {
+    return this.one<DeliveryRecord>(`SELECT * FROM deliveries WHERE key = ?`, key);
+  }
+
+  deliveries(): DeliveryRecord[] {
+    return this.db.prepare(`SELECT * FROM deliveries ORDER BY created_at, key`).all() as unknown as DeliveryRecord[];
+  }
+
+  insertDelivery(row: DeliveryRecord): void {
+    this.db.prepare(`
+      INSERT INTO deliveries (
+        key, schedule_id, run_id, destination_id, body, disposition, shown, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      row.key, row.schedule_id, row.run_id, row.destination_id,
+      row.body, row.disposition, row.shown, row.created_at,
+    );
   }
 
   updateTask(

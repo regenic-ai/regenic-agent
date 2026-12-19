@@ -114,7 +114,7 @@ For example, revision 2 replaces both paragraphs of revision 1. A revision 3 wit
 
 ## 5. Background work and proactive delivery
 
-Solid arrows show current app-managed work. Dashed arrows show the proposed path for independent schedules and notification preferences.
+Solid arrows are what the assistant does now. Dashed arrows still wait on the kernel for the next trigger, or on a reminder preference from the user.
 
 ```mermaid
 flowchart TD
@@ -125,19 +125,21 @@ flowchart TD
   C -->|"Answer"| R
   Q -->|No| P["Project task result with task_id"]
   P --> B["Conversation with original request"]
-  U -.-> G["Schedule and destination conversation"]
-  G -.-> F["New run per trigger"]
-  F -.-> D["Durable delivery record"]
-  D -.-> B
-  D -.-> N["Unread or notification policy"]
-  N -.-> L["User feedback"]
+  U -.-> G["Schedule still comes from the kernel"]
+  G -.-> F["Each trigger brings its own run"]
+  F --> D["Assistant saves the delivery first"]
+  D --> B
+  D --> N["Cancel or nothing new stays quiet"]
+  N -.-> L["Reminder preference is still unwired"]
   L -.-> N
 ```
 
 A task can finish while the user is discussing something else. Its result keeps the task ID and refers to the originating request. A confirmation that a daily report was scheduled covers only the setup turn.
 
-**Planned.** Each scheduled execution needs its own run ID, a durable destination and a deduplication key. Save the result before deciding whether to notify. Test offline catch-up, repeated delivery, cancellation and quiet runs before promising proactive delivery.
+The assistant consumes a structured delivery from the kernel. Each fact has a deduplication key, that trigger's own run ID, a destination conversation, and text or nothing. The record is saved before the assistant decides whether to show it. The same key is shown once. A cancellation, or a trigger with nothing new, stays in the record and adds no bubble and no run. A fact that arrives while the app is closed is picked up on the next start.
+
+**Still the kernel's job.** It decides when the next trigger exists. Without that fact, the assistant does not promise a later report. A reminder preference from the user is not wired to this record yet.
 
 ## Verification
 
-Run `npm test` and `npm run typecheck`. The [agent tests](../test/agent.test.cjs) cover a quiet event stream, page continuation, revisions and task attribution. The [protocol tests](../test/protocol.test.cjs) exercise text parsing. For cross-repository recovery, run `REGENIC_REPO=/path/to/regenic node --experimental-sqlite --test test/kernel-recovery.integration.cjs` after building both repositories and confirm the [integration test](../test/kernel-recovery.integration.cjs) ran without skipping.
+Run `npm test` and `npm run typecheck`. The [agent tests](../test/agent.test.cjs) cover a quiet event stream, page continuation, revisions, task attribution, and a scheduled delivery caught up after close, repeated once, cancelled, or kept quiet when it has nothing new. The [protocol tests](../test/protocol.test.cjs) exercise text parsing. For cross-repository recovery, run `REGENIC_REPO=/path/to/regenic node --experimental-sqlite --test test/kernel-recovery.integration.cjs` after building both repositories and confirm the [integration test](../test/kernel-recovery.integration.cjs) ran without skipping.

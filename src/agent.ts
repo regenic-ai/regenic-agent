@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
 import { keepFollowingSealedItems, openItemCursors, runsToRead } from "./conversation-sync";
-import { KernelRequestError, sourceClaim, sourceOutputUnresolved, sourceRequestId, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput } from "./kernel";
+import { KernelRequestError, sourceClaim, sourceOutputUnresolved, sourceRequestId, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type ScheduleDelivery, type StartRunInput } from "./kernel";
 import type { EntryProjection } from "./projection";
 import { MessageProjector, collectResults } from "./message-projector";
 import { parseStartRequest } from "./start-request";
@@ -21,6 +21,7 @@ import {
   AgentStore,
   type BubbleRecord,
   type CardRecord,
+  type DeliveryRecord,
   type RunRecord,
   type TaskRecord,
 } from "./store";
@@ -56,6 +57,8 @@ export interface AgentSnapshot {
   /** Source session the kernel attached to a front message. Not inferred from time. */
   sessions: Array<{ bubble_id: string; thread_id: string }>;
   tasks: TaskRecord[];
+  /** Saved schedule triggers. A row can exist without a visible reminder. */
+  deliveries: DeliveryRecord[];
   cards: Array<Omit<CardRecord, "payload"> & { payload: unknown }>;
   memory: { about: string; rules: string; log: string };
 }
@@ -119,10 +122,7 @@ export class PersonalAgent {
    * A changed terminal summary is not a new fact. Recovery is a later result
    * item on this run, projected once, without startRun. An ambiguous identity
    * stays unresolved. Progress text is not a result.
-   * Still open, and not implemented here: visible progress for a long run, and
-   * delivery of independently scheduled runs. Those need durable delivery facts.
-   * Their acceptance is offline delivery, restart, deduplication, stopping, and
-   * no notice when the run has nothing new.
+   * A scheduled report is a separate delivery fact. This notice is not one.
    */
   private recoverEmptyResultNotices(): void {
     for (const run of this.store.runs()) {
@@ -410,6 +410,7 @@ export class PersonalAgent {
       activities,
       sessions,
       tasks: this.store.tasks(),
+      deliveries: this.store.deliveries(),
       cards: cards.map((card) => ({
         ...card,
         payload: JSON.parse(card.payload) as unknown,
@@ -477,6 +478,7 @@ export class PersonalAgent {
     }
     await this.recoverFrontRuns();
     await this.syncMovedItems();
+    await this.syncScheduleDeliveries();
     await this.projectSourceActivities();
     await this.continueProtocolAnswers();
     await this.pump();
@@ -877,6 +879,53 @@ export class PersonalAgent {
         this.noteApplyWait(run, error);
       }
     }
+  }
+
+  /**
+   * Save each structured trigger, then show it at most once.
+   * A missing feed, a duplicate key, a cancellation, or an empty body stays quiet.
+   * This does not start a run and does not read a setup reply as a delivery.
+   */
+  private async syncScheduleDeliveries(): Promise<void> {
+    if (!this.kernel.listScheduleDeliveries) return;
+    let page: { deliveries: ScheduleDelivery[]; cursor: string | null };
+    try {
+      page = await this.step(() => this.kernel.listScheduleDeliveries!(this.store.meta("delivery_cursor")));
+    } catch {
+      return;
+    }
+    for (const delivery of page.deliveries) this.acceptDelivery(delivery);
+    if (page.cursor) this.store.setMeta("delivery_cursor", page.cursor);
+  }
+
+  private acceptDelivery(delivery: ScheduleDelivery): void {
+    const key = delivery.key.trim();
+    const scheduleId = delivery.schedule_id.trim();
+    const runId = delivery.run_id.trim();
+    const destinationId = delivery.destination_id.trim();
+    if (!key || !scheduleId || !runId || !destinationId || this.store.delivery(key)) return;
+    const body = delivery.body?.trim() ?? "";
+    const disposition = delivery.disposition === "notify" && !body ? "quiet" : delivery.disposition;
+    this.store.transaction(() => {
+      if (this.store.delivery(key)) return;
+      const origin = this.store.bubble(destinationId);
+      const request = origin?.body.trim() ?? "";
+      const suffix = request ? `\n\n关于「${request}」` : "";
+      const text = disposition === "notify" && suffix && !body.endsWith(suffix) ? `${body}${suffix}` : body;
+      const shown = disposition === "notify" ? 1 : 0;
+      this.store.insertDelivery({
+        key,
+        schedule_id: scheduleId,
+        run_id: runId,
+        destination_id: destinationId,
+        body: shown ? text : body || null,
+        disposition,
+        shown,
+        created_at: this.stamp(),
+      });
+      if (!shown) return;
+      this.system("text", text, null, `b-del-${key}`);
+    });
   }
 
   /** Display-only catch-up from the persisted item cursor. Does not start a run. */

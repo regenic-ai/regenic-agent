@@ -2424,6 +2424,109 @@ describe("personal agent", () => {
     }
   });
 
+  it("does not treat a setup reply as a delivered report", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("每天调研", "setup-only");
+      kernel.complete(kernel.starts[0].returned.run_id, "SAY\n已设置每日调研");
+      await agent.poll();
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body === "已设置每日调研"), true);
+      assert.deepEqual(agent.snapshot().deliveries, []);
+      assert.equal(kernel.starts.length, 1);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("catches a scheduled delivery after the app was closed and keeps a repeated one once", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    let current = agent;
+    try {
+      await current.postMessage("每天调研", "sched-dest");
+      kernel.complete(kernel.starts[0].returned.run_id, "SAY\n已设置每日调研");
+      await current.poll();
+      const destination = current.snapshot().bubbles.find((bubble) => bubble.body === "每天调研").id;
+      const starts = kernel.starts.length;
+      current.close();
+      kernel.pushDelivery({
+        key: "daily/1",
+        schedule_id: "daily",
+        run_id: "run-daily-1",
+        destination_id: destination,
+        body: "今日结论",
+        disposition: "notify",
+      });
+      current = new PersonalAgent({ dataDir, kernel });
+      await current.start();
+      const shown = current.snapshot().bubbles.filter((bubble) => bubble.id === "b-del-daily/1");
+      assert.deepEqual(shown.map((bubble) => bubble.body), ["今日结论\n\n关于「每天调研」"]);
+      assert.equal(current.snapshot().deliveries.length, 1);
+      assert.equal(current.snapshot().deliveries[0].shown, 1);
+      assert.equal(current.snapshot().deliveries[0].run_id, "run-daily-1");
+      assert.equal(kernel.starts.length, starts);
+      kernel.pushDelivery({
+        key: "daily/1",
+        schedule_id: "daily",
+        run_id: "run-daily-1",
+        destination_id: destination,
+        body: "今日结论",
+        disposition: "notify",
+      });
+      await current.poll();
+      assert.equal(current.snapshot().bubbles.filter((bubble) => bubble.id === "b-del-daily/1").length, 1);
+      assert.equal(current.snapshot().deliveries.length, 1);
+      assert.equal(kernel.starts.length, starts);
+    } finally {
+      current.close();
+    }
+  });
+
+  it("stays quiet when a scheduled run has nothing new", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("每天调研", "sched-quiet");
+      const destination = agent.snapshot().bubbles.find((bubble) => bubble.body === "每天调研").id;
+      kernel.pushDelivery({
+        key: "daily/quiet",
+        schedule_id: "daily",
+        run_id: "run-daily-quiet",
+        destination_id: destination,
+        body: "   ",
+        disposition: "notify",
+      });
+      await agent.poll();
+      assert.equal(agent.snapshot().deliveries[0].disposition, "quiet");
+      assert.equal(agent.snapshot().deliveries[0].shown, 0);
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.id.startsWith("b-del-")), false);
+      assert.equal(kernel.starts.length, 1);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("records a cancelled schedule without a reminder", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("每天调研", "sched-cancel");
+      const destination = agent.snapshot().bubbles.find((bubble) => bubble.body === "每天调研").id;
+      kernel.pushDelivery({
+        key: "daily/stop",
+        schedule_id: "daily",
+        run_id: "run-daily-stop",
+        destination_id: destination,
+        body: "不该提醒",
+        disposition: "cancelled",
+      });
+      await agent.poll();
+      assert.equal(agent.snapshot().deliveries[0].disposition, "cancelled");
+      assert.equal(agent.snapshot().deliveries[0].shown, 0);
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("不该提醒")), false);
+      assert.equal(kernel.starts.length, 1);
+    } finally {
+      agent.close();
+    }
+  });
+
   it("records a remembered line from the protocol", async () => {
     const { agent, kernel } = await openAgent();
     try {
@@ -5381,6 +5484,7 @@ class FakeKernel {
     this.inputs = [];
     this.itemLog = new Map();
     this.itemReads = [];
+    this.deliveryLog = [];
     this.replies = [];
     this.stops = [];
     this.steerStatus = "delivered";
@@ -5479,6 +5583,20 @@ class FakeKernel {
     const items = (this.itemLog.get(runId) ?? []).filter((item) => item.seq > after).slice(0, 100);
     const cursor = items.length > 0 ? items[items.length - 1].seq : after;
     return { items, cursor };
+  }
+
+  async listScheduleDeliveries(after) {
+    const seq = Number(after ?? "0");
+    const page = this.deliveryLog.filter((item) => item.seq > seq);
+    const cursor = page.length > 0 ? String(page[page.length - 1].seq) : (after ?? "0");
+    return {
+      cursor,
+      deliveries: page.map(({ seq: _seq, ...delivery }) => delivery),
+    };
+  }
+
+  pushDelivery(delivery) {
+    this.deliveryLog.push({ seq: this.deliveryLog.length + 1, ...delivery });
   }
 
   async itemMoves(cursors) {
