@@ -249,8 +249,9 @@ const APP_ID = "regenic.agent";
 /**
  * Wake for sealed item cursors.
  * `GET /v1/me/events` emits `run.updated` when the core saves items.
- * Until that stream is available, and again after it drops, every open
- * cursor stays readable. A quiet stream is not a message completion boundary.
+ * A quiet stream is not a message completion boundary. The caller still
+ * reconciles a bounded set of open cursors. A missing stream is not the
+ * same as a temporary failure: only a non-event response stops reconnecting.
  * This does not send the cursor list and does not start a run.
  */
 function openEventStream(
@@ -299,11 +300,19 @@ function watchItemMoves(
   close: () => void;
 } {
   const pending = new Set<string>();
-  let mode: "unknown" | "events" | "absent" = "unknown";
-  let needsCatchUp = true;
+  let mode: "unknown" | "events" | "absent" | "retry" = "unknown";
   let reading = false;
   let stopped = false;
   let destroyActive: (() => void) | null = null;
+  let backoff = 0;
+  let retryAt = 0;
+
+  const scheduleRetry = (): void => {
+    mode = "retry";
+    const wait = backoff;
+    backoff = Math.min(backoff === 0 ? 250 : backoff * 2, 30_000);
+    retryAt = Date.now() + wait;
+  };
 
   const connect = async (): Promise<void> => {
     if (stopped) return;
@@ -312,13 +321,19 @@ function watchItemMoves(
       const opened = await openEventStream(origin, personalKey, (destroy) => {
         destroyActive = destroy;
       });
-      if (stopped || opened.status < 200 || opened.status >= 300 || !opened.contentType.includes("text/event-stream")) {
-        if (!stopped) mode = "absent";
+      const stream = opened.status >= 200 && opened.status < 300 && opened.contentType.includes("text/event-stream");
+      const unsupported = opened.status === 404 || opened.status === 405 || opened.status === 501
+        || (opened.status >= 200 && opened.status < 300 && !opened.contentType.includes("text/event-stream"));
+      if (stopped || !stream) {
         opened.destroy();
+        if (!stopped && unsupported) {
+          mode = "absent";
+          backoff = 0;
+        } else if (!stopped) scheduleRetry();
         return;
       }
       mode = "events";
-      needsCatchUp = true;
+      backoff = 0;
       const decoder = new TextDecoder();
       let buffer = "";
       for await (const chunk of opened.stream) {
@@ -338,32 +353,28 @@ function watchItemMoves(
             const body = JSON.parse(data) as { run_id?: unknown };
             if (typeof body.run_id === "string" && body.run_id) pending.add(body.run_id);
           } catch {
-            // Ignore a malformed event. The next catch-up still reads the cursor.
+            // Ignore a malformed event. The cursor reconcile still reads the run.
           }
         }
       }
       opened.destroy();
     } catch {
-      if (!stopped && mode !== "events") mode = "absent";
+      if (!stopped && mode !== "absent") scheduleRetry();
     } finally {
       destroyActive = null;
+      const dropped = mode === "events";
       reading = false;
-      if (!stopped && mode === "events") needsCatchUp = true;
+      if (!stopped && dropped) scheduleRetry();
     }
   };
 
   return {
     // The event stream uses its own connection so a quiet stream cannot
     // block the items and run requests on the shared client.
+    // An empty list is not a completion boundary. The caller reconciles cursors.
     itemMoves: async (cursors) => {
-      if (!stopped && !reading && mode !== "absent") void connect();
-      const ids = cursors.map((cursor) => cursor.runId);
-      if (mode !== "events" || needsCatchUp) {
-        if (mode === "events") needsCatchUp = false;
-        pending.clear();
-        return ids;
-      }
-      return ids.filter((id) => pending.delete(id));
+      if (!stopped && !reading && mode !== "absent" && Date.now() >= retryAt) void connect();
+      return cursors.map((cursor) => cursor.runId).filter((id) => pending.delete(id));
     },
     close: () => {
       stopped = true;

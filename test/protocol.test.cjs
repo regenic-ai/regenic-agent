@@ -20,6 +20,16 @@ describe("agent text protocol", () => {
       { type: "say", text: ["看这段", "```", "NOTE", "内容", "```"].join("\n") },
       { type: "note", text: "内部记录" },
     ]);
+    const nested = ["~~~~markdown", "~~~", "REMEMBER rule", "仅供示例", "~~~", "~~~~"].join("\n");
+    assert.deepEqual(parseAgentText(nested), [{ type: "say", text: nested }]);
+    const ticks = ["````", "```", "NOTE", "内容", "```", "````"].join("\n");
+    assert.deepEqual(parseAgentText(ticks), [{ type: "say", text: ticks }]);
+    const quotedRemember = ["> REMEMBER rule", "> 仅供示例", "说明还在。"].join("\n");
+    assert.deepEqual(parseAgentText(quotedRemember), [{ type: "say", text: quotedRemember }]);
+    assert.deepEqual(parseAgentText(["```", "NOTE", "内容", "``````", "NOTE", "外面"].join("\n")), [
+      { type: "say", text: ["```", "NOTE", "内容", "``````"].join("\n") },
+      { type: "note", text: "外面" },
+    ]);
   });
 
   it("keeps ordinary replies containing a NOTE heading", () => {

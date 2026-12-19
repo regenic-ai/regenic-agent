@@ -1229,6 +1229,39 @@ describe("personal agent", () => {
     }
   });
 
+  it("hides a cited message when a newer revision has no visible text", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    let current = agent;
+    try {
+      await current.postMessage("撤回", "withdraw");
+      const id = kernel.starts[0].returned.run_id;
+      kernel.complete(id, "");
+      await current.poll();
+      kernel.pushItem(id, { seq: 1, kind: "result", body: { summary: "SAY\n第一版", evidence_event_ids: ["m1"], revision: 1 } });
+      await current.poll();
+      assert.deepEqual(agentAnswers(current), ["第一版"]);
+      kernel.pushItem(id, { seq: 2, kind: "result", body: { summary: "QUIET", evidence_event_ids: ["m1"], revision: 2 } });
+      await current.poll();
+      assert.deepEqual(agentAnswers(current), []);
+      kernel.pushItem(id, { seq: 3, kind: "result", body: { summary: "SAY\n第一版", evidence_event_ids: ["m1"], revision: 1 } });
+      await current.poll();
+      assert.deepEqual(agentAnswers(current), []);
+      current.close();
+      current = new PersonalAgent({ dataDir, kernel });
+      await current.start();
+      assert.deepEqual(agentAnswers(current), []);
+      kernel.pushItem(id, { seq: 4, kind: "result", body: { summary: "SAY\n第一版", evidence_event_ids: ["m1"], revision: 1 } });
+      await current.poll();
+      assert.deepEqual(agentAnswers(current), []);
+      kernel.pushItem(id, { seq: 5, kind: "result", body: { summary: "SAY\n第三版", evidence_event_ids: ["m1"], revision: 3 } });
+      await current.poll();
+      assert.deepEqual(agentAnswers(current), ["第三版"]);
+      assert.equal(kernel.starts.length, 1);
+    } finally {
+      current.close();
+    }
+  });
+
   it("replaces every paragraph of a revised message", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     let current = agent;
@@ -1358,6 +1391,33 @@ describe("personal agent", () => {
       assert.equal(agent.snapshot().tasks.length, 0);
       assert.deepEqual(agent.snapshot().memory, memory);
       assert.equal(kernel.starts.length, starts);
+      assert.equal(kernel.replies.length, 0);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("does not run a nested fence example", async () => {
+    const sample = ["~~~~markdown", "~~~", "REMEMBER rule", "仅供示例", "~~~", "~~~~"].join("\n");
+    const ticks = ["````", "```", "NOTE", "内容", "```", "````"].join("\n");
+    const quoted = ["> REMEMBER rule", "> 仅供示例"].join("\n");
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("示例", "nested-fence");
+      const id = kernel.starts[0].returned.run_id;
+      const memory = agent.snapshot().memory;
+      kernel.complete(id, sample);
+      await agent.poll();
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body === sample), true);
+      assert.deepEqual(agent.snapshot().memory, memory);
+      assert.equal(agent.snapshot().tasks.length, 0);
+      assert.equal(agent.snapshot().cards.some((card) => card.type === "send"), false);
+      await agent.postMessage("反引号", "nested-ticks");
+      kernel.complete(kernel.starts[1].returned.run_id, `${ticks}\n${quoted}`);
+      await agent.poll();
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body === `${ticks}\n${quoted}`), true);
+      assert.deepEqual(agent.snapshot().memory, memory);
+      assert.equal(kernel.starts.length, 2);
       assert.equal(kernel.replies.length, 0);
     } finally {
       agent.close();
@@ -2277,8 +2337,11 @@ describe("personal agent", () => {
       await agent.poll();
       assert.equal(agent.snapshot().tasks[0].status_line, "正在读报销");
       assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body === "正在读报销"), false);
+      const before = kernel.itemReads.length;
       await agent.poll();
-      assert.equal(kernel.itemReads.at(-1).after, 1);
+      const taskRead = kernel.itemReads.slice(before).filter((read) => read.runId === taskRun);
+      assert.equal(taskRead.length, 1);
+      assert.equal(taskRead[0].after, 1);
     } finally {
       agent.close();
     }
@@ -2299,12 +2362,65 @@ describe("personal agent", () => {
       assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body === "另外问一句"), true);
       kernel.complete(kernel.starts[1].returned.run_id, "SAY\n合计 200");
       await agent.poll();
-      assert.equal(
-        agent.snapshot().bubbles.some((bubble) => bubble.body.includes("关于「汇总一下」")),
-        true,
-      );
+      const answer = agent.snapshot().bubbles.find((bubble) => bubble.body.includes("合计 200"));
+      assert.equal(answer.body, "合计 200\n\n关于「汇总一下」");
+      assert.equal(answer.task_id, agent.snapshot().tasks[0].id);
     } finally {
       agent.close();
+    }
+  });
+
+  it("keeps a task result with its request", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    let current = agent;
+    try {
+      await current.postMessage("汇总发票", "invoice");
+      kernel.complete(kernel.starts[0].returned.run_id, "TASK 发票\n读报销");
+      await current.poll();
+      await current.postMessage("订房", "room");
+      kernel.complete(kernel.starts.at(-1).returned.run_id, "TASK 订房\n选酒店");
+      await current.poll();
+      await current.postMessage("另外问一句", "aside");
+      const invoice = kernel.starts.filter((start) => start.chainId.startsWith("task-"))[0].returned.run_id;
+      const room = kernel.starts.filter((start) => start.chainId.startsWith("task-"))[1].returned.run_id;
+      kernel.complete(invoice, "");
+      kernel.complete(room, "");
+      kernel.pushItem(invoice, {
+        seq: 1,
+        kind: "result",
+        body: { summary: "SAY\n合计 200\nSAY\n明细", evidence_event_ids: ["inv"], revision: 1 },
+      });
+      kernel.pushItem(invoice, {
+        seq: 2,
+        kind: "result",
+        body: { summary: "SAY\n合计 300\nSAY\n新明细", evidence_event_ids: ["inv"], revision: 2 },
+      });
+      kernel.pushItem(room, {
+        seq: 1,
+        kind: "result",
+        body: { summary: "SAY\n大床", evidence_event_ids: ["room"] },
+      });
+      await current.poll();
+      const invoiceTask = current.snapshot().tasks.find((task) => task.title === "发票").id;
+      const roomTask = current.snapshot().tasks.find((task) => task.title === "订房").id;
+      const owned = (taskId) => current.snapshot().bubbles.filter((bubble) => bubble.task_id === taskId);
+      assert.deepEqual(owned(invoiceTask).map((bubble) => bubble.body), [
+        "合计 300\n\n关于「汇总发票」",
+        "新明细\n\n关于「汇总发票」",
+      ]);
+      assert.deepEqual(owned(roomTask).map((bubble) => bubble.body), ["大床\n\n关于「订房」"]);
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("合计 200")), false);
+      current.close();
+      current = new PersonalAgent({ dataDir, kernel });
+      await current.start();
+      const restored = current.snapshot().bubbles.filter((bubble) => bubble.task_id === invoiceTask);
+      assert.deepEqual(restored.map((bubble) => bubble.body), [
+        "合计 300\n\n关于「汇总发票」",
+        "新明细\n\n关于「汇总发票」",
+      ]);
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.task_id === roomTask && bubble.body.startsWith("大床")), true);
+    } finally {
+      current.close();
     }
   });
 
@@ -4714,6 +4830,137 @@ describe("kernel http client", () => {
     } finally {
       current.close();
       await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it("keeps a late answer when the event stream stays quiet and continues past a full item page", async () => {
+    const { createServer } = require("node:http");
+    const { mkdtemp } = require("node:fs/promises");
+    const { tmpdir } = require("node:os");
+    const { join } = require("node:path");
+    const items = [];
+    const calls = [];
+    let events = 0;
+    let stream = null;
+    const server = createServer((request, response) => {
+      const url = new URL(request.url ?? "/", "http://127.0.0.1");
+      calls.push(`${request.method} ${url.pathname}`);
+      request.resume();
+      if (url.pathname === "/v1/me/executors") {
+        response.end(JSON.stringify([{
+          executor_type: "inst-http",
+          label: { literal: "Remote" },
+          capabilities: { interactive: true, steer: false, cancel: true, prompts: false },
+        }]));
+        return;
+      }
+      if (request.method === "POST" && url.pathname === "/v1/me/runs") {
+        response.end(JSON.stringify({
+          run_id: "run-sse",
+          chain_id: "front-sse",
+          executor_id: "inst-http",
+          status: "running",
+          questions: [],
+        }));
+        return;
+      }
+      if (request.method === "GET" && url.pathname === "/v1/me/runs/run-sse") {
+        response.end(JSON.stringify({
+          run_id: "run-sse",
+          chain_id: "front-sse",
+          executor_id: "inst-http",
+          status: "completed",
+          questions: [],
+          result: {},
+        }));
+        return;
+      }
+      if (request.method === "GET" && url.pathname === "/v1/me/runs/run-sse/items") {
+        const after = Number(url.searchParams.get("after") ?? "0");
+        const page = items.filter((item) => item.seq > after).slice(0, 100);
+        const cursor = page.length > 0 ? page[page.length - 1].seq : after;
+        response.end(JSON.stringify({ items: page, cursor }));
+        return;
+      }
+      if (url.pathname === "/v1/me/events") {
+        events += 1;
+        if (events === 1) {
+          response.writeHead(503, { "content-type": "text/plain" });
+          response.end("unavailable");
+          return;
+        }
+        response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+        response.write(": open\n\n");
+        stream = response;
+        return;
+      }
+      response.writeHead(404, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: { code: "missing", message: "missing" } }));
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-http-sse-"));
+    const kernel = createHttpKernel({
+      origin: `http://127.0.0.1:${server.address().port}`,
+      personalKey: "key",
+    });
+    let current = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-18T08:10:00.000Z"),
+    });
+    try {
+      await current.start();
+      await current.postMessage("check", "http-sse");
+      await current.poll();
+      items.push({ seq: 1, kind: "result", body: { summary: "SAY\n正式回答", evidence_event_ids: ["m1"] } });
+      await current.poll();
+      await current.poll();
+      assert.deepEqual(agentAnswers(current), ["正式回答"]);
+      assert.equal(events >= 2, true);
+      assert.equal(calls.filter((call) => call === "GET /v1/me/events").length, events);
+      for (let seq = 2; seq <= 2001; seq += 1) items.push({ seq, kind: "transcript", body: {} });
+      items.push({ seq: 2002, kind: "result", body: { summary: "SAY\n补充说明", evidence_event_ids: ["m2"] } });
+      await current.poll();
+      assert.deepEqual(agentAnswers(current), ["正式回答"]);
+      await current.poll();
+      items.push({ seq: 2003, kind: "result", body: { summary: "SAY\n补充说明", evidence_event_ids: ["m2"] } });
+      await current.poll();
+      assert.deepEqual(agentAnswers(current), ["正式回答", "补充说明"]);
+      assert.deepEqual(agentAnswers(current, true), ["b-src-m1", "b-src-m2"]);
+      stream?.destroy();
+      await current.poll();
+      assert.deepEqual(agentAnswers(current), ["正式回答", "补充说明"]);
+      assert.equal(calls.filter((call) => call === "POST /v1/me/runs").length, 1);
+      assert.equal(calls.some((call) => call.startsWith("POST /v1/me/replies")), false);
+      current.close();
+      current = new PersonalAgent({
+        dataDir,
+        kernel,
+        now: () => new Date("2026-12-18T08:15:00.000Z"),
+      });
+      await current.start();
+      assert.deepEqual(agentAnswers(current), ["正式回答", "补充说明"]);
+      assert.equal(calls.filter((call) => call === "POST /v1/me/runs").length, 1);
+    } finally {
+      current.close();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it("bounds sealed item reads on a quiet poll", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      for (let index = 0; index < 6; index += 1) {
+        await agent.postMessage(`问${index}`, `quiet-${index}`);
+        kernel.complete(kernel.starts[index].returned.run_id, `SAY\n答${index}`);
+        await agent.poll();
+      }
+      const before = kernel.itemReads.length;
+      await agent.poll();
+      const seen = new Set(kernel.itemReads.slice(before).map((read) => read.runId));
+      assert.equal(seen.size >= 1 && seen.size <= 4 && seen.size < 6, true);
+    } finally {
+      agent.close();
     }
   });
 

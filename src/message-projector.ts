@@ -25,6 +25,8 @@ interface ResultPlan {
   later: Reply[];
   /** Result items are the message list. A terminal summary is not one of them. */
   messages?: Reply[];
+  /** Highest revision applied to a cited message, including one with no visible text. */
+  versions?: Array<{ entry: string; revision: number }>;
 }
 
 function validReplies(value: unknown): value is Reply[] {
@@ -52,6 +54,12 @@ function readPlan(raw: string | null): ResultPlan {
         if (typeof saved.primaryText === "string") plan.primaryText = saved.primaryText;
         if (typeof saved.primaryRevision === "number") plan.primaryRevision = saved.primaryRevision;
         if (validReplies(saved.messages)) plan.messages = saved.messages;
+        if (Array.isArray(saved.versions)) {
+          plan.versions = saved.versions.flatMap((item: { entry?: unknown; revision?: unknown }) => {
+            if (typeof item?.entry !== "string" || typeof item.revision !== "number") return [];
+            return [{ entry: item.entry, revision: item.revision }];
+          });
+        }
         return plan;
       }
     } catch {
@@ -95,26 +103,37 @@ function belongsTo(reply: Reply, entry: string): boolean {
   return reply.version === entry || reply.entry === entry;
 }
 
+function seenRevision(existing: readonly Reply[], versions: ReadonlyMap<string, number>, entry: string): number {
+  let current = versions.get(entry) ?? -1;
+  for (const reply of existing) {
+    if (belongsTo(reply, entry)) current = Math.max(current, reply.revision ?? 0);
+  }
+  return current;
+}
+
 /**
  * One cited version replaces every paragraph of that message.
- * A missing or older revision leaves the stored paragraphs in place.
- * The same text with another id stays.
+ * A higher revision with no visible text withdraws the message and stays
+ * remembered, so an older copy cannot return. Arrival order is not a version.
  */
-function applyVersion(existing: Reply[], entry: string | null, revision: number, parts: string[]): Reply[] {
+function applyVersion(
+  existing: Reply[],
+  versions: Map<string, number>,
+  entry: string | null,
+  revision: number,
+  parts: string[],
+): { list: Reply[]; changed: boolean } {
   if (!entry) {
-    if (parts.length === 0) return existing;
+    if (parts.length === 0) return { list: existing, changed: false };
     let merged: Reply[] | null = null;
     for (const text of parts) {
       if (existing.some((reply) => reply.entry === null && reply.version === undefined && reply.text === text)) continue;
       (merged ??= existing.map((reply) => ({ ...reply }))).push({ text, entry: null, revision });
     }
-    return merged ?? existing;
+    return { list: merged ?? existing, changed: merged !== null };
   }
-  let current = -1;
-  for (const reply of existing) {
-    if (belongsTo(reply, entry)) current = Math.max(current, reply.revision ?? 0);
-  }
-  if (current >= revision || (parts.length === 0 && current < 0)) return existing;
+  if (seenRevision(existing, versions, entry) >= revision) return { list: existing, changed: false };
+  versions.set(entry, revision);
   let index = -1;
   const kept = existing.filter((reply, position) => {
     if (!belongsTo(reply, entry)) return true;
@@ -128,7 +147,7 @@ function applyVersion(existing: Reply[], entry: string | null, revision: number,
     version: entry,
   }));
   kept.splice(index < 0 ? kept.length : index, 0, ...fresh);
-  return kept;
+  return { list: kept, changed: true };
 }
 
 function legacyReplies(plan: ResultPlan): Reply[] {
@@ -154,16 +173,18 @@ export function collectResults(run: RunRecord, items: RunItemView[]): { summary?
   if (!results.length) return {};
   const plan = readPlan(run.more_messages);
   let list = plan.messages ? plan.messages.map((reply) => ({ ...reply })) : legacyReplies(plan);
+  const versions = new Map((plan.versions ?? []).map((item) => [item.entry, item.revision] as const));
   let changed = !plan.messages && list.length > 0;
   for (const result of results) {
-    const next = applyVersion(list, result.entry, result.revision, sayParts(result.text));
-    if (next !== list) {
-      list = next;
+    const next = applyVersion(list, versions, result.entry, result.revision, sayParts(result.text));
+    if (next.changed) {
+      list = next.list;
       changed = true;
     }
   }
   if (!changed) return {};
   plan.messages = list;
+  plan.versions = [...versions].map(([entry, revision]) => ({ entry, revision }));
   plan.later = [];
   plan.primary = null;
   const more = JSON.stringify(plan);
@@ -187,7 +208,7 @@ export class MessageProjector {
     const legacy = run.more_messages ? null : this.store.meta(`summary_entry:${run.run_id}`);
     const entry = index === 0 ? plan.primary ?? legacy : null;
     const text = index === 0 && plan.primaryText ? plan.primaryText : body;
-    this.showReply(run, entry, text, taskId, `b-${run.run_id}-${index}`, "0", index);
+    this.showReply(run, entry, this.withTaskOrigin(run, text), taskId ?? run.task_id, `b-${run.run_id}-${index}`, "0", index);
   }
 
   /** Result items already name the messages, so the terminal summary is not shown again. */
@@ -210,12 +231,16 @@ export class MessageProjector {
     replies.forEach(({ text, entry }, index) => {
       const fallback = `${prefix}m${index}`;
       used.add(entry ?? fallback);
-      this.showReply(run, entry, text, null, fallback, "1", index);
+      this.showReply(run, entry, this.withTaskOrigin(run, text), run.task_id, fallback, "1", index);
     });
     if (plan.messages) {
       for (const bubble of this.store.bubbles()) {
         const rest = bubble.id.startsWith(prefix) ? bubble.id.slice(prefix.length) : "";
         if (/^m\d+$/.test(rest) && !used.has(bubble.id)) this.store.deleteBubble(bubble.id);
+      }
+      const visible = new Set(replies.flatMap((reply) => [reply.entry, reply.version].filter((id): id is string => !!id)));
+      for (const version of plan.versions ?? []) {
+        if (!visible.has(version.entry)) this.store.deleteBubble(version.entry);
       }
     }
   }
@@ -228,13 +253,24 @@ export class MessageProjector {
     const anchor = run.bubble_id ? this.store.bubble(run.bubble_id) : null;
     const at = anchor ? `${anchor.created_at}/result/${group}/${String(index).padStart(10, "0")}` : undefined;
     if (entry) {
-      this.adoptLinkedAnswer(run, entry, text, at);
+      this.adoptLinkedAnswer(run, entry, text, taskId, at);
       return;
     }
     const bubble = this.store.bubble(fallback) ?? this.append(text, taskId, fallback);
-    if (bubble.body !== text || (at && bubble.created_at !== at)) {
-      this.store.updateBubble(fallback, { body: text, created_at: at ?? bubble.created_at });
+    if (bubble.body !== text || bubble.task_id !== taskId || (at && bubble.created_at !== at)) {
+      this.store.updateBubble(fallback, { body: text, task_id: taskId, created_at: at ?? bubble.created_at });
     }
+  }
+
+  /** A background result names the request that started its task. */
+  private withTaskOrigin(run: RunRecord, text: string): string {
+    if (!run.task_id) return text;
+    const task = this.store.tasks().find((item) => item.id === run.task_id);
+    const origin = task?.origin_bubble_id ? this.store.bubble(task.origin_bubble_id) : null;
+    const request = origin?.body.trim() ?? "";
+    if (!request) return text;
+    const suffix = `\n\n关于「${request}」`;
+    return text.endsWith(suffix) ? text : `${text}${suffix}`;
   }
 
   verifiedAnswer(requestId: string, threadId: string): boolean {
@@ -570,7 +606,7 @@ export class MessageProjector {
    * A source row that arrived earlier is updated in place.
    * This does not create a second bubble and does not start a run.
    */
-  private adoptLinkedAnswer(run: RunRecord, id: string, body: string, position?: string): void {
+  private adoptLinkedAnswer(run: RunRecord, id: string, body: string, taskId: string | null, position?: string): void {
     this.store.setMeta(`rendered:${id}`, "1");
     const threadId = run.source_thread_id?.trim() ?? "";
     const requestId = this.store.meta(`prompt_request:${run.run_id}`) || undefined;
@@ -581,8 +617,8 @@ export class MessageProjector {
     const note = keptProtocolNote(body, existing?.note);
     if (note) this.store.setMeta(`fact_record:${id}`, "1");
     if (existing) {
-      if (existing.body !== body || existing.kind !== "text" || existing.role !== "agent" || existing.note !== note || existing.created_at !== at) {
-        this.store.updateBubble(id, { body, kind: "text", role: "agent", note, created_at: at });
+      if (existing.body !== body || existing.kind !== "text" || existing.role !== "agent" || existing.note !== note || existing.task_id !== taskId || existing.created_at !== at) {
+        this.store.updateBubble(id, { body, kind: "text", role: "agent", note, task_id: taskId, created_at: at });
       }
       return;
     }
@@ -592,7 +628,7 @@ export class MessageProjector {
       kind: "text",
       body,
       client_id: null,
-      task_id: null,
+      task_id: taskId,
       turn_state: "done",
       note: null,
       client_request_id: null,

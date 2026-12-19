@@ -38,14 +38,14 @@ const DIRECTIVE = /^(?:(SAY|QUIET|ASK|NOTE)|(SEND|TASK|REMEMBER)[ \t]+(\S(?:.*\S
  * This does not decide who sent the message or whether an action may run.
  */
 function directiveLines(lines: string[]): Array<RegExpExecArray | null> {
-  let fence: string | null = null;
+  let fence: { mark: string; length: number } | null = null;
   return lines.map((line) => {
     const trimmed = line.trim();
     const mark = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
     if (mark) {
-      const token = mark[1][0] ?? "";
-      if (fence === null) fence = token;
-      else if (fence === token && mark[2].trim() === "") fence = null;
+      const token = mark[1] ?? "";
+      if (fence === null) fence = { mark: token[0] ?? "", length: token.length };
+      else if (fence.mark === token[0] && token.length >= fence.length && mark[2].trim() === "") fence = null;
       return null;
     }
     if (fence !== null || trimmed.startsWith(">")) return null;

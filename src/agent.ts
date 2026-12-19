@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
-import { catchUpRunIds, keepFollowingSealedItems, openItemCursors } from "./conversation-sync";
+import { keepFollowingSealedItems, openItemCursors, runsToRead } from "./conversation-sync";
 import { KernelRequestError, sourceClaim, sourceOutputUnresolved, sourceRequestId, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput } from "./kernel";
 import type { EntryProjection } from "./projection";
 import { MessageProjector, collectResults } from "./message-projector";
@@ -841,8 +841,8 @@ export class PersonalAgent {
   private async syncMovedItems(): Promise<void> {
     const cursors = openItemCursors(this.store.runs());
     if (cursors.length === 0) return;
-    // No notification, or the notification failed: read the open cursors.
-    // An empty notification is not a message completion boundary.
+    // A notice only wakes a run. A quiet or failed notice still reconciles
+    // a bounded slice, and an unfinished page stays in the follow set.
     let moved: string[] | null = null;
     if (this.kernel.itemMoves) {
       try {
@@ -851,23 +851,36 @@ export class PersonalAgent {
         moved = null;
       }
     }
-    const retry = cursors.flatMap((cursor) => this.store.meta(`item_retry:${cursor.runId}`) === "1" ? [cursor.runId] : []);
-    const runIds = [...new Set([...catchUpRunIds(cursors, moved), ...retry])];
-    for (const runId of runIds) {
+    const follow = cursors.flatMap((cursor) => {
+      const more = this.store.meta(`item_more:${cursor.runId}`) === "1";
+      const retry = this.store.meta(`item_retry:${cursor.runId}`) === "1";
+      return more || retry ? [cursor.runId] : [];
+    });
+    const scan = Number(this.store.meta("item_scan") ?? "0");
+    const plan = runsToRead({
+      cursors,
+      moved,
+      follow,
+      scan: Number.isFinite(scan) ? scan : 0,
+    });
+    this.store.setMeta("item_scan", String(plan.nextScan));
+    for (const runId of plan.runIds) {
       const run = this.store.runs().find((item) => item.run_id === runId);
       if (!run) continue;
       try {
-        await this.consumeSealedItems(run);
+        const caughtUp = await this.consumeSealedItems(run);
+        this.store.setMeta(`item_more:${runId}`, caughtUp ? "0" : "1");
         if (this.store.meta(`item_retry:${runId}`) === "1") this.store.setMeta(`item_retry:${runId}`, "0");
       } catch (error) {
         this.store.setMeta(`item_retry:${runId}`, "1");
+        this.store.setMeta(`item_more:${runId}`, "1");
         this.noteApplyWait(run, error);
       }
     }
   }
 
   /** Display-only catch-up from the persisted item cursor. Does not start a run. */
-  private async consumeSealedItems(run: RunRecord): Promise<void> {
+  private async consumeSealedItems(run: RunRecord): Promise<boolean> {
     let current = run;
     let caughtUp = false;
     for (let page = 0; page < 20 && !caughtUp; page += 1) {
@@ -882,6 +895,7 @@ export class PersonalAgent {
         this.clearUnresolved(shown.run_id);
       });
     }
+    return caughtUp;
   }
 
   /** Saved result messages, or the summary when no result list exists. Display only. */
@@ -889,7 +903,7 @@ export class PersonalAgent {
     if (!this.messages.usesResultList(run)) {
       const actions = run.parser_version === 1 ? parseLegacyAgentText(summary) : parseAgentText(summary);
       actions.forEach((action, index) => {
-        if (action.type === "say") this.messages.showPrimary(run, index, action.text, null);
+        if (action.type === "say") this.messages.showPrimary(run, index, action.text, run.task_id);
       });
     }
     this.messages.showAdditional(run);
@@ -1296,12 +1310,8 @@ export class PersonalAgent {
       return;
     }
     if (action.type === "say") {
-      const origin = task?.origin_bubble_id
-        ? this.store.bubbles().find((item) => item.id === task.origin_bubble_id)
-        : undefined;
-      const body = origin ? `${action.text}\n\n关于「${origin.body}」` : action.text;
       this.store.transaction(() => {
-        this.messages.showPrimary(run, index, body, task?.id ?? null);
+        this.messages.showPrimary(run, index, action.text, task?.id ?? null);
         this.advance(run.run_id, index);
       });
       return;

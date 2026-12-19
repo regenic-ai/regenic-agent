@@ -33,15 +33,35 @@ export function openItemCursors(runs: RunRecord[]): ItemCursor[] {
   });
 }
 
+/** How many quiet cursors one poll reconciles besides wakes and unfinished pages. */
+export const RECONCILE_BUDGET = 4;
+
 /**
- * Open cursors to read on this poll.
- * `moved === null` means the kernel has no item notification. Read each of
- * these cursors with the items endpoint. That set is the assistant's own
- * front runs, not every historical run. An empty `moved` list means the
- * notification saw nothing; it is not a message completion boundary.
+ * Runs to read on this poll.
+ * The stream's ids are a wake, not a completion boundary. A quiet or missing
+ * notice still reconciles a bounded slice of open cursors, and a run that
+ * stopped mid-page stays in `follow` until its cursor catches up.
  */
-export function catchUpRunIds(cursors: readonly ItemCursor[], moved: readonly string[] | null): string[] {
-  if (moved === null) return cursors.map((cursor) => cursor.runId);
-  const open = new Set(cursors.map((cursor) => cursor.runId));
-  return moved.filter((runId) => open.has(runId));
+export function runsToRead(input: {
+  cursors: readonly ItemCursor[];
+  moved: readonly string[] | null;
+  follow: readonly string[];
+  scan: number;
+  budget?: number;
+}): { runIds: string[]; nextScan: number } {
+  const budget = input.budget ?? RECONCILE_BUDGET;
+  const open = input.cursors.map((cursor) => cursor.runId);
+  const openSet = new Set(open);
+  const selected = new Set<string>([
+    ...(input.moved ?? []).filter((runId) => openSet.has(runId)),
+    ...input.follow.filter((runId) => openSet.has(runId)),
+  ]);
+  const rest = open.filter((runId) => !selected.has(runId));
+  const count = rest.length === 0 ? 0 : Math.min(Math.max(0, budget), rest.length);
+  const start = rest.length === 0 ? 0 : ((input.scan % rest.length) + rest.length) % rest.length;
+  for (let index = 0; index < count; index += 1) selected.add(rest[(start + index) % rest.length]!);
+  return {
+    runIds: [...selected],
+    nextScan: rest.length === 0 ? 0 : start + count,
+  };
 }
