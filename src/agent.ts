@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
 import { openItemCursors, runsToRead, type ItemCursor } from "./conversation-sync";
-import { KernelRequestError, sourceClaim, sourceOutputUnresolved, sourceRequestId, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type ScheduleDelivery, type StartRunInput } from "./kernel";
+import { DELIVERY_READ_LIMIT, DeliverySync } from "./delivery-sync";
+import { KernelRequestError, sourceClaim, sourceOutputUnresolved, sourceRequestId, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput } from "./kernel";
 import type { EntryProjection } from "./projection";
 import { MessageProjector, collectResults } from "./message-projector";
 import { parseStartRequest } from "./start-request";
@@ -85,6 +86,7 @@ export class PersonalAgent {
   private executors: ExecutorChoice[] = [];
   private sequence = 0;
   private readonly messages: MessageProjector;
+  private readonly deliveries: DeliverySync;
 
   constructor(options: {
     dataDir: string;
@@ -101,6 +103,8 @@ export class PersonalAgent {
     this.store = new AgentStore(join(options.dataDir, "agent.db"));
     this.messages = new MessageProjector(this.store, () => this.stamp(),
       (body, taskId, id) => this.system("text", body, taskId, id));
+    this.deliveries = new DeliverySync(this.store, () => this.stamp(),
+      (body, id) => this.system("text", body, null, id));
     this.memory = new MemoryFiles(options.dataDir);
   }
 
@@ -881,9 +885,9 @@ export class PersonalAgent {
   }
 
   /**
-   * Tell a sealed run what is still missing.
-   * A background task with no result yet shows 正在同步结果. Explicit quiet is
-   * 无新内容. A front run with no result keeps the empty notice.
+   * Match the task line to the sealed result face.
+   * Visible stays completed. Quiet is 无新内容. Missing stays 正在同步结果.
+   * A front run with no result keeps the empty notice.
    */
   private noteSealedFace(runId: string, priorThread: string | null): void {
     const latest = this.store.runs().find((item) => item.run_id === runId);
@@ -897,104 +901,55 @@ export class PersonalAgent {
     if (latest.role !== "task" || !latest.task_id) return;
     const task = this.store.task(latest.task_id);
     if (!task || task.status === "stopped" || task.status === "stopping" || task.status === "failed") return;
+    if (this.taskWaiting(latest.run_id)) return;
     if (face === "visible") {
-      if (task.status_line === "正在同步结果") this.store.updateTask(task.id, { status_line: "已完成" });
+      this.store.updateTask(task.id, { status: "done", status_line: "已完成" });
       return;
     }
     if (face === "silent") {
-      if (task.status_line === "正在同步结果" || task.status_line === "进行中") {
-        this.store.updateTask(task.id, { status_line: "无新内容" });
-      }
+      this.store.updateTask(task.id, { status: "done", status_line: "无新内容" });
       return;
     }
-    if (task.status === "done" && task.status_line !== "无新内容") {
-      this.store.updateTask(task.id, { status_line: "正在同步结果" });
-    }
+    if (task.status === "done") this.store.updateTask(task.id, { status_line: "正在同步结果" });
   }
 
-  /**
-   * Save each structured trigger, then show it at most once in its own conversation.
-   * An unknown destination stays unshown. A missing feed, a duplicate key, a
-   * cancellation, or an empty body stays quiet. This does not start a run.
-   */
-  private async syncScheduleDeliveries(): Promise<void> {
-    this.releasePendingDeliveries();
-    if (!this.kernel.listScheduleDeliveries) return;
-    let page: { deliveries: ScheduleDelivery[]; cursor: string | null };
-    try {
-      page = await this.step(() => this.kernel.listScheduleDeliveries!(this.store.meta("delivery_cursor")));
-    } catch {
-      return;
-    }
-    for (const delivery of page.deliveries) this.acceptDelivery(delivery);
-    this.releasePendingDeliveries();
-    if (page.cursor) this.store.setMeta("delivery_cursor", page.cursor);
-  }
-
-  /** A local message, or the user message whose source thread is this id. */
-  private deliveryOrigin(destinationId: string): BubbleRecord | null {
-    const direct = this.store.bubble(destinationId);
-    if (direct) return direct;
-    const run = this.store.runs().find((item) => item.source_thread_id === destinationId && item.bubble_id);
-    return run?.bubble_id ? this.store.bubble(run.bubble_id) : null;
-  }
-
-  private acceptDelivery(delivery: ScheduleDelivery): void {
-    const key = delivery.key.trim();
-    const scheduleId = delivery.schedule_id.trim();
-    const runId = delivery.run_id.trim();
-    const destinationId = delivery.destination_id.trim();
-    if (!key || !scheduleId || !runId || !destinationId) return;
-    const body = delivery.body?.trim() ?? "";
-    const disposition = delivery.disposition === "notify" && !body ? "quiet" : delivery.disposition;
-    const existing = this.store.delivery(key);
-    if (existing) {
-      if (existing.shown || existing.disposition === "cancelled") return;
-      if (disposition === "cancelled" || disposition === "quiet") {
-        this.store.updateDelivery(key, { disposition, shown: 0 });
-      }
-      return;
-    }
-    this.store.transaction(() => {
-      if (this.store.delivery(key)) return;
-      const origin = disposition === "notify" ? this.deliveryOrigin(destinationId) : null;
-      const request = origin?.body.trim() ?? "";
-      const suffix = request ? `\n\n关于「${request}」` : "";
-      const text = origin && suffix && !body.endsWith(suffix) ? `${body}${suffix}` : body;
-      const shown = origin ? 1 : 0;
-      this.store.insertDelivery({
-        key,
-        schedule_id: scheduleId,
-        run_id: runId,
-        destination_id: destinationId,
-        body: shown ? text : body || null,
-        disposition,
-        shown,
-        created_at: this.stamp(),
-      });
-      if (!shown || !text) return;
-      this.system("text", text, null, `b-del-${key}`);
+  /** A protocol question is still open, so the task line stays on that wait. */
+  private taskWaiting(runId: string): boolean {
+    return this.store.cards().some((card) => {
+      if (card.type !== "question" || card.run_id !== runId) return false;
+      if (card.status !== "open" && card.status !== "continuing") return false;
+      return this.readQuestion(card).source === "protocol";
     });
   }
 
-  /** Show a saved notify once its destination can be resolved. Cancelled rows stay hidden. */
-  private releasePendingDeliveries(): void {
-    for (const row of this.store.deliveries()) {
-      if (row.shown || row.disposition !== "notify") continue;
-      const body = row.body?.trim() ?? "";
-      if (!body) continue;
-      const origin = this.deliveryOrigin(row.destination_id);
-      if (!origin) continue;
-      const request = origin.body.trim();
-      const suffix = request ? `\n\n关于「${request}」` : "";
-      const text = suffix && !body.endsWith(suffix) ? `${body}${suffix}` : body;
-      this.store.transaction(() => {
-        const current = this.store.delivery(row.key);
-        if (!current || current.shown || current.disposition !== "notify") return;
-        this.store.updateDelivery(row.key, { shown: 1, body: text });
-        this.system("text", text, null, `b-del-${row.key}`);
-      });
+  /**
+   * Read the delivery feed until an empty page, then show what is still notify.
+   * A full or partial page is saved first. Cancel and quiet on a later page
+   * still apply before anything is shown. This does not start a run.
+   */
+  private async syncScheduleDeliveries(): Promise<void> {
+    if (!this.kernel.listScheduleDeliveries) {
+      this.deliveries.project();
+      return;
     }
+    let after = this.store.meta("delivery_cursor");
+    let caughtUp = false;
+    try {
+      for (let pageNo = 0; pageNo < DELIVERY_READ_LIMIT && !caughtUp; pageNo += 1) {
+        const page = await this.step(() => this.kernel.listScheduleDeliveries!(after));
+        if (page.deliveries.length === 0) {
+          caughtUp = true;
+          break;
+        }
+        for (const delivery of page.deliveries) this.deliveries.ingest(delivery);
+        if (!page.cursor || page.cursor === after) break;
+        this.store.setMeta("delivery_cursor", page.cursor);
+        after = page.cursor;
+      }
+    } catch {
+      return;
+    }
+    if (caughtUp) this.deliveries.project();
   }
 
   /** Display-only catch-up from the persisted item cursor. Does not start a run. */

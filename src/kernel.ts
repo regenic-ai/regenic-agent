@@ -217,6 +217,7 @@ export interface ScheduleDelivery {
   run_id: string;
   /**
    * Conversation this trigger belongs to: a local message id or a source thread id.
+   * A message id is also the original request. A thread id is not.
    * An id this chat cannot resolve stays saved and unshown.
    */
   destination_id: string;

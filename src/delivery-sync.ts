@@ -1,0 +1,106 @@
+import type { ScheduleDelivery } from "./kernel";
+import type { AgentStore, BubbleRecord } from "./store";
+
+/** Reads after a non-empty page. One page is not proof that the feed has settled. */
+export const DELIVERY_READ_LIMIT = 20;
+
+/**
+ * Merges schedule facts, then shows a notify once the feed is caught up.
+ * Cancel and quiet win over a report that has not been shown.
+ * A shown report is not withdrawn and is not shown again.
+ * This does not start a run.
+ */
+export class DeliverySync {
+  constructor(
+    private readonly store: AgentStore,
+    private readonly stamp: () => string,
+    private readonly show: (body: string, id: string) => void,
+  ) {}
+
+  /** Record one fact. Display waits until the feed is caught up. */
+  ingest(delivery: ScheduleDelivery): void {
+    const key = delivery.key.trim();
+    const scheduleId = delivery.schedule_id.trim();
+    const runId = delivery.run_id.trim();
+    const destinationId = delivery.destination_id.trim();
+    if (!key || !scheduleId || !runId || !destinationId) return;
+    const body = delivery.body?.trim() ?? "";
+    const disposition = delivery.disposition === "notify" && !body ? "quiet" : delivery.disposition;
+    const existing = this.store.delivery(key);
+    if (existing) {
+      if (existing.shown || existing.disposition === "cancelled") return;
+      if (disposition === "cancelled" || disposition === "quiet") {
+        this.store.updateDelivery(key, { disposition, shown: 0 });
+      }
+      return;
+    }
+    this.store.transaction(() => {
+      if (this.store.delivery(key)) return;
+      this.store.insertDelivery({
+        key,
+        schedule_id: scheduleId,
+        run_id: runId,
+        destination_id: destinationId,
+        body: body || null,
+        disposition,
+        shown: 0,
+        created_at: this.stamp(),
+      });
+    });
+  }
+
+  /**
+   * Show each unshown notify whose destination is already known.
+   * Call this only after an empty page, or when this kernel has no delivery feed.
+   */
+  project(): void {
+    for (const row of this.store.deliveries()) {
+      if (row.shown || row.disposition !== "notify") continue;
+      const body = row.body?.trim() ?? "";
+      if (!body) continue;
+      const target = this.resolve(row.destination_id, row.schedule_id);
+      if (!target.known) continue;
+      const text = cited(body, target.request);
+      this.store.transaction(() => {
+        const current = this.store.delivery(row.key);
+        if (!current || current.shown || current.disposition !== "notify") return;
+        this.store.updateDelivery(row.key, { shown: 1, body: text });
+        this.show(text, `b-del-${row.key}`);
+      });
+    }
+  }
+
+  /**
+   * Destination is the conversation. The original request is separate.
+   * An explicit message id, or a schedule already bound to one, is that request.
+   * A source thread names the conversation. One run on it is the request.
+   * Several runs leave the request unset instead of picking the earliest.
+   */
+  private resolve(destinationId: string, scheduleId: string): { known: boolean; request: string | null } {
+    const direct = this.store.bubble(destinationId);
+    if (direct) {
+      this.store.setMeta(`schedule_origin:${scheduleId}`, direct.id);
+      return { known: true, request: requestText(direct) };
+    }
+    const boundId = this.store.meta(`schedule_origin:${scheduleId}`);
+    const bound = boundId ? this.store.bubble(boundId) : null;
+    if (bound) return { known: true, request: requestText(bound) };
+    const runs = this.store.runs().filter((item) => item.source_thread_id === destinationId && item.bubble_id);
+    if (runs.length === 0) return { known: false, request: null };
+    if (runs.length > 1) return { known: true, request: null };
+    const only = this.store.bubble(runs[0]?.bubble_id ?? "");
+    if (!only) return { known: false, request: null };
+    return { known: true, request: requestText(only) };
+  }
+}
+
+function requestText(bubble: BubbleRecord): string | null {
+  const text = bubble.body.trim();
+  return text || null;
+}
+
+function cited(body: string, request: string | null): string {
+  if (!request) return body;
+  const suffix = `\n\n关于「${request}」`;
+  return body.endsWith(suffix) ? body : `${body}${suffix}`;
+}

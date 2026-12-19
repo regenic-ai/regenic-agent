@@ -2457,6 +2457,55 @@ describe("personal agent", () => {
     }
   });
 
+  it("restores the task after quiet when a cited answer arrives", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    let current = agent;
+    try {
+      await current.postMessage("汇总一下", "quiet-then-answer");
+      kernel.complete(kernel.starts[0].returned.run_id, "TASK 发票\n读报销\nSAY\n我去汇总");
+      await current.poll();
+      const invoice = kernel.starts.find((start) => start.chainId.startsWith("task-")).returned.run_id;
+      kernel.complete(invoice, "");
+      await current.poll();
+      assert.equal(current.snapshot().tasks.find((task) => task.title === "发票").status_line, "正在同步结果");
+      const starts = kernel.starts.length;
+      kernel.pushItem(invoice, { seq: 1, kind: "result", body: { summary: "QUIET" } });
+      await current.poll();
+      assert.equal(current.snapshot().tasks.find((task) => task.title === "发票").status_line, "无新内容");
+      kernel.pushItem(invoice, {
+        seq: 2,
+        kind: "result",
+        body: { summary: "SAY\n合计 200", evidence_event_ids: ["inv"] },
+      });
+      await current.poll();
+      const shown = current.snapshot().bubbles.filter((bubble) => bubble.body.includes("合计 200"));
+      assert.equal(shown.length, 1);
+      assert.equal(shown[0].body, "合计 200\n\n关于「汇总一下」");
+      assert.equal(current.snapshot().tasks.find((task) => task.title === "发票").status_line, "已完成");
+      kernel.pushItem(invoice, { seq: 3, kind: "result", body: { summary: "QUIET" } });
+      await current.poll();
+      assert.equal(current.snapshot().bubbles.filter((bubble) => bubble.body.includes("合计 200")).length, 1);
+      assert.equal(current.snapshot().tasks.find((task) => task.title === "发票").status_line, "已完成");
+      kernel.pushItem(invoice, {
+        seq: 4,
+        kind: "result",
+        body: { summary: "QUIET", evidence_event_ids: ["inv"], revision: 1 },
+      });
+      await current.poll();
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("合计 200")), false);
+      assert.equal(current.snapshot().tasks.find((task) => task.title === "发票").status_line, "无新内容");
+      assert.equal(kernel.starts.length, starts);
+      current.close();
+      current = new PersonalAgent({ dataDir, kernel });
+      await current.start();
+      assert.equal(current.snapshot().tasks.find((task) => task.title === "发票").status_line, "无新内容");
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("合计 200")), false);
+      assert.equal(kernel.starts.length, starts);
+    } finally {
+      current.close();
+    }
+  });
+
   it("recovers a late background answer without starting another run", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     let current = agent;
@@ -2732,6 +2781,166 @@ describe("personal agent", () => {
       });
       await current.poll();
       assert.equal(current.snapshot().bubbles.filter((bubble) => bubble.body.includes("今日结论")).length, 1);
+      assert.equal(kernel.starts.length, starts);
+    } finally {
+      current.close();
+    }
+  });
+
+  it("does not show a cancelled delivery that is already readable", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    let current = agent;
+    try {
+      await current.postMessage("每天调研", "cancel-race");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.complete(runId, "SAY\n已设置每日调研");
+      await current.poll();
+      const destination = current.snapshot().bubbles.find((bubble) => bubble.body === "每天调研").id;
+      const starts = kernel.starts.length;
+      kernel.pushDelivery({
+        key: "daily/same",
+        schedule_id: "daily",
+        run_id: "run-daily-same",
+        destination_id: destination,
+        body: "同页日报",
+        disposition: "notify",
+      });
+      kernel.pushDelivery({
+        key: "daily/same",
+        schedule_id: "daily",
+        run_id: "run-daily-same",
+        destination_id: destination,
+        body: "同页日报",
+        disposition: "cancelled",
+      });
+      await current.poll();
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("同页日报")), false);
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "daily/same").disposition, "cancelled");
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "daily/same").shown, 0);
+      kernel.deliveryPage = 1;
+      kernel.pushDelivery({
+        key: "daily/page",
+        schedule_id: "daily",
+        run_id: "run-daily-page",
+        destination_id: destination,
+        body: "跨页日报",
+        disposition: "notify",
+      });
+      kernel.pushDelivery({
+        key: "daily/page",
+        schedule_id: "daily",
+        run_id: "run-daily-page",
+        destination_id: destination,
+        body: "跨页日报",
+        disposition: "cancelled",
+      });
+      await current.poll();
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("跨页日报")), false);
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "daily/page").shown, 0);
+      kernel.pushDelivery({
+        key: "daily/page",
+        schedule_id: "daily",
+        run_id: "run-daily-page",
+        destination_id: destination,
+        body: "跨页日报",
+        disposition: "notify",
+      });
+      await current.poll();
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("跨页日报")), false);
+      kernel.deliveryPage = undefined;
+      kernel.pushDelivery({
+        key: "daily/later",
+        schedule_id: "daily",
+        run_id: "run-daily-later",
+        destination_id: "sess-later",
+        body: "后取消",
+        disposition: "notify",
+      });
+      await current.poll();
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "daily/later").shown, 0);
+      current.close();
+      const { DatabaseSync } = require("node:sqlite");
+      const db = new DatabaseSync(join(dataDir, "agent.db"));
+      db.prepare("UPDATE runs SET source_thread_id = ? WHERE run_id = ?").run("sess-later", runId);
+      db.close();
+      kernel.pushDelivery({
+        key: "daily/later",
+        schedule_id: "daily",
+        run_id: "run-daily-later",
+        destination_id: "sess-later",
+        body: "后取消",
+        disposition: "cancelled",
+      });
+      current = new PersonalAgent({ dataDir, kernel });
+      await current.start();
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("后取消")), false);
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "daily/later").disposition, "cancelled");
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "daily/later").shown, 0);
+      assert.equal(kernel.starts.length, starts);
+    } finally {
+      current.close();
+    }
+  });
+
+  it("omits the request when a shared thread has more than one", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    let current = agent;
+    try {
+      await current.postMessage("先汇总发票", "shared-1");
+      const first = kernel.starts[0].returned.run_id;
+      kernel.runs.get(first).source_thread_id = "sess-shared";
+      kernel.complete(first, "SAY\n发票好了");
+      await current.poll();
+      await current.postMessage("每天调研", "shared-2");
+      const second = kernel.starts[1].returned.run_id;
+      kernel.runs.get(second).source_thread_id = "sess-shared";
+      kernel.complete(second, "SAY\n已设置每日调研");
+      await current.poll();
+      const origin = current.snapshot().bubbles.find((bubble) => bubble.body === "每天调研").id;
+      const starts = kernel.starts.length;
+      kernel.pushDelivery({
+        key: "daily/1",
+        schedule_id: "daily",
+        run_id: "run-daily-shared",
+        destination_id: origin,
+        body: "今日调研",
+        disposition: "notify",
+      });
+      kernel.pushDelivery({
+        key: "weekly/1",
+        schedule_id: "weekly",
+        run_id: "run-weekly-shared",
+        destination_id: "sess-shared",
+        body: "本周",
+        disposition: "notify",
+      });
+      await current.poll();
+      assert.equal(
+        current.snapshot().bubbles.find((bubble) => bubble.id === "b-del-daily/1").body,
+        "今日调研\n\n关于「每天调研」",
+      );
+      assert.equal(current.snapshot().bubbles.find((bubble) => bubble.id === "b-del-weekly/1").body, "本周");
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("先汇总发票")), true);
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("关于「先汇总发票」")), false);
+      kernel.pushDelivery({
+        key: "daily/2",
+        schedule_id: "daily",
+        run_id: "run-daily-shared-2",
+        destination_id: "sess-shared",
+        body: "明日",
+        disposition: "notify",
+      });
+      await current.poll();
+      assert.equal(
+        current.snapshot().bubbles.find((bubble) => bubble.id === "b-del-daily/2").body,
+        "明日\n\n关于「每天调研」",
+      );
+      current.close();
+      current = new PersonalAgent({ dataDir, kernel });
+      await current.start();
+      assert.equal(current.snapshot().bubbles.filter((bubble) => bubble.id === "b-del-weekly/1").length, 1);
+      assert.equal(current.snapshot().bubbles.find((bubble) => bubble.id === "b-del-weekly/1").body, "本周");
+      assert.equal(current.snapshot().bubbles.filter((bubble) => bubble.id === "b-del-daily/2").length, 1);
       assert.equal(kernel.starts.length, starts);
     } finally {
       current.close();
@@ -5868,7 +6077,7 @@ class FakeKernel {
 
   async listScheduleDeliveries(after) {
     const seq = Number(after ?? "0");
-    const page = this.deliveryLog.filter((item) => item.seq > seq);
+    const page = this.deliveryLog.filter((item) => item.seq > seq).slice(0, this.deliveryPage ?? this.deliveryLog.length);
     const cursor = page.length > 0 ? String(page[page.length - 1].seq) : (after ?? "0");
     return {
       cursor,

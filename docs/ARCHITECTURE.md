@@ -127,28 +127,34 @@ flowchart TD
   R --> Q{"Needs user input?"}
   Q -->|Yes| C["Question card"]
   C -->|"Answer"| R
-  Q -->|No| S{"Answer or explicit quiet?"}
-  S -->|Answer| P["Project once with task_id and origin"]
-  S -->|Quiet| NQ["无新内容, no bubble"]
-  S -->|Still missing| Y["正在同步结果 on the same cursor"]
-  P --> B["Conversation with original request"]
-  U -.-> G["Schedule still comes from the kernel"]
+  Q -->|No| S{"Result face"}
+  S -->|Visible| P["已完成, keep that answer"]
+  S -->|Quiet| NQ["无新内容"]
+  S -->|Missing| Y["正在同步结果 on the same cursor"]
+  P --> Keep["An uncited quiet does not hide it"]
+  NQ --> Back["A later cited answer returns to 已完成"]
+  U -.-> G["Core producer still pending integration"]
   G -.-> F["Each trigger brings its own run"]
-  F --> D["Assistant saves the delivery first"]
-  D --> Tgt{"Destination known?"}
-  Tgt -->|Yes| B
-  Tgt -->|Not yet| Hold["Saved, not shown here"]
-  D --> N["Cancel or nothing new stays quiet"]
+  F --> D["Merge every fact before showing"]
+  D --> Up{"Feed caught up?"}
+  Up -->|Not yet| D
+  Up -->|Yes| St{"Notify still effective?"}
+  St -->|No| N["Cancel or quiet stays unshown"]
+  St -->|Yes| Tgt{"Destination known?"}
+  Tgt -->|No| Hold["Saved, not shown here"]
+  Tgt -->|Yes| B["Show once in that conversation"]
+  B --> Req{"Original request unique?"}
+  Req -->|Yes| Quote["Cite that request"]
+  Req -->|No| Plain["Show the report without a guessed request"]
   N -.-> L["Reminder preference is still unwired"]
-  L -.-> N
 ```
 
-A task can finish while the user is discussing something else. When the run has ended and the answer is not stored yet, the task shows 正在同步结果 and stays on that run's item cursor. A later cited answer is projected once, with the task id and the original request, including after a missed notice or a restart. An explicit `QUIET` is 无新内容 and adds no answer bubble. A late `QUIET` that cites no message ends the same wait and does not remove another confirmed answer. Neither state starts another run. A confirmation that a daily report was scheduled covers only the setup turn.
+A task can finish while the user is discussing something else. When the run has ended and the answer is not stored yet, the task shows 正在同步结果 and stays on that run's item cursor. The task line follows the result face: a visible answer is 已完成, explicit quiet is 无新内容, and no result yet stays 正在同步结果. A later cited answer is projected once, with the task id and the original request, including after quiet, a missed notice, or a restart. An uncited `QUIET` does not remove that answer or move the task back to 无新内容. A newer revision that withdraws the cited text does. Neither state starts another run. A confirmation that a daily report was scheduled covers only the setup turn.
 
-The assistant consumes a structured delivery from the kernel. Each fact has a deduplication key, that trigger's own run ID, a destination conversation, and text or nothing. The record is saved before the assistant decides whether to show it. The destination is a known local message or a source thread already stored for a run. Until that destination can be confirmed, the record stays unshown and is not placed in the current chat. After it is known, a notify is shown once in that conversation. A later duplicate does not show again. A cancellation, or a trigger with nothing new, stays unshown even if the destination becomes known afterwards. A fact that arrives while the app is closed is picked up on the next start. This repository has not verified a live kernel trigger; `GET /v1/me/schedule-deliveries` is still produced by the kernel.
+The assistant consumes a structured delivery from the kernel. Each fact has a deduplication key, that trigger's own run ID, a destination conversation, and text or nothing. Those are separate from the original request. Facts on the current page are saved before any of them is shown, and a later page in the same catch-up can still cancel or quiet a report. The feed is caught up only after an empty page. Until then nothing new is shown. The destination is a known local message or a source thread already stored for a run. A message id is the original request. A thread with one run uses that run's request. A thread with several runs is still the right conversation, and the report is shown without picking one of them. A schedule that was already bound to one message keeps that request. An unknown destination stays unshown. After a cancel or an empty body, a replay of the old notify does not show it. A fact that arrives while the app is closed is picked up on the next start.
 
-**Still the kernel's job.** It decides when the next trigger exists. Without that fact, the assistant does not promise a later report. A reminder preference from the user is not wired to this record yet.
+**Agent consumer is implemented. The core producer is still pending integration.** The pinned core does not serve `GET /v1/me/schedule-deliveries`. Without that fact, the assistant does not promise a later report. A reminder preference from the user is not wired to this record yet. A live trigger, offline cancel, restart catch-up, destination check, and deduplication against that producer are not verified here.
 
 ## Verification
 
-Run `npm test` and `npm run typecheck`. The [agent tests](../test/agent.test.cjs) cover a quiet event stream, page continuation, revisions, task attribution, an indented example that stays text, mixed indent and an indented fence closer, a late background answer, a late quiet result, one read of each sealed cursor per poll, and a scheduled delivery caught up after close, repeated once, cancelled, kept quiet, or held until its destination is known. The [protocol tests](../test/protocol.test.cjs) exercise text parsing. For cross-repository recovery, run `REGENIC_REPO=/path/to/regenic node --experimental-sqlite --test test/kernel-recovery.integration.cjs` after building both repositories and confirm the [integration test](../test/kernel-recovery.integration.cjs) ran without skipping.
+Run `npm test` and `npm run typecheck`. The [agent tests](../test/agent.test.cjs) cover a quiet event stream, page continuation, revisions, task attribution, an indented example that stays text, mixed indent and an indented fence closer, a late background answer, a late quiet result, a cited answer that follows quiet, one read of each sealed cursor per poll, and a scheduled delivery caught up after close, repeated once, cancelled on the same page or a later page, kept quiet, held until its destination is known, or shown without guessing among several requests on one thread. The [protocol tests](../test/protocol.test.cjs) exercise text parsing. For cross-repository recovery, run `REGENIC_REPO=/path/to/regenic node --experimental-sqlite --test test/kernel-recovery.integration.cjs` after building both repositories and confirm the [integration test](../test/kernel-recovery.integration.cjs) ran without skipping.
