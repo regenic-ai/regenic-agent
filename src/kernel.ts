@@ -248,20 +248,17 @@ export interface KernelPort {
   /** Drop the item wake stream. Later item reads use the stored cursors. */
   close?(): void;
   /**
-   * Structured schedule triggers saved by the kernel.
-   * Absent when this kernel has no such feed. An empty page is not a new report.
-   * This does not start a run.
+   * One page of schedule triggers. This does not start a run.
+   * `caught_up` is a valid empty page. `invalid` is a 200 body that is not a page.
+   * `unavailable` keeps the cursor. `unsupported` is only for a feed that has
+   * never succeeded and has no saved progress. `retain` asks the client not to
+   * retire the feed when this process already has a cursor or a pending report.
    */
-  /**
-   * One page of schedule triggers.
-   * `page` still has a successor. `caught_up` is an empty page.
-   * `unavailable` keeps the cursor and must not be treated as caught up.
-   * `unsupported` means this process has never received the feed.
-   */
-  listScheduleDeliveries?(after: string | null): Promise<{
+  listScheduleDeliveries?(after: string | null, options?: { retain?: boolean }): Promise<{
     deliveries: ScheduleDelivery[];
     cursor: string | null;
-    status?: "page" | "caught_up" | "unavailable" | "unsupported";
+    status?: "page" | "caught_up" | "unavailable" | "unsupported" | "invalid";
+    error?: string;
   }>;
   stopRun(runId: string): Promise<RunSnapshot>;
   answerRun(runId: string, input: AnswerInput): Promise<AnswerReceipt>;
@@ -433,34 +430,58 @@ function watchItemMoves(
 }
 
 export function readScheduleDeliveries(body: unknown, after: string | null): {
+  status: "page" | "caught_up" | "invalid";
   deliveries: ScheduleDelivery[];
   cursor: string | null;
+  error?: string;
 } {
-  const record = asRecord(body);
-  const rows = Array.isArray(record.deliveries) ? record.deliveries : [];
-  const deliveries = rows.flatMap((row): ScheduleDelivery[] => {
-    const item = asRecord(row);
-    const key = stringField(item.key);
-    const scheduleId = stringField(item.schedule_id);
-    const runId = stringField(item.run_id);
-    const destinationId = stringField(item.destination_id);
-    const disposition = item.disposition;
-    if (!key || !scheduleId || !runId || !destinationId) return [];
-    if (disposition !== "notify" && disposition !== "quiet" && disposition !== "cancelled") return [];
-    const text = item.body;
-    if (text !== null && text !== undefined && typeof text !== "string") return [];
-    return [{
-      key,
-      schedule_id: scheduleId,
-      run_id: runId,
-      destination_id: destinationId,
-      body: typeof text === "string" ? text : null,
-      disposition,
-    }];
-  });
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return { status: "invalid", deliveries: [], cursor: after, error: "schedule response is not an object" };
+  }
+  const record = body as Record<string, unknown>;
+  if (!Object.prototype.hasOwnProperty.call(record, "deliveries") || !Array.isArray(record.deliveries)) {
+    return { status: "invalid", deliveries: [], cursor: after, error: "schedule response is missing deliveries" };
+  }
+  if (record.cursor != null && (typeof record.cursor !== "string" || record.cursor.trim() === "")) {
+    return { status: "invalid", deliveries: [], cursor: after, error: "schedule cursor is invalid" };
+  }
+  const cursor = typeof record.cursor === "string" && record.cursor.trim() !== "" ? record.cursor : null;
+  if (record.deliveries.length === 0) {
+    return { status: "caught_up", deliveries: [], cursor: cursor ?? after };
+  }
+  if (!cursor || cursor === after) {
+    return { status: "invalid", deliveries: [], cursor: after, error: "schedule cursor did not advance" };
+  }
+  const deliveries: ScheduleDelivery[] = [];
+  for (const row of record.deliveries) {
+    const parsed = readOneScheduleDelivery(row);
+    if (!parsed) {
+      return { status: "invalid", deliveries: [], cursor: after, error: "schedule record is incomplete" };
+    }
+    deliveries.push(parsed);
+  }
+  return { status: "page", deliveries, cursor };
+}
+
+function readOneScheduleDelivery(row: unknown): ScheduleDelivery | null {
+  if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+  const item = row as Record<string, unknown>;
+  const key = stringField(item.key);
+  const scheduleId = stringField(item.schedule_id);
+  const runId = stringField(item.run_id);
+  const destinationId = stringField(item.destination_id);
+  const disposition = item.disposition;
+  if (!key || !scheduleId || !runId || !destinationId) return null;
+  if (disposition !== "notify" && disposition !== "quiet" && disposition !== "cancelled") return null;
+  const text = item.body;
+  if (text !== null && text !== undefined && typeof text !== "string") return null;
   return {
-    deliveries,
-    cursor: typeof record.cursor === "string" ? record.cursor : after,
+    key,
+    schedule_id: scheduleId,
+    run_id: runId,
+    destination_id: destinationId,
+    body: typeof text === "string" ? text : null,
+    disposition,
   };
 }
 
@@ -543,18 +564,20 @@ export function createHttpKernel(options: {
     },
     itemMoves: moves.itemMoves,
     close: moves.close,
-    listScheduleDeliveries: async (after) => {
+    listScheduleDeliveries: async (after, probe) => {
       if (schedules === "unsupported") return { deliveries: [], cursor: after, status: "unsupported" };
       const query = after ? `?after=${encodeURIComponent(after)}` : "";
       try {
         const body = await call(request, origin, options.personalKey, "GET", `/v1/me/schedule-deliveries${query}`);
-        schedules = "present";
         const page = readScheduleDeliveries(body, after);
-        return { ...page, status: page.deliveries.length === 0 ? "caught_up" : "page" };
+        if (page.status === "invalid") return page;
+        schedules = "present";
+        return page;
       } catch (error) {
         const missing = error instanceof KernelRequestError
           && (error.httpStatus === 404 || error.httpStatus === 405 || error.httpStatus === 501);
-        if (missing && schedules === "unknown") {
+        const retain = Boolean(probe?.retain || after);
+        if (missing && schedules === "unknown" && !retain) {
           schedules = "unsupported";
           return { deliveries: [], cursor: after, status: "unsupported" };
         }

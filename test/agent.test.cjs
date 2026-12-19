@@ -6117,6 +6117,296 @@ describe("kernel http client", () => {
       await new Promise((resolve) => server.close(resolve));
     }
   });
+
+  it("keeps a pending delivery hidden when the restarted feed fails", async () => {
+    const { createServer } = require("node:http");
+    const { mkdtemp } = require("node:fs/promises");
+    const { tmpdir } = require("node:os");
+    const { join } = require("node:path");
+    let destination = "";
+    let mode = "idle";
+    let failCode = 404;
+    const server = createServer((request, response) => {
+      const url = new URL(request.url ?? "/", "http://127.0.0.1");
+      request.resume();
+      const send = (body, status = 200) => {
+        response.writeHead(status, { "content-type": "application/json" });
+        response.end(JSON.stringify(body));
+      };
+      if (url.pathname === "/v1/me/executors") {
+        send([{
+          executor_type: "inst-http",
+          label: { literal: "Remote" },
+          capabilities: { interactive: true, steer: false, cancel: true, prompts: false },
+        }]);
+        return;
+      }
+      if (request.method === "POST" && url.pathname === "/v1/me/runs") {
+        send({
+          run_id: "run-feed",
+          chain_id: "front-feed",
+          executor_id: "inst-http",
+          status: "running",
+          questions: [],
+        });
+        return;
+      }
+      if (request.method === "GET" && url.pathname === "/v1/me/runs/run-feed") {
+        send({
+          run_id: "run-feed",
+          chain_id: "front-feed",
+          executor_id: "inst-http",
+          status: "completed",
+          questions: [],
+          result: {},
+        });
+        return;
+      }
+      if (request.method === "GET" && url.pathname === "/v1/me/runs/run-feed/items") {
+        send({ items: [], cursor: 0 });
+        return;
+      }
+      if (url.pathname === "/v1/me/schedule-deliveries") {
+        const after = url.searchParams.get("after");
+        const row = (disposition) => ({
+          key: "daily/hold",
+          schedule_id: "daily",
+          run_id: "run-hold",
+          destination_id: destination,
+          body: "待核对",
+          disposition,
+        });
+        if (mode === "idle" || !destination) {
+          send({ deliveries: [], cursor: after });
+          return;
+        }
+        if (mode === "split") {
+          if (!after) {
+            send({ deliveries: [row("notify")], cursor: "1" });
+            return;
+          }
+          send({ error: { code: "unavailable", message: "unavailable" } }, 503);
+          return;
+        }
+        if (mode === "fail") {
+          send({ error: { code: "missing", message: "missing" } }, failCode);
+          return;
+        }
+        if (mode === "recover-cancel") {
+          if (after === "1") {
+            send({ deliveries: [row("cancelled")], cursor: "2" });
+            return;
+          }
+          send({ deliveries: [], cursor: after ?? "2" });
+          return;
+        }
+        if (mode === "recover-empty") {
+          send({ deliveries: [], cursor: after ?? "1" });
+          return;
+        }
+      }
+      send({ error: { code: "missing", message: "missing" } }, 404);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    try {
+      const open = async () => {
+        const dataDir = await mkdtemp(join(tmpdir(), "regenic-http-restart-"));
+        const first = createHttpKernel({ origin, personalKey: "key" });
+        let current = new PersonalAgent({
+          dataDir,
+          kernel: first,
+          now: () => new Date("2026-12-18T09:30:00.000Z"),
+        });
+        await current.start();
+        await current.postMessage("每天调研", "http-restart");
+        await current.poll();
+        destination = current.snapshot().bubbles.find((bubble) => bubble.body === "每天调研").id;
+        mode = "split";
+        await current.poll();
+        assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("待核对")), false);
+        assert.equal(current.snapshot().deliveries.find((row) => row.key === "daily/hold").shown, 0);
+        current.close();
+        return { dataDir };
+      };
+      for (const code of [404, 405, 501]) {
+        destination = "";
+        mode = "idle";
+        const { dataDir } = await open();
+        failCode = code;
+        mode = "fail";
+        const restarted = new PersonalAgent({
+          dataDir,
+          kernel: createHttpKernel({ origin, personalKey: "key" }),
+          now: () => new Date("2026-12-18T09:40:00.000Z"),
+        });
+        await restarted.start();
+        assert.equal(restarted.snapshot().bubbles.some((bubble) => bubble.body.includes("待核对")), false);
+        assert.equal(restarted.snapshot().deliveries.find((row) => row.key === "daily/hold").shown, 0);
+        mode = "recover-cancel";
+        await restarted.poll();
+        assert.equal(restarted.snapshot().bubbles.some((bubble) => bubble.body.includes("待核对")), false);
+        assert.equal(restarted.snapshot().deliveries.find((row) => row.key === "daily/hold").disposition, "cancelled");
+        assert.equal(restarted.snapshot().deliveries.find((row) => row.key === "daily/hold").shown, 0);
+        restarted.close();
+      }
+      destination = "";
+      mode = "idle";
+      const shown = await open();
+      mode = "fail";
+      failCode = 404;
+      const recovered = new PersonalAgent({
+        dataDir: shown.dataDir,
+        kernel: createHttpKernel({ origin, personalKey: "key" }),
+        now: () => new Date("2026-12-18T09:50:00.000Z"),
+      });
+      await recovered.start();
+      mode = "recover-empty";
+      await recovered.poll();
+      assert.equal(recovered.snapshot().bubbles.filter((bubble) => bubble.body.includes("待核对")).length, 1);
+      await recovered.poll();
+      assert.equal(recovered.snapshot().bubbles.filter((bubble) => bubble.body.includes("待核对")).length, 1);
+      recovered.close();
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it("does not show a delivery from a malformed schedule page", async () => {
+    const { createServer } = require("node:http");
+    const { mkdtemp } = require("node:fs/promises");
+    const { tmpdir } = require("node:os");
+    const { join } = require("node:path");
+    let destination = "";
+    let mode = "idle";
+    const server = createServer((request, response) => {
+      const url = new URL(request.url ?? "/", "http://127.0.0.1");
+      request.resume();
+      const send = (body, status = 200) => {
+        response.writeHead(status, { "content-type": "application/json" });
+        response.end(JSON.stringify(body));
+      };
+      if (url.pathname === "/v1/me/executors") {
+        send([{
+          executor_type: "inst-http",
+          label: { literal: "Remote" },
+          capabilities: { interactive: true, steer: false, cancel: true, prompts: false },
+        }]);
+        return;
+      }
+      if (request.method === "POST" && url.pathname === "/v1/me/runs") {
+        send({
+          run_id: "run-bad",
+          chain_id: "front-bad",
+          executor_id: "inst-http",
+          status: "running",
+          questions: [],
+        });
+        return;
+      }
+      if (request.method === "GET" && url.pathname === "/v1/me/runs/run-bad") {
+        send({
+          run_id: "run-bad",
+          chain_id: "front-bad",
+          executor_id: "inst-http",
+          status: "completed",
+          questions: [],
+          result: {},
+        });
+        return;
+      }
+      if (request.method === "GET" && url.pathname === "/v1/me/runs/run-bad/items") {
+        send({ items: [], cursor: 0 });
+        return;
+      }
+      if (url.pathname === "/v1/me/schedule-deliveries") {
+        const after = url.searchParams.get("after");
+        const notify = {
+          key: "daily/hold",
+          schedule_id: "daily",
+          run_id: "run-hold",
+          destination_id: destination,
+          body: "待核对",
+          disposition: "notify",
+        };
+        if (mode === "idle" || !destination) {
+          send({ deliveries: [], cursor: after });
+          return;
+        }
+        if (!after) {
+          send({ deliveries: [notify], cursor: "1" });
+          return;
+        }
+        if (mode === "empty-object") {
+          send({});
+          return;
+        }
+        if (mode === "partial") {
+          send({ deliveries: [{ key: "daily/hold", disposition: "cancelled" }], cursor: "2" });
+          return;
+        }
+        if (mode === "mixed") {
+          send({
+            deliveries: [
+              { ...notify, key: "daily/other", body: "另一条" },
+              { key: "daily/bad", disposition: "cancelled" },
+            ],
+            cursor: "2",
+          });
+          return;
+        }
+        if (mode === "cancel") {
+          send({
+            deliveries: [{ ...notify, disposition: "cancelled" }],
+            cursor: "2",
+          });
+          return;
+        }
+        send({ deliveries: [], cursor: after });
+        return;
+      }
+      send({ error: { code: "missing", message: "missing" } }, 404);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-http-malformed-"));
+    const kernel = createHttpKernel({ origin, personalKey: "key" });
+    const current = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-18T10:00:00.000Z"),
+    });
+    try {
+      await current.start();
+      await current.postMessage("每天调研", "http-malformed");
+      await current.poll();
+      destination = current.snapshot().bubbles.find((bubble) => bubble.body === "每天调研").id;
+      mode = "empty-object";
+      await current.poll();
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("待核对")), false);
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "daily/hold").shown, 0);
+      mode = "partial";
+      await current.poll();
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "daily/hold").disposition, "notify");
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      mode = "mixed";
+      await current.poll();
+      assert.equal(current.snapshot().deliveries.some((row) => row.key === "daily/other"), false);
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("待核对")), false);
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      mode = "cancel";
+      await current.poll();
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "daily/hold").disposition, "cancelled");
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("待核对")), false);
+      mode = "empty";
+      await current.poll();
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("待核对")), false);
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("另一条")), false);
+    } finally {
+      current.close();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
 });
 
 function chromeBinary() {

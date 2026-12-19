@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
 import { openItemCursors, runsToRead, type ItemCursor } from "./conversation-sync";
 import { DELIVERY_READ_LIMIT, DeliverySync } from "./delivery-sync";
+import { deliveryFeedAction, nextDeliveryDelay } from "./delivery-state";
 import { KernelRequestError, sourceClaim, sourceOutputUnresolved, sourceRequestId, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput } from "./kernel";
 import type { EntryProjection } from "./projection";
 import { MessageProjector, collectResults } from "./message-projector";
@@ -88,6 +89,8 @@ export class PersonalAgent {
   private sequence = 0;
   private readonly messages: MessageProjector;
   private readonly deliveries: DeliverySync;
+  private deliveryFailures = 0;
+  private deliveryRetryAt = 0;
 
   constructor(options: {
     dataDir: string;
@@ -922,35 +925,62 @@ export class PersonalAgent {
   }
 
   /**
-   * Read the delivery feed until an empty page, then show what is still notify.
-   * A full or partial page is saved first. Cancel and quiet on a later page
-   * still apply before anything is shown. This does not start a run.
+   * Read the delivery feed until a valid empty page, then show what is still notify.
+   * A failed or unreadable page keeps the cursor. A missing feed does not show
+   * a report that was saved earlier. This does not start a run.
    */
   private async syncScheduleDeliveries(): Promise<void> {
-    if (!this.kernel.listScheduleDeliveries) {
-      this.deliveries.project();
-      return;
-    }
+    if (!this.kernel.listScheduleDeliveries) return;
+    if (this.deliveryRetryAt > Date.now()) return;
     let after = this.store.meta("delivery_cursor");
-    let caughtUp = false;
+    let show = false;
     try {
-      for (let pageNo = 0; pageNo < DELIVERY_READ_LIMIT && !caughtUp; pageNo += 1) {
-        const page = await this.step(() => this.kernel.listScheduleDeliveries!(after));
+      for (let pageNo = 0; pageNo < DELIVERY_READ_LIMIT && !show; pageNo += 1) {
+        const pending = this.store.deliveries().some((row) => row.shown === 0);
+        const page = await this.step(() => this.kernel.listScheduleDeliveries!(after, {
+          retain: Boolean(after) || pending,
+        }));
         const status = page.status ?? (page.deliveries.length === 0 ? "caught_up" : "page");
-        if (status === "unavailable") return;
-        if (status === "unsupported" || status === "caught_up") {
-          caughtUp = true;
-          break;
+        if (page.error) this.store.setMeta("delivery_error", page.error);
+        const action = deliveryFeedAction({
+          status,
+          hasCursor: Boolean(after),
+          hasPending: pending,
+        });
+        if (action.retry) {
+          this.noteDeliveryRetry();
+          return;
         }
-        for (const delivery of page.deliveries) this.deliveries.ingest(delivery);
-        if (!page.cursor || page.cursor === after) return;
-        this.store.setMeta("delivery_cursor", page.cursor);
-        after = page.cursor;
+        if (!action.show && !action.advance) return;
+        if (action.advance) {
+          for (const delivery of page.deliveries) this.deliveries.ingest(delivery);
+          if (!page.cursor || page.cursor === after) {
+            this.noteDeliveryRetry();
+            return;
+          }
+          this.store.setMeta("delivery_cursor", page.cursor);
+          after = page.cursor;
+          this.deliveryFailures = 0;
+          this.deliveryRetryAt = 0;
+          continue;
+        }
+        show = true;
       }
     } catch {
+      this.noteDeliveryRetry();
       return;
     }
-    if (caughtUp) this.deliveries.project();
+    if (!show) return;
+    this.deliveryFailures = 0;
+    this.deliveryRetryAt = 0;
+    this.store.setMeta("delivery_error", "");
+    this.deliveries.project();
+  }
+
+  /** The next poll reads the same cursor. The first failure does not wait. */
+  private noteDeliveryRetry(): void {
+    this.deliveryFailures += 1;
+    this.deliveryRetryAt = Date.now() + nextDeliveryDelay(this.deliveryFailures);
   }
 
   /** Display-only catch-up from the persisted item cursor. Does not start a run. */
