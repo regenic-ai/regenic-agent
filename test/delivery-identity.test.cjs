@@ -292,6 +292,50 @@ describe("schedule delivery identity", () => {
     assert.equal(store.delivery("daily/w").body, "NOTE\n内部备注");
   });
 
+  it("keeps an invisible higher revision from restoring an older body", async () => {
+    const { store, shown, sync } = await open();
+    store.insertBubble(bubble("session-a", "req-1"));
+    const row = (revision, body) => delivery("daily/w/m1", {
+      app_id: "regenic.agent",
+      request_id: "req-1",
+      occurrence_id: "w",
+      scope: "message",
+      message_id: "m1",
+      revision,
+      body,
+    });
+    sync.ingest(row(1, "SAY\n旧内容"));
+    sync.ingest(row(3, "NOTE\n已转内部"));
+    sync.project();
+    assert.deepEqual(shown, []);
+    assert.equal(store.delivery("daily/w/m1").revision, 3);
+    assert.equal(store.delivery("daily/w/m1").body, "NOTE\n已转内部");
+    const restarted = new DeliverySync(store, () => "2026-12-21T09:02:00.000Z", (body) => shown.push(body));
+    restarted.ingest(row(2, "SAY\n旧内容"));
+    restarted.project();
+    assert.deepEqual(shown, []);
+    assert.equal(store.delivery("daily/w/m1").revision, 3);
+    restarted.ingest(row(4, "SAY\n新回答"));
+    restarted.ingest(delivery("daily/w/m2", {
+      app_id: "regenic.agent",
+      request_id: "req-1",
+      occurrence_id: "w",
+      scope: "message",
+      message_id: "m2",
+      revision: 1,
+      body: "SAY\n旧内容",
+    }));
+    restarted.project();
+    restarted.project();
+    assert.deepEqual(shown, [
+      "新回答\n\n关于「每天调研」",
+      "旧内容\n\n关于「每天调研」",
+    ]);
+    assert.equal(store.delivery("daily/w/m1").shown, 1);
+    assert.equal(store.delivery("daily/w/m2").shown, 1);
+    assert.equal(store.meta("delivery-hold:" + JSON.stringify(["regenic.agent", "session-a", "daily", "w"])), null);
+  });
+
   it("keeps a cancellation unshown when it arrives before the report is displayed", async () => {
     const { store, shown, sync } = await open();
     store.insertBubble(bubble("session-a", "req-1"));

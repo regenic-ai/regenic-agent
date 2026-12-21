@@ -43,10 +43,11 @@ export class DeliverySync {
       }
       if (disposition !== "notify") return;
       if (revision < (existing.revision ?? 0)) return;
-      const storedVisible = displayReply(existing.body ?? "").body.trim();
-      const incomingVisible = displayReply(body).body.trim();
-      if (!incomingVisible) return;
-      if (storedVisible && revision <= (existing.revision ?? 0)) return;
+      if (revision === (existing.revision ?? 0)) {
+        const storedVisible = displayReply(existing.body ?? "").body.trim();
+        const incomingVisible = displayReply(body).body.trim();
+        if (storedVisible || !incomingVisible) return;
+      }
       this.store.updateDelivery(key, { body: body || null, disposition, revision, shown: 0 });
       return;
     }
