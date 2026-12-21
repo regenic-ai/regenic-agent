@@ -1,4 +1,4 @@
-import { dailyFlow, dailyOperationKey, dailyRequest, type DailyOperation } from "./daily";
+import { dailyFlow, dailyOperationKey, dailyRequest, describeSchedule, type DailyOperation } from "./daily";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
@@ -633,14 +633,27 @@ export class PersonalAgent {
     result: DailyFlowResult | void,
   ): Promise<string> {
     const zone = operation.flow.config.trigger.timezone;
+    if (result && result.outcome === "period") {
+      this.store.setMeta("daily-choice", JSON.stringify({
+        time: operation.time,
+        topic: operation.topic,
+        executorId: operation.executorId,
+        similarId: result.id,
+        kind: "period",
+        schedule: result.schedule,
+      }));
+      return `已有${result.schedule}（${zone}）的调研，这和每天 ${operation.time} 不是同一周期，没有改成每天。回复「保留原任务」或「另建一条」。`;
+    }
     if (result && result.outcome === "similar") {
       this.store.setMeta("daily-choice", JSON.stringify({
         time: operation.time,
         topic: operation.topic,
         executorId: operation.executorId,
         similarId: result.id,
+        kind: "similar",
+        schedule: result.schedule ?? `每天 ${operation.time}`,
       }));
-      return `已有每天 ${operation.time}（${zone}）的调研，报告仍发回原来的会话。回复「保留原任务」「改投到这里」或「另建一条」。`;
+      return `已有${result.schedule ?? `每天 ${operation.time}`}（${zone}）的调研，报告仍发回原来的会话。回复「保留原任务」「改投到这里」或「另建一条」。`;
     }
     const confirmed: DailyOperation = {
       ...operation,
@@ -649,7 +662,10 @@ export class PersonalAgent {
     };
     this.store.setMeta(dailyOperationKey(operation), JSON.stringify(confirmed));
     this.store.setMeta("daily-choice", "");
-    return `已设置每天 ${operation.time}（${zone}）调研，报告会发回这里。可在自动化中管理。`;
+    const schedule = result && result.outcome === "confirmed" && result.schedule
+      ? result.schedule
+      : `每天 ${operation.time}`;
+    return `已设置${schedule}（${zone}）调研，配置已保存。可在自动化中管理。`;
   }
 
   private rememberDaily(operation: DailyOperation, flowId?: string): void {
@@ -661,11 +677,24 @@ export class PersonalAgent {
     this.store.setMeta("daily-choice", "");
   }
 
-  private async triggerDaily(id: string | undefined): Promise<string> {
+  private dailyCommandId(flowId: string, bubbleId: string): string {
+    return `daily-try:${flowId}:${bubbleId}`.replace(/[^\x21-\x7e]/g, "").slice(0, 128);
+  }
+
+  private async triggerDaily(
+    id: string | undefined,
+    commandId: string,
+    expected: { app_id: string; session_id: string; request_id?: string },
+  ): Promise<string> {
     if (!id || !this.kernel.tryDailyFlow) return "";
     try {
-      await this.step(() => this.kernel.tryDailyFlow!(id));
-      return "";
+      const result = await this.step(() => this.kernel.tryDailyFlow!(id, { command_id: commandId }));
+      const report = result?.report_to;
+      if (!report) return "";
+      const here = report.app_id === expected.app_id
+        && report.session_id === expected.session_id
+        && (!expected.request_id || report.request_id === expected.request_id);
+      return here ? " 这次执行的报告会发往这里。" : " 这次执行没有发往这里。";
     } catch (error) {
       return " 这次没有触发成功。" + (error instanceof Error ? error.message : "");
     }
@@ -677,7 +706,7 @@ export class PersonalAgent {
     if (!raw) return false;
     const phrase = bubble.body.trim();
     if (phrase !== "保留原任务" && phrase !== "改投到这里" && phrase !== "另建一条") return false;
-    let choice: { time: string; topic: string; executorId: string; similarId: string };
+    let choice: { time: string; topic: string; executorId: string; similarId: string; kind?: string; schedule?: string };
     try {
       choice = JSON.parse(raw) as typeof choice;
     } catch {
@@ -691,17 +720,24 @@ export class PersonalAgent {
       if (phrase === "保留原任务") {
         this.store.setMeta("daily-choice", "");
         reply = "原来的定时调研保持不变，报告仍发回原来的会话。";
+      } else if (phrase === "改投到这里" && choice.kind === "period") {
+        reply = `这个任务是${choice.schedule ?? "另一个周期"}，和每天 ${choice.time} 不是同一周期，没有改投。`;
       } else if (phrase === "改投到这里") {
         const retarget = this.kernel.retargetDailyFlow;
         if (!retarget) throw new Error("核心不支持改投");
         const flow = dailyFlow(daily, bubble.id, executor.id);
-        await this.step(() => retarget(choice.similarId, flow));
-        const note = await this.triggerDaily(choice.similarId);
+        const saved = await this.step(() => retarget(choice.similarId, flow));
+        const schedule = saved?.schedule || choice.schedule || describeSchedule(flow.config.trigger);
+        const note = await this.triggerDaily(
+          choice.similarId,
+          this.dailyCommandId(choice.similarId, bubble.id),
+          flow.config.report_to,
+        );
         this.rememberDaily({
           id: bubble.id, time: daily.time, topic: daily.topic, executorId: executor.id,
           flow, status: "confirmed", flowId: choice.similarId,
         });
-        reply = `已改投到这里。每天 ${daily.time} 的报告会发回这条消息。${note}`;
+        reply = `配置已保存。${schedule} 的任务已改投到这里。${note}`;
       } else {
         const ensure = this.kernel.ensureDailyFlow;
         if (!ensure) throw new Error("核心不支持定时调研");
@@ -717,16 +753,17 @@ export class PersonalAgent {
         }
         const flow = operation?.flow ?? dailyFlow(daily, bubble.id, executor.id);
         const result = await this.step(() => ensure(flow, { create: true }));
-        if (!result || result.outcome !== "confirmed") throw new Error("核心没有确认新建的任务");
-        const note = await this.triggerDaily(result.id);
+        if (!result || result.outcome !== "confirmed" || !result.id) throw new Error("核心没有确认新建的任务");
+        const schedule = result.schedule || describeSchedule(flow.config.trigger);
+        const note = await this.triggerDaily(result.id, this.dailyCommandId(result.id, bubble.id), flow.config.report_to);
         this.rememberDaily({
           id: operation?.id ?? bubble.id, time: daily.time, topic: daily.topic,
           executorId: executor.id, flow, status: "confirmed", flowId: result.id,
         }, result.id);
-        reply = `已另建每天 ${daily.time}（${flow.config.trigger.timezone}）调研，报告会发回这里。${note}`;
+        reply = `配置已保存。已另建${schedule}（${flow.config.trigger.timezone}）调研。${note}`;
       }
     } catch (error) {
-      reply = "没有改动定时调研。" + (error instanceof Error ? error.message : "");
+      reply = "没有改动定时调研。" + (error instanceof Error ? error.message : "") + " 请重新发送每天的调研指令。";
     }
     this.store.transaction(() => {
       this.store.setTurn(bubble.id, "done");

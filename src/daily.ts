@@ -24,6 +24,26 @@ export function dailyRequest(body: string) {
   return { time, minute: Number(match[1]) * 60 + Number(match[2]), topic: match[3].trim() };
 }
 
+const WEEKDAY = ["", "一", "二", "三", "四", "五", "六", "日"];
+
+function listedDays(value: unknown): number[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is number => typeof item === "number" && Number.isInteger(item))
+    .sort((left, right) => left - right);
+}
+
+/** The sentence follows the saved trigger, never the words the user typed. */
+export function describeSchedule(trigger: { at_minute?: unknown; weekdays?: unknown; monthdays?: unknown }): string {
+  const minute = typeof trigger.at_minute === "number" && Number.isFinite(trigger.at_minute) ? trigger.at_minute : 0;
+  const clock = `${String(Math.floor(minute / 60)).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")}`;
+  const monthdays = listedDays(trigger.monthdays);
+  if (monthdays.length) return `每月${monthdays.join("、")}日 ${clock}`;
+  const weekdays = listedDays(trigger.weekdays);
+  if (weekdays.join(",") === "1,2,3,4,5") return `每个工作日 ${clock}`;
+  if (weekdays.length) return `每周${weekdays.map((day) => WEEKDAY[day] ?? String(day)).join("、")} ${clock}`;
+  return `每天 ${clock}`;
+}
+
 export function dailyFlow(input: NonNullable<ReturnType<typeof dailyRequest>>, id: string, executor: string,
   timezone = Intl.DateTimeFormat().resolvedOptions().timeZone) {
   return {
