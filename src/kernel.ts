@@ -221,6 +221,10 @@ export interface ScheduleDelivery {
    * An id this chat cannot resolve stays saved and unshown.
    */
   destination_id: string;
+  /** Owning app. Absent on an older kernel. A different app is saved and not shown. */
+  app_id?: string;
+  /** Original request. Used only to cite a destination that was confirmed on its own. */
+  request_id?: string;
   /** Visible text. Empty means this trigger has nothing new. */
   body: string | null;
   disposition: "notify" | "quiet" | "cancelled";
@@ -475,14 +479,24 @@ function readOneScheduleDelivery(row: unknown): ScheduleDelivery | null {
   if (disposition !== "notify" && disposition !== "quiet" && disposition !== "cancelled") return null;
   const text = item.body;
   if (text !== null && text !== undefined && typeof text !== "string") return null;
+  const appId = optionalIdentity(item.app_id);
+  const requestId = optionalIdentity(item.request_id);
   return {
     key,
     schedule_id: scheduleId,
     run_id: runId,
     destination_id: destinationId,
+    ...(appId ? { app_id: appId } : {}),
+    ...(requestId ? { request_id: requestId } : {}),
     body: typeof text === "string" ? text : null,
     disposition,
   };
+}
+
+function optionalIdentity(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed || null;
 }
 
 export function createHttpKernel(options: {

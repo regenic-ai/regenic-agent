@@ -70,6 +70,8 @@ export interface DeliveryRecord {
   schedule_id: string;
   run_id: string;
   destination_id: string;
+  app_id?: string | null;
+  request_id?: string | null;
   body: string | null;
   disposition: "notify" | "quiet" | "cancelled";
   shown: number;
@@ -160,6 +162,8 @@ export class AgentStore {
         schedule_id TEXT NOT NULL,
         run_id TEXT NOT NULL,
         destination_id TEXT NOT NULL,
+        app_id TEXT,
+        request_id TEXT,
         body TEXT,
         disposition TEXT NOT NULL,
         shown INTEGER NOT NULL,
@@ -189,6 +193,8 @@ export class AgentStore {
     this.ensureColumn("tasks", "start_request", "ALTER TABLE tasks ADD COLUMN start_request TEXT");
     this.ensureColumn("bubbles", "start_request", "ALTER TABLE bubbles ADD COLUMN start_request TEXT");
     this.ensureColumn("bubbles", "seq", "ALTER TABLE bubbles ADD COLUMN seq INTEGER");
+    this.ensureColumn("deliveries", "app_id", "ALTER TABLE deliveries ADD COLUMN app_id TEXT");
+    this.ensureColumn("deliveries", "request_id", "ALTER TABLE deliveries ADD COLUMN request_id TEXT");
   }
 
   transaction(work: () => void): void {
@@ -406,10 +412,11 @@ export class AgentStore {
   insertDelivery(row: DeliveryRecord): void {
     this.db.prepare(`
       INSERT INTO deliveries (
-        key, schedule_id, run_id, destination_id, body, disposition, shown, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        key, schedule_id, run_id, destination_id, app_id, request_id, body, disposition, shown, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       row.key, row.schedule_id, row.run_id, row.destination_id,
+      row.app_id ?? null, row.request_id ?? null,
       row.body, row.disposition, row.shown, row.created_at,
     );
   }

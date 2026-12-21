@@ -42,6 +42,8 @@ export class DeliverySync {
         schedule_id: scheduleId,
         run_id: runId,
         destination_id: destinationId,
+        app_id: delivery.app_id?.trim() || null,
+        request_id: delivery.request_id?.trim() || null,
         body: body || null,
         disposition,
         shown: 0,
@@ -61,9 +63,10 @@ export class DeliverySync {
       if (!body) continue;
       const visible = displayReply(body).body.trim();
       if (!visible) continue;
+      if (row.app_id && row.app_id !== "regenic.agent") continue;
       const target = this.resolve(row.destination_id, row.schedule_id);
       if (!target.known) continue;
-      const text = cited(visible, target.request);
+      const text = cited(visible, verifiedRequest(row.request_id, target.bubble));
       this.store.transaction(() => {
         const current = this.store.delivery(row.key);
         if (!current || current.shown || current.disposition !== "notify") return;
@@ -78,29 +81,34 @@ export class DeliverySync {
    * make an unknown destination deliverable. It is used as the citation only
    * when that message belongs to the destination that was just confirmed.
    */
-  private resolve(destinationId: string, scheduleId: string): { known: boolean; request: string | null } {
+  private resolve(destinationId: string, scheduleId: string): { known: boolean; bubble: BubbleRecord | null } {
     const direct = this.store.bubble(destinationId);
     if (direct) {
       this.store.setMeta(`schedule_origin:${scheduleId}`, direct.id);
-      return { known: true, request: requestText(direct) };
+      return { known: true, bubble: direct };
     }
     const runs = this.store.runs().filter((item) => item.source_thread_id === destinationId && item.bubble_id);
-    if (runs.length === 0) return { known: false, request: null };
+    if (runs.length === 0) return { known: false, bubble: null };
     const boundId = this.store.meta(`schedule_origin:${scheduleId}`);
     const bound = boundId ? this.store.bubble(boundId) : null;
     if (bound && runs.some((item) => item.bubble_id === bound.id)) {
-      return { known: true, request: requestText(bound) };
+      return { known: true, bubble: bound };
     }
-    if (runs.length > 1) return { known: true, request: null };
+    if (runs.length > 1) return { known: true, bubble: null };
     const only = this.store.bubble(runs[0]?.bubble_id ?? "");
-    if (!only) return { known: false, request: null };
-    return { known: true, request: requestText(only) };
+    if (!only) return { known: false, bubble: null };
+    return { known: true, bubble: only };
   }
 }
 
-function requestText(bubble: BubbleRecord): string | null {
+function verifiedRequest(requestId: string | null | undefined, bubble: BubbleRecord | null): string | null {
+  if (!bubble) return null;
   const text = bubble.body.trim();
-  return text || null;
+  if (!text) return null;
+  const id = requestId?.trim();
+  if (!id) return text;
+  if (id === bubble.id || id === bubble.client_request_id) return text;
+  return null;
 }
 
 function cited(body: string, request: string | null): string {
