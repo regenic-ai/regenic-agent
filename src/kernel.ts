@@ -221,6 +221,18 @@ export interface ScheduleDelivery {
    * An id this chat cannot resolve stays saved and unshown.
    */
   destination_id: string;
+  /** Owning app. Absent on an older kernel. A different app is saved and not shown. */
+  app_id?: string;
+  /** Original request. Used only to cite a destination that was confirmed on its own. */
+  request_id?: string;
+  /** Source message. A second message of the same trigger has its own id. */
+  message_id?: string;
+  /** Revision of that message. An older revision does not replace a newer body. */
+  revision?: number;
+  /** Trigger instance. A retry reuses it. The next trigger has another one. */
+  occurrence_id?: string;
+  /** `occurrence` quiets every unshown message of that trigger. `message` is one message. */
+  scope?: "occurrence" | "message";
   /** Visible text. Empty means this trigger has nothing new. */
   body: string | null;
   disposition: "notify" | "quiet" | "cancelled";
@@ -475,14 +487,37 @@ function readOneScheduleDelivery(row: unknown): ScheduleDelivery | null {
   if (disposition !== "notify" && disposition !== "quiet" && disposition !== "cancelled") return null;
   const text = item.body;
   if (text !== null && text !== undefined && typeof text !== "string") return null;
+  const appId = optionalIdentity(item.app_id);
+  const requestId = optionalIdentity(item.request_id);
+  const messageId = optionalIdentity(item.message_id);
+  const revision = optionalRevision(item.revision);
+  const occurrenceId = optionalIdentity(item.occurrence_id);
+  const scope = item.scope === "occurrence" || item.scope === "message" ? item.scope : null;
   return {
     key,
     schedule_id: scheduleId,
     run_id: runId,
     destination_id: destinationId,
+    ...(appId ? { app_id: appId } : {}),
+    ...(requestId ? { request_id: requestId } : {}),
+    ...(messageId ? { message_id: messageId } : {}),
+    ...(revision === null ? {} : { revision }),
+    ...(occurrenceId ? { occurrence_id: occurrenceId } : {}),
+    ...(scope ? { scope } : {}),
     body: typeof text === "string" ? text : null,
     disposition,
   };
+}
+
+function optionalRevision(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) return null;
+  return value;
+}
+
+function optionalIdentity(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed || null;
 }
 
 export function createHttpKernel(options: {
