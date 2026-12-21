@@ -225,6 +225,10 @@ export interface ScheduleDelivery {
   app_id?: string;
   /** Original request. Used only to cite a destination that was confirmed on its own. */
   request_id?: string;
+  /** Source message. A second message of the same trigger has its own id. */
+  message_id?: string;
+  /** Revision of that message. An older revision does not replace a newer body. */
+  revision?: number;
   /** Visible text. Empty means this trigger has nothing new. */
   body: string | null;
   disposition: "notify" | "quiet" | "cancelled";
@@ -481,6 +485,8 @@ function readOneScheduleDelivery(row: unknown): ScheduleDelivery | null {
   if (text !== null && text !== undefined && typeof text !== "string") return null;
   const appId = optionalIdentity(item.app_id);
   const requestId = optionalIdentity(item.request_id);
+  const messageId = optionalIdentity(item.message_id);
+  const revision = optionalRevision(item.revision);
   return {
     key,
     schedule_id: scheduleId,
@@ -488,9 +494,16 @@ function readOneScheduleDelivery(row: unknown): ScheduleDelivery | null {
     destination_id: destinationId,
     ...(appId ? { app_id: appId } : {}),
     ...(requestId ? { request_id: requestId } : {}),
+    ...(messageId ? { message_id: messageId } : {}),
+    ...(revision === null ? {} : { revision }),
     body: typeof text === "string" ? text : null,
     disposition,
   };
+}
+
+function optionalRevision(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) return null;
+  return value;
 }
 
 function optionalIdentity(value: unknown): string | null {

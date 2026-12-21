@@ -72,6 +72,8 @@ export interface DeliveryRecord {
   destination_id: string;
   app_id?: string | null;
   request_id?: string | null;
+  message_id?: string | null;
+  revision?: number | null;
   body: string | null;
   disposition: "notify" | "quiet" | "cancelled";
   shown: number;
@@ -164,6 +166,8 @@ export class AgentStore {
         destination_id TEXT NOT NULL,
         app_id TEXT,
         request_id TEXT,
+        message_id TEXT,
+        revision INTEGER,
         body TEXT,
         disposition TEXT NOT NULL,
         shown INTEGER NOT NULL,
@@ -195,6 +199,8 @@ export class AgentStore {
     this.ensureColumn("bubbles", "seq", "ALTER TABLE bubbles ADD COLUMN seq INTEGER");
     this.ensureColumn("deliveries", "app_id", "ALTER TABLE deliveries ADD COLUMN app_id TEXT");
     this.ensureColumn("deliveries", "request_id", "ALTER TABLE deliveries ADD COLUMN request_id TEXT");
+    this.ensureColumn("deliveries", "message_id", "ALTER TABLE deliveries ADD COLUMN message_id TEXT");
+    this.ensureColumn("deliveries", "revision", "ALTER TABLE deliveries ADD COLUMN revision INTEGER");
   }
 
   transaction(work: () => void): void {
@@ -395,16 +401,17 @@ export class AgentStore {
 
   updateDelivery(
     key: string,
-    patch: Partial<Pick<DeliveryRecord, "body" | "disposition" | "shown">>,
+    patch: Partial<Pick<DeliveryRecord, "body" | "disposition" | "shown" | "revision">>,
   ): void {
     const current = this.delivery(key);
     if (!current) return;
     this.db.prepare(`
-      UPDATE deliveries SET body = ?, disposition = ?, shown = ? WHERE key = ?
+      UPDATE deliveries SET body = ?, disposition = ?, shown = ?, revision = ? WHERE key = ?
     `).run(
       patch.body === undefined ? current.body : patch.body,
       patch.disposition ?? current.disposition,
       patch.shown === undefined ? current.shown : patch.shown,
+      patch.revision === undefined ? current.revision ?? null : patch.revision,
       key,
     );
   }
@@ -412,11 +419,12 @@ export class AgentStore {
   insertDelivery(row: DeliveryRecord): void {
     this.db.prepare(`
       INSERT INTO deliveries (
-        key, schedule_id, run_id, destination_id, app_id, request_id, body, disposition, shown, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        key, schedule_id, run_id, destination_id, app_id, request_id, message_id, revision,
+        body, disposition, shown, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       row.key, row.schedule_id, row.run_id, row.destination_id,
-      row.app_id ?? null, row.request_id ?? null,
+      row.app_id ?? null, row.request_id ?? null, row.message_id ?? null, row.revision ?? null,
       row.body, row.disposition, row.shown, row.created_at,
     );
   }

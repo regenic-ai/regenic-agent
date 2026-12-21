@@ -28,11 +28,22 @@ export class DeliverySync {
     const body = delivery.body?.trim() ?? "";
     const disposition = delivery.disposition === "notify" && !body ? "quiet" : delivery.disposition;
     const existing = this.store.delivery(key);
+    const revision = delivery.revision ?? 0;
     if (existing) {
-      if (existing.shown || existing.disposition === "cancelled") return;
+      if (existing.shown || existing.disposition === "cancelled" || existing.disposition === "quiet") return;
+      if (existing.destination_id !== destinationId) return;
+      if (existing.app_id && delivery.app_id && existing.app_id !== delivery.app_id.trim()) return;
       if (disposition === "cancelled" || disposition === "quiet") {
         this.store.updateDelivery(key, { disposition, shown: 0 });
+        return;
       }
+      if (disposition !== "notify") return;
+      if (revision < (existing.revision ?? 0)) return;
+      const storedVisible = displayReply(existing.body ?? "").body.trim();
+      const incomingVisible = displayReply(body).body.trim();
+      if (!incomingVisible) return;
+      if (storedVisible && revision <= (existing.revision ?? 0)) return;
+      this.store.updateDelivery(key, { body: body || null, disposition, revision, shown: 0 });
       return;
     }
     this.store.transaction(() => {
@@ -44,6 +55,8 @@ export class DeliverySync {
         destination_id: destinationId,
         app_id: delivery.app_id?.trim() || null,
         request_id: delivery.request_id?.trim() || null,
+        message_id: delivery.message_id?.trim() || null,
+        revision,
         body: body || null,
         disposition,
         shown: 0,
@@ -70,7 +83,7 @@ export class DeliverySync {
       this.store.transaction(() => {
         const current = this.store.delivery(row.key);
         if (!current || current.shown || current.disposition !== "notify") return;
-        this.store.updateDelivery(row.key, { shown: 1, body: text });
+        this.store.updateDelivery(row.key, { shown: 1 });
         this.show(text, `b-del-${row.key}`);
       });
     }

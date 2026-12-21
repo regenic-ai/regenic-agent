@@ -106,6 +106,74 @@ describe("schedule delivery identity", () => {
     assert.equal(store.delivery("mine").request_id, "req-1");
   });
 
+  it("replaces an unshown note with the later answer, once", async () => {
+    const { store, shown, sync } = await open();
+    store.insertBubble(bubble("session-a", "req-1"));
+    sync.ingest(delivery("daily", {
+      app_id: "regenic.agent",
+      request_id: "req-1",
+      message_id: "m1",
+      revision: 1,
+      body: "NOTE\n内部备注",
+    }));
+    sync.project();
+    assert.deepEqual(shown, []);
+    assert.equal(store.delivery("daily").shown, 0);
+    assert.equal(store.delivery("daily").body, "NOTE\n内部备注");
+    const restarted = new DeliverySync(store, () => "2026-12-21T09:02:00.000Z", (body) => shown.push(body));
+    restarted.ingest(delivery("daily", {
+      app_id: "other.app",
+      destination_id: "session-b",
+      request_id: "req-1",
+      message_id: "m1",
+      revision: 2,
+      body: "SAY\n别的应用",
+    }));
+    restarted.ingest(delivery("daily", {
+      app_id: "regenic.agent",
+      request_id: "req-1",
+      message_id: "m1",
+      revision: 1,
+      body: "SAY\n旧修订",
+    }));
+    restarted.ingest(delivery("daily", {
+      app_id: "regenic.agent",
+      request_id: "req-1",
+      message_id: "m1",
+      revision: 2,
+      body: "SAY\n日报已完成",
+    }));
+    restarted.ingest(delivery("daily-2", {
+      app_id: "regenic.agent",
+      request_id: "req-1",
+      message_id: "m2",
+      revision: 1,
+      body: "SAY\n另一条消息",
+    }));
+    restarted.project();
+    restarted.project();
+    assert.deepEqual(shown, ["日报已完成\n\n关于「每天调研」", "另一条消息\n\n关于「每天调研」"]);
+    assert.equal(store.delivery("daily").body, "SAY\n日报已完成");
+    assert.equal(store.delivery("daily").destination_id, "session-a");
+    assert.equal(store.delivery("daily").app_id, "regenic.agent");
+    assert.equal(store.delivery("daily").shown, 1);
+  });
+
+  it("keeps quiet and cancelled terminal when a later answer arrives", async () => {
+    const { store, shown, sync } = await open();
+    store.insertBubble(bubble("session-a", "req-1"));
+    sync.ingest(delivery("quiet-key", { body: "NOTE\n内部备注", revision: 1 }));
+    sync.ingest(delivery("quiet-key", { disposition: "quiet", body: null, revision: 2 }));
+    sync.ingest(delivery("quiet-key", { body: "SAY\n日报已完成", revision: 3 }));
+    sync.ingest(delivery("cancel-key", { body: "SAY\n日报已完成", revision: 1 }));
+    sync.ingest(delivery("cancel-key", { disposition: "cancelled", body: null, revision: 2 }));
+    sync.ingest(delivery("cancel-key", { body: "SAY\n日报已完成", revision: 3 }));
+    sync.project();
+    assert.deepEqual(shown, []);
+    assert.equal(store.delivery("quiet-key").disposition, "quiet");
+    assert.equal(store.delivery("cancel-key").disposition, "cancelled");
+  });
+
   it("keeps a cancellation unshown when it arrives before the report is displayed", async () => {
     const { store, shown, sync } = await open();
     store.insertBubble(bubble("session-a", "req-1"));
