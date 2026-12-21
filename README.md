@@ -59,4 +59,4 @@ Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Pl
 
 ## License
 
-[MIT](LICENSE).
+[MIT + NO CLAUDE (MITNC-1.0)](LICENSE).

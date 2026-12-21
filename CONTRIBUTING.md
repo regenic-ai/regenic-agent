@@ -16,4 +16,4 @@ Search existing issues first. Include the steps to reproduce, expected and actua
 
 Keep English and Chinese README content aligned when changing user-facing behavior. Please follow the [Regenic code of conduct](https://github.com/regenic-ai/regenic-book/blob/main/CODE_OF_CONDUCT.md).
 
-This project is licensed under the [MIT License](LICENSE).
+This project is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).

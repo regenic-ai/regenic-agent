@@ -59,4 +59,4 @@ REGENIC_REPO=/path/to/regenic npm run test:kernel
 
 ## 许可证
 
-[MIT 许可证](LICENSE)。
+[MIT + NO CLAUDE（MITNC-1.0）](LICENSE)。
