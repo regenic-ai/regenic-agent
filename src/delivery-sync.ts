@@ -1,4 +1,5 @@
 import type { ScheduleDelivery } from "./kernel";
+import { displayReply } from "./protocol";
 import type { AgentStore, BubbleRecord } from "./store";
 
 /** Reads after a non-empty page. One page is not proof that the feed has settled. */
@@ -58,9 +59,11 @@ export class DeliverySync {
       if (row.shown || row.disposition !== "notify") continue;
       const body = row.body?.trim() ?? "";
       if (!body) continue;
+      const visible = displayReply(body).body.trim();
+      if (!visible) continue;
       const target = this.resolve(row.destination_id, row.schedule_id);
       if (!target.known) continue;
-      const text = cited(body, target.request);
+      const text = cited(visible, target.request);
       this.store.transaction(() => {
         const current = this.store.delivery(row.key);
         if (!current || current.shown || current.disposition !== "notify") return;
