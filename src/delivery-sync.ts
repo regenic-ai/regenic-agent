@@ -34,21 +34,43 @@ export class DeliverySync {
     const existing = this.store.delivery(key);
     const revision = delivery.revision ?? 0;
     if (existing) {
-      if (existing.shown || existing.disposition === "cancelled" || existing.disposition === "quiet") return;
+      const incomingApp = delivery.app_id?.trim() || "";
+      const incomingOccurrence = delivery.occurrence_id?.trim() || "";
+      const incomingMessage = delivery.message_id?.trim() || "";
       if (existing.destination_id !== destinationId) return;
-      if (existing.app_id && delivery.app_id && existing.app_id !== delivery.app_id.trim()) return;
+      if (existing.schedule_id !== scheduleId) return;
+      if (existing.app_id && incomingApp && existing.app_id !== incomingApp) return;
+      if (existing.occurrence_id && incomingOccurrence && existing.occurrence_id !== incomingOccurrence) return;
+      if (existing.message_id && incomingMessage && existing.message_id !== incomingMessage) return;
+      const identity = !existing.message_id && incomingMessage ? incomingMessage : undefined;
+      if (existing.shown || existing.disposition === "cancelled" || existing.disposition === "quiet") {
+        if (identity) this.store.updateDelivery(key, { message_id: identity });
+        return;
+      }
       if (disposition === "cancelled" || disposition === "quiet") {
-        this.store.updateDelivery(key, { disposition, shown: 0 });
+        this.store.updateDelivery(key, { disposition, shown: 0, ...(identity ? { message_id: identity } : {}) });
         return;
       }
       if (disposition !== "notify") return;
-      if (revision < (existing.revision ?? 0)) return;
+      if (revision < (existing.revision ?? 0)) {
+        if (identity) this.store.updateDelivery(key, { message_id: identity });
+        return;
+      }
       if (revision === (existing.revision ?? 0)) {
         const storedVisible = displayReply(existing.body ?? "").body.trim();
         const incomingVisible = displayReply(body).body.trim();
-        if (storedVisible || !incomingVisible) return;
+        if (storedVisible || !incomingVisible) {
+          if (identity) this.store.updateDelivery(key, { message_id: identity });
+          return;
+        }
       }
-      this.store.updateDelivery(key, { body: body || null, disposition, revision, shown: 0 });
+      this.store.updateDelivery(key, {
+        body: body || null,
+        disposition,
+        revision,
+        shown: 0,
+        ...(identity ? { message_id: identity } : {}),
+      });
       return;
     }
     this.store.transaction(() => {

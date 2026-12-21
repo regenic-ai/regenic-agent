@@ -336,6 +336,101 @@ describe("schedule delivery identity", () => {
     assert.equal(store.meta("delivery-hold:" + JSON.stringify(["regenic.agent", "session-a", "daily", "w"])), null);
   });
 
+  it("fills an empty message id without showing the summary twice", async () => {
+    const { store, shown, sync } = await open();
+    store.insertBubble(bubble("session-a", "req-1"));
+    const summary = delivery("daily/w", {
+      app_id: "regenic.agent",
+      request_id: "req-1",
+      occurrence_id: "w",
+      scope: "message",
+      revision: 0,
+      body: "SAY\n日报已完成",
+    });
+    const answer = delivery("daily/w", {
+      app_id: "regenic.agent",
+      request_id: "req-1",
+      occurrence_id: "w",
+      scope: "message",
+      message_id: "m1",
+      revision: 1,
+      body: "SAY\n日报已完成",
+    });
+    sync.ingest(summary);
+    sync.ingest(answer);
+    assert.equal(store.delivery("daily/w").message_id, "m1");
+    assert.equal(store.delivery("daily/w").revision, 1);
+    assert.equal(store.delivery("daily/w").shown, 0);
+    const restarted = new DeliverySync(store, () => "2026-12-21T09:02:00.000Z", (body) => shown.push(body));
+    restarted.ingest(delivery("daily/w", {
+      app_id: "regenic.agent",
+      request_id: "req-1",
+      occurrence_id: "w",
+      scope: "message",
+      message_id: "m2",
+      revision: 2,
+      body: "SAY\n另一条",
+    }));
+    restarted.ingest(delivery("daily/w", {
+      app_id: "other.app",
+      request_id: "req-1",
+      occurrence_id: "w",
+      message_id: "m9",
+      revision: 4,
+      body: "SAY\n别的应用",
+    }));
+    assert.equal(store.delivery("daily/w").message_id, "m1");
+    assert.equal(store.delivery("daily/w").body, "SAY\n日报已完成");
+    restarted.ingest(delivery("daily/w", {
+      app_id: "regenic.agent",
+      destination_id: "session-a",
+      occurrence_id: "w",
+      scope: "occurrence",
+      disposition: "cancelled",
+      body: null,
+    }));
+    restarted.ingest(delivery("daily/next", {
+      app_id: "regenic.agent",
+      request_id: "req-1",
+      occurrence_id: "next",
+      scope: "message",
+      message_id: "m1",
+      body: "SAY\n下一班",
+    }));
+    restarted.project();
+    restarted.project();
+    assert.deepEqual(shown, ["下一班\n\n关于「每天调研」"]);
+    assert.equal(store.delivery("daily/w").shown, 0);
+    assert.equal(store.delivery("daily/next").shown, 1);
+  });
+
+  it("keeps a shown summary shown when its message id arrives later", async () => {
+    const { store, shown, sync } = await open();
+    store.insertBubble(bubble("session-a", "req-1"));
+    sync.ingest(delivery("daily/w", {
+      app_id: "regenic.agent",
+      request_id: "req-1",
+      occurrence_id: "w",
+      scope: "message",
+      revision: 0,
+      body: "SAY\n日报已完成",
+    }));
+    sync.project();
+    sync.ingest(delivery("daily/w", {
+      app_id: "regenic.agent",
+      request_id: "req-1",
+      occurrence_id: "w",
+      scope: "message",
+      message_id: "m1",
+      revision: 1,
+      body: "SAY\n日报已完成",
+    }));
+    sync.project();
+    assert.deepEqual(shown, ["日报已完成\n\n关于「每天调研」"]);
+    assert.equal(store.delivery("daily/w").message_id, "m1");
+    assert.equal(store.delivery("daily/w").shown, 1);
+  });
+
   it("keeps a cancellation unshown when it arrives before the report is displayed", async () => {
     const { store, shown, sync } = await open();
     store.insertBubble(bubble("session-a", "req-1"));

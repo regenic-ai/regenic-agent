@@ -407,17 +407,18 @@ export class AgentStore {
 
   updateDelivery(
     key: string,
-    patch: Partial<Pick<DeliveryRecord, "body" | "disposition" | "shown" | "revision">>,
+    patch: Partial<Pick<DeliveryRecord, "body" | "disposition" | "shown" | "revision" | "message_id">>,
   ): void {
     const current = this.delivery(key);
     if (!current) return;
     this.db.prepare(`
-      UPDATE deliveries SET body = ?, disposition = ?, shown = ?, revision = ? WHERE key = ?
+      UPDATE deliveries SET body = ?, disposition = ?, shown = ?, revision = ?, message_id = ? WHERE key = ?
     `).run(
       patch.body === undefined ? current.body : patch.body,
       patch.disposition ?? current.disposition,
       patch.shown === undefined ? current.shown : patch.shown,
       patch.revision === undefined ? current.revision ?? null : patch.revision,
+      patch.message_id === undefined ? current.message_id ?? null : patch.message_id,
       key,
     );
   }
