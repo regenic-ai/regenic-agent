@@ -542,7 +542,18 @@ export function createHttpKernel(options: {
       // Recover a committed POST whose response was lost before the local transaction.
       const existing = await call(request, origin, options.personalKey, "GET", "/v1/me/flows");
       if (!Array.isArray(existing)) throw new Error("无法读取自动化列表");
-      if (existing.some(matches)) return;
+      const sameIntent = (row: unknown) => {
+        const config = asRecord(asRecord(row).config);
+        const trigger = asRecord(config.trigger);
+        const handler = asRecord(config.handler);
+        const target = asRecord(config.report_to);
+        return config.enabled === true
+          && target.app_id === address.app_id
+          && trigger.at_minute === flow.config.trigger.at_minute
+          && trigger.timezone === flow.config.trigger.timezone
+          && handler.task === flow.config.handler.task;
+      };
+      if (existing.some(matches) || existing.some(sameIntent)) return;
       const saved = await call(request, origin, options.personalKey, "POST", "/v1/me/flows", flow);
       if (!matches(saved)) throw new Error("核心未确认报告投递地址，请检查自动化设置");
     },

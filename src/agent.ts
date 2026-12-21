@@ -1,4 +1,4 @@
-import { dailyFlow, dailyRequest } from "./daily";
+import { dailyFlow, dailyIntentKey, dailyRequest } from "./daily";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
@@ -618,7 +618,9 @@ export class PersonalAgent {
     if (daily) {
       const executor = selectExecutor(this.executors, this.store.meta("executor_id") ?? undefined);
       if (!executor || this.preferredExecutor) return;
-      const flow = dailyFlow(daily, next.id, executor.id);
+      const remembered = this.store.meta(`daily-flow:${dailyIntentKey(daily)}`);
+      const flow = remembered ? JSON.parse(remembered) as ReturnType<typeof dailyFlow> : dailyFlow(daily, next.id, executor.id);
+      if (!remembered) this.store.setMeta(`daily-flow:${dailyIntentKey(daily)}`, JSON.stringify(flow));
       let reply: string;
       try {
         const ensure = this.kernel.ensureDailyFlow;

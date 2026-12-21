@@ -33,6 +33,26 @@ describe("personal agent", () => {
     } finally { agent.close(); }
   });
 
+  it("reuses the first daily receipt when a later send follows a lost response", async () => {
+    const { agent, kernel } = await openAgent();
+    const flows = [];
+    let lost = true;
+    kernel.ensureDailyFlow = async flow => {
+      flows.push(flow);
+      if (lost) {
+        lost = false;
+        throw new Error("lost response");
+      }
+    };
+    try {
+      await agent.postMessage("每天 09:00 调研 消息可靠性", "daily-1");
+      await agent.postMessage("每天 09:00 调研 消息可靠性", "daily-2");
+      assert.equal(flows.length, 2);
+      assert.equal(flows[0].config.report_to.session_id, flows[1].config.report_to.session_id);
+      assert.ok(agent.snapshot().bubbles.some(b => b.body.startsWith("已设置每天 09:00")));
+    } finally { agent.close(); }
+  });
+
   it("recovers the existing receipt after an interrupted flow creation", async () => {
     const { dailyRequest, dailyFlow } = require("../dist/daily");
     assert.equal(dailyRequest("每天 09:00 调研项目？"), null);
@@ -48,6 +68,8 @@ describe("personal agent", () => {
     });
     await assert.rejects(kernel.ensureDailyFlow(flow), /lost response/);
     await kernel.ensureDailyFlow(flow);
+    const resent = dailyFlow(dailyRequest("每天 09:00 调研项目"), "b2", "dsh");
+    await kernel.ensureDailyFlow(resent);
     assert.equal(saved.length, 1);
   });
 

@@ -1,4 +1,8 @@
 // Only explicit user commands can create a recurring flow. Never parse model output.
+export function dailyIntentKey(input: { time: string; topic: string }) {
+  return `${input.time}\u0000${input.topic}`;
+}
+
 export function dailyRequest(body: string) {
   const match = /^每天\s*([01]?\d|2[0-3])[:：]([0-5]\d)\s*调研\s*(.+)$/u.exec(body.trim());
   if (!match || /[?？]$/u.test(body.trim()) || !match[3]?.trim()) return null;
