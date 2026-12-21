@@ -27,6 +27,10 @@ export class DeliverySync {
     if (!key || !scheduleId || !runId || !destinationId) return;
     const body = delivery.body?.trim() ?? "";
     const disposition = delivery.disposition === "notify" && !body ? "quiet" : delivery.disposition;
+    if (delivery.scope === "occurrence" && (disposition === "quiet" || disposition === "cancelled")) {
+      const hold = holdKey(delivery);
+      if (hold) this.store.setMeta(hold, disposition);
+    }
     const existing = this.store.delivery(key);
     const revision = delivery.revision ?? 0;
     if (existing) {
@@ -56,6 +60,8 @@ export class DeliverySync {
         app_id: delivery.app_id?.trim() || null,
         request_id: delivery.request_id?.trim() || null,
         message_id: delivery.message_id?.trim() || null,
+        occurrence_id: delivery.occurrence_id?.trim() || null,
+        scope: delivery.scope ?? null,
         revision,
         body: body || null,
         disposition,
@@ -77,12 +83,13 @@ export class DeliverySync {
       const visible = displayReply(body).body.trim();
       if (!visible) continue;
       if (row.app_id && row.app_id !== "regenic.agent") continue;
+      if (this.held(row)) continue;
       const target = this.resolve(row.destination_id, row.schedule_id);
       if (!target.known) continue;
       const text = cited(visible, verifiedRequest(row.request_id, target.bubble));
       this.store.transaction(() => {
         const current = this.store.delivery(row.key);
-        if (!current || current.shown || current.disposition !== "notify") return;
+        if (!current || current.shown || current.disposition !== "notify" || this.held(current)) return;
         this.store.updateDelivery(row.key, { shown: 1 });
         this.show(text, `b-del-${row.key}`);
       });
@@ -94,6 +101,13 @@ export class DeliverySync {
    * make an unknown destination deliverable. It is used as the citation only
    * when that message belongs to the destination that was just confirmed.
    */
+  private held(row: { app_id?: string | null; destination_id: string; schedule_id: string; occurrence_id?: string | null }): boolean {
+    const key = holdKey(row);
+    if (!key) return false;
+    const decision = this.store.meta(key);
+    return decision === "quiet" || decision === "cancelled";
+  }
+
   private resolve(destinationId: string, scheduleId: string): { known: boolean; bubble: BubbleRecord | null } {
     const direct = this.store.bubble(destinationId);
     if (direct) {
@@ -112,6 +126,22 @@ export class DeliverySync {
     if (!only) return { known: false, bubble: null };
     return { known: true, bubble: only };
   }
+}
+
+function holdKey(row: {
+  app_id?: string | null;
+  destination_id: string;
+  schedule_id: string;
+  occurrence_id?: string | null;
+}): string | null {
+  const occurrence = row.occurrence_id?.trim();
+  if (!occurrence) return null;
+  return `delivery-hold:${JSON.stringify([
+    row.app_id?.trim() || "",
+    row.destination_id,
+    row.schedule_id,
+    occurrence,
+  ])}`;
 }
 
 function verifiedRequest(requestId: string | null | undefined, bubble: BubbleRecord | null): string | null {

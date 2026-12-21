@@ -229,6 +229,10 @@ export interface ScheduleDelivery {
   message_id?: string;
   /** Revision of that message. An older revision does not replace a newer body. */
   revision?: number;
+  /** Trigger instance. A retry reuses it. The next trigger has another one. */
+  occurrence_id?: string;
+  /** `occurrence` quiets every unshown message of that trigger. `message` is one message. */
+  scope?: "occurrence" | "message";
   /** Visible text. Empty means this trigger has nothing new. */
   body: string | null;
   disposition: "notify" | "quiet" | "cancelled";
@@ -487,6 +491,8 @@ function readOneScheduleDelivery(row: unknown): ScheduleDelivery | null {
   const requestId = optionalIdentity(item.request_id);
   const messageId = optionalIdentity(item.message_id);
   const revision = optionalRevision(item.revision);
+  const occurrenceId = optionalIdentity(item.occurrence_id);
+  const scope = item.scope === "occurrence" || item.scope === "message" ? item.scope : null;
   return {
     key,
     schedule_id: scheduleId,
@@ -496,6 +502,8 @@ function readOneScheduleDelivery(row: unknown): ScheduleDelivery | null {
     ...(requestId ? { request_id: requestId } : {}),
     ...(messageId ? { message_id: messageId } : {}),
     ...(revision === null ? {} : { revision }),
+    ...(occurrenceId ? { occurrence_id: occurrenceId } : {}),
+    ...(scope ? { scope } : {}),
     body: typeof text === "string" ? text : null,
     disposition,
   };

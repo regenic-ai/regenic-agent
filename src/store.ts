@@ -74,6 +74,8 @@ export interface DeliveryRecord {
   request_id?: string | null;
   message_id?: string | null;
   revision?: number | null;
+  occurrence_id?: string | null;
+  scope?: "occurrence" | "message" | null;
   body: string | null;
   disposition: "notify" | "quiet" | "cancelled";
   shown: number;
@@ -168,6 +170,8 @@ export class AgentStore {
         request_id TEXT,
         message_id TEXT,
         revision INTEGER,
+        occurrence_id TEXT,
+        scope TEXT,
         body TEXT,
         disposition TEXT NOT NULL,
         shown INTEGER NOT NULL,
@@ -201,6 +205,8 @@ export class AgentStore {
     this.ensureColumn("deliveries", "request_id", "ALTER TABLE deliveries ADD COLUMN request_id TEXT");
     this.ensureColumn("deliveries", "message_id", "ALTER TABLE deliveries ADD COLUMN message_id TEXT");
     this.ensureColumn("deliveries", "revision", "ALTER TABLE deliveries ADD COLUMN revision INTEGER");
+    this.ensureColumn("deliveries", "occurrence_id", "ALTER TABLE deliveries ADD COLUMN occurrence_id TEXT");
+    this.ensureColumn("deliveries", "scope", "ALTER TABLE deliveries ADD COLUMN scope TEXT");
   }
 
   transaction(work: () => void): void {
@@ -420,11 +426,12 @@ export class AgentStore {
     this.db.prepare(`
       INSERT INTO deliveries (
         key, schedule_id, run_id, destination_id, app_id, request_id, message_id, revision,
-        body, disposition, shown, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        occurrence_id, scope, body, disposition, shown, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       row.key, row.schedule_id, row.run_id, row.destination_id,
       row.app_id ?? null, row.request_id ?? null, row.message_id ?? null, row.revision ?? null,
+      row.occurrence_id ?? null, row.scope ?? null,
       row.body, row.disposition, row.shown, row.created_at,
     );
   }
