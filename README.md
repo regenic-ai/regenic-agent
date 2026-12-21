@@ -10,6 +10,8 @@ Regenic Agent keeps conversations, tasks, question cards, and memory in its appl
 
 The app is installed as `@regenic-ai/regenic-agent`. Its legacy extension ID, `regenic.agent`, is retained for the data directory. The desktop host starts the app using `regenic-extension.json`.
 
+[Architecture and message flow](docs/ARCHITECTURE.md) · [简体中文](docs/ARCHITECTURE.zh-CN.md)
+
 ## Getting started
 
 Requirements: Node.js 22.14 or later and a working Regenic installation. See [Regenic setup](https://github.com/regenic-ai/regenic/blob/main/docs/en/SETUP_AND_CLI.md) for the host.

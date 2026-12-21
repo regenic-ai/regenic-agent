@@ -10,6 +10,8 @@ Regenic Agent 在应用数据目录中保存对话、任务、问题卡和记忆
 
 应用以 `@regenic-ai/regenic-agent` 安装。旧扩展 ID `regenic.agent` 仍用于数据目录；桌面端通过 `regenic-extension.json` 启动应用。
 
+[架构与消息流转](docs/ARCHITECTURE.zh-CN.md) · [English](docs/ARCHITECTURE.md)
+
 ## 开始使用
 
 需要 Node.js 22.14 或更高版本，以及可用的 Regenic 环境。宿主安装请参阅 [Regenic 安装文档](https://github.com/regenic-ai/regenic/blob/main/docs/zh/SETUP_AND_CLI.md)。

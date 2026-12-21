@@ -1,0 +1,104 @@
+name: Kernel recovery
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-recovery-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  recovery:
+    name: Connector, kernel, and assistant
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: regenic-ai/regenic
+          ref: f8cb4d8d6ef33819eef48f28ea660171581d20bb
+          path: regenic
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: regenic-ai/dsh-connector
+          ref: 3472c46e661e7faaad13e353e930293e3bbb6bcb
+          path: dsh-connector
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.14.0"
+          cache: pnpm
+          cache-dependency-path: regenic/pnpm-lock.yaml
+      - name: Build the kernel packages the connector compiles against
+        working-directory: regenic
+        run: pnpm install --frozen-lockfile && pnpm --filter @regenic/connector-contract... build
+      - name: Build the connector under test
+        working-directory: dsh-connector
+        env:
+          REGENIC_ROOT: ${{ github.workspace }}/regenic
+        run: |
+          node --input-type=module -e '
+            import { readFileSync, writeFileSync } from "node:fs";
+            const contractPath = "../regenic/packages/connector-contract/package.json";
+            const contract = JSON.parse(readFileSync(contractPath, "utf8"));
+            const host = contract.dependencies?.["@regenic/plugin-host"];
+            if (typeof host === "string" && host.startsWith("workspace:")) {
+              contract.dependencies["@regenic/plugin-host"] = "file:../plugin-host";
+              writeFileSync(contractPath, JSON.stringify(contract, null, 2) + "\n");
+            }
+            const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+            pkg.dependencies ??= {};
+            pkg.dependencies["@regenic/connector-contract"] = "file:../regenic/packages/connector-contract";
+            pkg.dependencies["@regenic/plugin-host"] = "file:../regenic/packages/plugin-host";
+            pkg.pnpm ??= {};
+            pkg.pnpm.overrides ??= {};
+            pkg.pnpm.overrides["@regenic/connector-contract"] = "file:../regenic/packages/connector-contract";
+            pkg.pnpm.overrides["@regenic/plugin-host"] = "file:../regenic/packages/plugin-host";
+            writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+          '
+          pnpm install
+          pnpm build
+      - name: Build the kernel against that connector
+        working-directory: regenic
+        run: |
+          sed -i '/^overrides:/a\  "@regenicapi/dsh-connector": "link:../dsh-connector"' pnpm-workspace.yaml
+          pnpm install --no-frozen-lockfile
+          pnpm --filter @regenic/api... build
+      - name: Print the resolved revisions
+        run: |
+          echo "core $(git -C regenic rev-parse HEAD)"
+          echo "connector $(git -C dsh-connector rev-parse HEAD)"
+          node --input-type=module -e '
+            import { createRequire } from "node:module";
+            import { realpathSync } from "node:fs";
+            const expected = realpathSync("dsh-connector/dist/index.js");
+            for (const consumer of ["apps/api", "packages/connector-host"]) {
+              const require = createRequire(process.cwd() + "/regenic/" + consumer + "/package.json");
+              const entry = realpathSync(require.resolve("@regenicapi/dsh-connector"));
+              console.log(consumer, entry);
+              if (entry !== expected) throw new Error("Unexpected DSH connector entry " + entry);
+            }
+          '
+      - name: Install the assistant
+        run: npm install
+      - name: Run the cross-repository recovery test
+        run: |
+          npx tsc -p tsconfig.json
+          node --experimental-sqlite --test --test-concurrency=1 --test-timeout=120000 --test-name-pattern "projects sealed replies|keeps two cited|keeps the same request id|keeps each shared request|reads a result appended after quiet|parses a protocol reply|keeps NOTE in the record|revises a cited message|replaces every paragraph|keeps fenced protocol|reads late results through the http|keeps a late answer when the event stream|continues past a full item page|hides a cited message|keeps a task result with its request|does not run a nested fence|bounds sealed item reads|scheduled delivery|setup reply as a delivered|stays quiet when a scheduled|cancelled schedule without|indented code|late background answer|sealed cursor once|mixed indent|unresolved delivery|late quiet|cancelled delivery|shared thread|after quiet when|older round|known schedule|schedule page|restarted feed|malformed schedule" test/agent.test.cjs
+          node --experimental-sqlite --test --test-concurrency=1 --test-timeout=120000 test/protocol.test.cjs test/task-state.test.cjs test/delivery-state.test.cjs
+          node --experimental-sqlite --test --test-concurrency=1 --test-timeout=120000 test/kernel-recovery.integration.cjs
+        env:
+          REGENIC_REPO: ${{ github.workspace }}/regenic
+          CI: "true"
