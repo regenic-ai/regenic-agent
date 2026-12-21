@@ -103,7 +103,9 @@ export class DeliverySync {
       if (row.shown || row.disposition !== "notify") continue;
       const body = row.body?.trim() ?? "";
       if (!body) continue;
-      const visible = displayReply(body).body.trim();
+      // Unattended flows use REPLY as a standalone header. Routing and
+      // disposition come exclusively from the delivery record.
+      const visible = displayReply(body.replace(/^REPLY[ \t]*\r?\n/, "")).body.trim();
       if (!visible) continue;
       if (row.app_id && row.app_id !== "regenic.agent") continue;
       if (this.held(row)) continue;

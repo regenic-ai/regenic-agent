@@ -239,6 +239,7 @@ export interface ScheduleDelivery {
 }
 
 export interface KernelPort {
+  ensureDailyFlow?(flow: ReturnType<typeof import("./daily").dailyFlow>): Promise<void>;
   listExecutors(): Promise<ExecutorChoice[]>;
   /** Recent conversation titles. Empty when the directory cannot be read. */
   listRecentThreads(): Promise<Array<{ title: string }>>;
@@ -530,6 +531,21 @@ export function createHttpKernel(options: {
   const moves = watchItemMoves(origin, options.personalKey);
   let schedules: "unknown" | "present" | "unsupported" = "unknown";
   return {
+    ensureDailyFlow: async (flow) => {
+      const address = flow.config.report_to;
+      const matches = (row: unknown) => {
+        const config = asRecord(asRecord(row).config);
+        const target = asRecord(config.report_to);
+        return target.app_id === address.app_id && target.session_id === address.session_id
+          && target.request_id === address.request_id && config.enabled === true;
+      };
+      // Recover a committed POST whose response was lost before the local transaction.
+      const existing = await call(request, origin, options.personalKey, "GET", "/v1/me/flows");
+      if (!Array.isArray(existing)) throw new Error("无法读取自动化列表");
+      if (existing.some(matches)) return;
+      const saved = await call(request, origin, options.personalKey, "POST", "/v1/me/flows", flow);
+      if (!matches(saved)) throw new Error("核心未确认报告投递地址，请检查自动化设置");
+    },
     listExecutors: async () => {
       const body = await call(request, origin, options.personalKey, "GET", "/v1/me/executors");
       const rows = Array.isArray(body) ? body : [];

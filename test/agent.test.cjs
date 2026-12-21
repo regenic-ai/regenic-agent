@@ -14,6 +14,43 @@ const { validateAnswers } = require("../dist/questions");
 const { startAgentServer } = require("../dist/server");
 
 describe("personal agent", () => {
+  it("creates one local-time research flow addressed to the original message", async () => {
+    const { agent, kernel } = await openAgent();
+    const flows = [];
+    kernel.ensureDailyFlow = async flow => { flows.push(flow); };
+    try {
+      await agent.postMessage("每天 09:00 调研 消息可靠性", "daily");
+      await agent.postMessage("每天 09:00 调研 消息可靠性", "daily");
+      const user = agent.snapshot().bubbles.find(b => b.client_id === "daily");
+      assert.equal(kernel.starts.length, 0);
+      assert.equal(flows.length, 1);
+      const { trigger, report_to, handler } = flows[0].config;
+      assert.equal(trigger.at_minute, 540);
+      assert.equal(trigger.timezone, Intl.DateTimeFormat().resolvedOptions().timeZone);
+      assert.equal(handler.executor_type, "inst-a");
+      assert.deepEqual(report_to, { app_id: "regenic.agent", session_id: user.id, request_id: user.id });
+      assert.ok(agent.snapshot().bubbles.some(b => b.body.startsWith("已设置每天 09:00")));
+    } finally { agent.close(); }
+  });
+
+  it("recovers the existing receipt after an interrupted flow creation", async () => {
+    const { dailyRequest, dailyFlow } = require("../dist/daily");
+    assert.equal(dailyRequest("每天 09:00 调研项目？"), null);
+    assert.equal(dailyRequest("每天 25:00 调研项目"), null);
+    const flow = dailyFlow(dailyRequest("每天 09:00 调研项目"), "b1", "dsh");
+    const saved = [];
+    const kernel = createHttpKernel({ origin: "http://localhost", personalKey: "test",
+      fetch: async (_, init) => {
+        if (init.method === "GET") return Response.json(saved);
+        saved.push(JSON.parse(init.body));
+        throw new Error("lost response");
+      },
+    });
+    await assert.rejects(kernel.ensureDailyFlow(flow), /lost response/);
+    await kernel.ensureDailyFlow(flow);
+    assert.equal(saved.length, 1);
+  });
+
   it("chooses an executor by capability, not by its label", () => {
     const chosen = selectExecutor([
       { id: "inst-dsh", label: "DSH", interactive: false, steer: false, cancel: false, prompts: true },

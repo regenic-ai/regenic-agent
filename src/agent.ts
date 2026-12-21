@@ -1,3 +1,4 @@
+import { dailyFlow, dailyRequest } from "./daily";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
@@ -613,6 +614,26 @@ export class PersonalAgent {
     if (next.note === SEQUENCE_WAIT_NOTE) this.store.updateBubble(next.id, { note: null });
     const savedChain = next.start_request ? parseStartRequest(next.start_request)?.chainId : null;
     if (this.chainPending(savedChain ?? this.store.meta("front_chain"))) return;
+    const daily = !next.start_request && dailyRequest(next.body);
+    if (daily) {
+      const executor = selectExecutor(this.executors, this.store.meta("executor_id") ?? undefined);
+      if (!executor || this.preferredExecutor) return;
+      const flow = dailyFlow(daily, next.id, executor.id);
+      let reply: string;
+      try {
+        const ensure = this.kernel.ensureDailyFlow;
+        if (!ensure) throw new Error("核心不支持定时调研");
+        await this.step(() => ensure(flow));
+        reply = `已设置每天 ${daily.time}（${flow.config.trigger.timezone}）调研，报告会发回这里。可在自动化中管理。`;
+      } catch (error) {
+        reply = "未能确认定时调研，请先检查自动化列表。" + (error instanceof Error ? error.message : "");
+      }
+      this.store.transaction(() => {
+        this.store.setTurn(next.id, "done");
+        this.system("text", reply, null, "daily-" + next.id);
+      });
+      return;
+    }
     const request = this.frontStart(next);
     if (!request) return;
     try {
@@ -752,7 +773,7 @@ export class PersonalAgent {
       const current = this.store.runs().find((run) => run.run_id === active.run_id);
       if (!current || TERMINAL.has(current.status)) return;
       const next = this.store.nextPending();
-      if (!next || (next.steer_run_id === current.run_id && next.note === NEXT_TURN_NOTE)) return;
+      if (!next || dailyRequest(next.body) || (next.steer_run_id === current.run_id && next.note === NEXT_TURN_NOTE)) return;
       const requestId = next.client_request_id ?? `steer-${next.id}`;
       this.store.updateBubble(next.id, {
         client_request_id: requestId,

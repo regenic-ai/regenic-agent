@@ -76,6 +76,15 @@ describe("schedule delivery identity", () => {
     assert.equal(page.deliveries[2].request_id, undefined);
   });
 
+  it("displays the unattended reply without its header or private notes", async () => {
+    const { store, shown, sync } = await open();
+    store.insertBubble(bubble("session-a", "req-1"));
+    sync.ingest(delivery("report", { body: "REPLY\n今日调研\nNOTE\n内部记录", request_id: "req-1" }));
+    sync.project();
+    sync.project();
+    assert.deepEqual(shown, ["今日调研\n\n关于「每天调研」"]);
+  });
+
   it("shows one session to its own app, and cites only the request that matches", async () => {
     const { store, shown, sync } = await open();
     store.insertBubble(bubble("session-a", "req-1"));
