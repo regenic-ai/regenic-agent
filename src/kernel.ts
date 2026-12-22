@@ -1,6 +1,7 @@
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import type { ExecutorChoice } from "./capabilities";
+import { describeSchedule } from "./daily";
 
 /**
  * The only module that knows the kernel's HTTP paths.
@@ -239,6 +240,21 @@ export interface ScheduleDelivery {
 }
 
 export interface KernelPort {
+  /**
+   * Confirm this exact delivery address, or report a similar task without posting.
+   * `create` posts even when a similar task already exists.
+   */
+  ensureDailyFlow?(
+    flow: ReturnType<typeof import("./daily").dailyFlow>,
+    options?: { create?: boolean },
+  ): Promise<DailyFlowResult | void>;
+  /** Point an existing task at this address after the user asks. The schedule is the saved trigger. */
+  retargetDailyFlow?(
+    id: string,
+    flow: ReturnType<typeof import("./daily").dailyFlow>,
+  ): Promise<{ schedule: string } | void>;
+  /** Run one new execution. The report target is the one this execution froze. */
+  tryDailyFlow?(id: string, input?: { command_id?: string }): Promise<DailyTryResult | void>;
   listExecutors(): Promise<ExecutorChoice[]>;
   /** Recent conversation titles. Empty when the directory cannot be read. */
   listRecentThreads(): Promise<Array<{ title: string }>>;
@@ -520,6 +536,17 @@ function optionalIdentity(value: unknown): string | null {
   return trimmed || null;
 }
 
+export type DailyFlowResult =
+  | { outcome: "confirmed"; id?: string; schedule?: string }
+  | { outcome: "similar"; id: string; schedule?: string }
+  | { outcome: "period"; id: string; schedule: string };
+
+export interface DailyTryResult {
+  run_id?: string;
+  work_item_id?: string;
+  report_to: { app_id: string; session_id: string; request_id?: string } | null;
+}
+
 export function createHttpKernel(options: {
   origin: string;
   personalKey: string;
@@ -530,6 +557,57 @@ export function createHttpKernel(options: {
   const moves = watchItemMoves(origin, options.personalKey);
   let schedules: "unknown" | "present" | "unsupported" = "unknown";
   return {
+    ensureDailyFlow: async (flow, choice) => {
+      const existing = await call(request, origin, options.personalKey, "GET", "/v1/me/flows");
+      if (!Array.isArray(existing)) throw new Error("无法读取自动化列表");
+      const exact = existing.find(row => sameDailyReceipt(row, flow));
+      if (exact) return { outcome: "confirmed", id: flowRowId(exact), schedule: scheduleOf(exact) };
+      if (existing.some(row => sameDailyAddress(row, flow))) {
+        throw new Error("定时任务已变化，请检查自动化设置");
+      }
+      const similar = choice?.create ? undefined : existing.find(row => similarDailyTask(row, flow));
+      if (similar) return { outcome: "similar", id: flowRowId(similar), schedule: scheduleOf(similar) };
+      const period = choice?.create ? undefined : existing.find(row => differentDailyPeriod(row, flow));
+      if (period) return { outcome: "period", id: flowRowId(period), schedule: scheduleOf(period) };
+      const saved = await call(request, origin, options.personalKey, "POST", "/v1/me/flows", flow);
+      if (!sameDailyReceipt(saved, flow)) throw new Error("核心未确认报告投递地址，请检查自动化设置");
+      return { outcome: "confirmed", id: flowRowId(saved), schedule: scheduleOf(saved) };
+    },
+    retargetDailyFlow: async (id, flow) => {
+      if (!id) throw new Error("原来的定时任务没有编号，没有改投");
+      const existing = await call(request, origin, options.personalKey, "GET", "/v1/me/flows");
+      if (!Array.isArray(existing)) throw new Error("无法读取自动化列表");
+      const current = existing.find(row => flowRowId(row) === id);
+      if (!current || !similarDailyTask(current, flow) || !sameDailyShape(current, flow, true)) {
+        throw new Error("原来的定时任务已变化，没有改投");
+      }
+      const config = asRecord(asRecord(current).config);
+      const saved = await call(request, origin, options.personalKey, "POST", `/v1/me/flows/${encodeURIComponent(id)}`, {
+        name: stringField(asRecord(current).name) || flow.name,
+        config: { ...config, report_to: flow.config.report_to },
+      });
+      if (!sameDailyAddress(saved, flow) || !sameDailyShape(saved, flow, true)) {
+        throw new Error("核心未确认改投后的地址");
+      }
+      return { schedule: scheduleOf(saved) };
+    },
+    tryDailyFlow: async (id, input) => {
+      if (!id) throw new Error("定时任务没有编号");
+      const body = asRecord(await call(request, origin, options.personalKey, "POST", `/v1/me/flows/${encodeURIComponent(id)}/try`, {
+        ...(input?.command_id ? { command_id: input.command_id } : {}),
+      }));
+      const report = asRecord(body.report_to);
+      const appId = stringField(report.app_id);
+      const sessionId = stringField(report.session_id);
+      const requestId = stringField(report.request_id);
+      return {
+        ...(stringField(asRecord(body.run).id) ? { run_id: stringField(asRecord(body.run).id) } : {}),
+        ...(stringField(asRecord(body.work_item).id) ? { work_item_id: stringField(asRecord(body.work_item).id) } : {}),
+        report_to: appId && sessionId
+          ? { app_id: appId, session_id: sessionId, ...(requestId ? { request_id: requestId } : {}) }
+          : null,
+      };
+    },
     listExecutors: async () => {
       const body = await call(request, origin, options.personalKey, "GET", "/v1/me/executors");
       const rows = Array.isArray(body) ? body : [];
@@ -1038,4 +1116,71 @@ function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
     : {};
+}
+
+function flowRowId(row: unknown): string {
+  return stringField(asRecord(row).id);
+}
+
+function sameDailyAddress(row: unknown, flow: { config: { report_to: { app_id: string; session_id: string; request_id: string } } }): boolean {
+  const target = asRecord(asRecord(asRecord(row).config).report_to);
+  const address = flow.config.report_to;
+  return target.app_id === address.app_id
+    && target.session_id === address.session_id
+    && target.request_id === address.request_id;
+}
+
+function integerList(value: unknown): number[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is number => typeof item === "number" && Number.isInteger(item))
+    .sort((left, right) => left - right);
+}
+
+function sameDailyShape(
+  row: unknown,
+  flow: ReturnType<typeof import("./daily").dailyFlow>,
+  executor: boolean,
+): boolean {
+  const config = asRecord(asRecord(row).config);
+  const trigger = asRecord(config.trigger);
+  const handler = asRecord(config.handler);
+  const wanted = flow.config.trigger as typeof flow.config.trigger & { weekdays?: unknown; monthdays?: unknown };
+  return config.enabled === true
+    && asRecord(config.report_to).app_id === flow.config.report_to.app_id
+    && trigger.kind === wanted.kind
+    && trigger.interval_ms === wanted.interval_ms
+    && trigger.at_minute === wanted.at_minute
+    && trigger.timezone === wanted.timezone
+    && integerList(trigger.weekdays).join(",") === integerList(wanted.weekdays).join(",")
+    && integerList(trigger.monthdays).join(",") === integerList(wanted.monthdays).join(",")
+    && handler.task === flow.config.handler.task
+    && (!executor || handler.executor_type === flow.config.handler.executor_type);
+}
+
+function sameClockTask(row: unknown, flow: ReturnType<typeof import("./daily").dailyFlow>): boolean {
+  const config = asRecord(asRecord(row).config);
+  const trigger = asRecord(config.trigger);
+  const handler = asRecord(config.handler);
+  return config.enabled === true
+    && asRecord(config.report_to).app_id === flow.config.report_to.app_id
+    && trigger.at_minute === flow.config.trigger.at_minute
+    && trigger.timezone === flow.config.trigger.timezone
+    && handler.task === flow.config.handler.task;
+}
+
+function differentDailyPeriod(row: unknown, flow: ReturnType<typeof import("./daily").dailyFlow>): boolean {
+  return !sameDailyAddress(row, flow) && sameClockTask(row, flow) && !sameDailyShape(row, flow, false);
+}
+
+function scheduleOf(row: unknown): string {
+  return describeSchedule(asRecord(asRecord(asRecord(row).config).trigger));
+}
+
+function sameDailyReceipt(row: unknown, flow: ReturnType<typeof import("./daily").dailyFlow>): boolean {
+  return sameDailyAddress(row, flow) && sameDailyShape(row, flow, true);
+}
+
+/** Same clock, topic and app, addressed somewhere else. A paused or deleted row does not match. */
+function similarDailyTask(row: unknown, flow: ReturnType<typeof import("./daily").dailyFlow>): boolean {
+  return !sameDailyAddress(row, flow) && sameDailyShape(row, flow, false);
 }

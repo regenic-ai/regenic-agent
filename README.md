@@ -33,6 +33,12 @@ pnpm --filter @regenic/local-cli exec regenic-local plugins install --dir /path/
 
 Add `--link` to link the directory instead of copying it. Build the app before installing; the host starts `dist/main.js`.
 
+## Daily research
+
+Select an executor and send `每天 09:00 调研 Regenic 最近的改进` as a single message. This command schedules daily research on recent Regenic changes. Replace the 24-hour time and topic as needed. The confirmation shows the host's local time zone. Pause or remove the schedule in Automations.
+
+The core and executor must be available to run the task. If the assistant is closed, the core keeps the report. On restart with the same data directory, the assistant retrieves the report and quotes the original request.
+
 ## Development
 
 ```bash

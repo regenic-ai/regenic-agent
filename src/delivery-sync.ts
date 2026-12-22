@@ -1,3 +1,4 @@
+import { dailyTitleKey } from "./daily";
 import type { ScheduleDelivery } from "./kernel";
 import { displayReply } from "./protocol";
 import type { AgentStore, BubbleRecord } from "./store";
@@ -103,13 +104,16 @@ export class DeliverySync {
       if (row.shown || row.disposition !== "notify") continue;
       const body = row.body?.trim() ?? "";
       if (!body) continue;
-      const visible = displayReply(body).body.trim();
+      // Unattended flows use REPLY as a standalone header. Routing and
+      // disposition come exclusively from the delivery record.
+      const visible = displayReply(body.replace(/^REPLY[ \t]*\r?\n/, "")).body.trim();
       if (!visible) continue;
       if (row.app_id && row.app_id !== "regenic.agent") continue;
       if (this.held(row)) continue;
       const target = this.resolve(row.destination_id, row.schedule_id);
       if (!target.known) continue;
-      const text = cited(visible, verifiedRequest(row.request_id, target.bubble));
+      const title = this.store.meta(dailyTitleKey(row.schedule_id))?.trim() || "";
+      const text = cited(visible, title || verifiedRequest(row.request_id, target.bubble));
       this.store.transaction(() => {
         const current = this.store.delivery(row.key);
         if (!current || current.shown || current.disposition !== "notify" || this.held(current)) return;

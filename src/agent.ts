@@ -1,10 +1,11 @@
+import { dailyFlow, dailyOperationKey, dailyRequest, dailyTitleKey, describeSchedule, type DailyOperation } from "./daily";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
 import { openItemCursors, runsToRead, type ItemCursor } from "./conversation-sync";
 import { DELIVERY_READ_LIMIT, DeliverySync } from "./delivery-sync";
 import { deliveryFeedAction, nextDeliveryDelay } from "./delivery-state";
-import { KernelRequestError, sourceClaim, sourceOutputUnresolved, sourceRequestId, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput } from "./kernel";
+import { KernelRequestError, sourceClaim, sourceOutputUnresolved, sourceRequestId, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type DailyFlowResult, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput } from "./kernel";
 import type { EntryProjection } from "./projection";
 import { MessageProjector, collectResults } from "./message-projector";
 import { nextTaskFace } from "./task-state";
@@ -600,6 +601,186 @@ export class PersonalAgent {
     this.store.setMeta("executor_id", chosen.id);
   }
 
+  private dailyOperationFor(
+    daily: NonNullable<ReturnType<typeof dailyRequest>>,
+    bubbleId: string,
+    executorId: string,
+  ): DailyOperation {
+    const key = dailyOperationKey(daily);
+    const raw = this.store.meta(key);
+    if (raw) {
+      try {
+        const saved = JSON.parse(raw) as DailyOperation;
+        if (saved.status === "pending" && saved.executorId === executorId && saved.flow) return saved;
+      } catch {
+        // Replace a record this process cannot read.
+      }
+    }
+    const created: DailyOperation = {
+      id: bubbleId,
+      time: daily.time,
+      topic: daily.topic,
+      executorId,
+      flow: dailyFlow(daily, bubbleId, executorId),
+      status: "pending",
+    };
+    this.store.setMeta(key, JSON.stringify(created));
+    return created;
+  }
+
+  private async finishDailyOperation(
+    operation: DailyOperation,
+    result: DailyFlowResult | void,
+  ): Promise<string> {
+    const zone = operation.flow.config.trigger.timezone;
+    if (result && result.outcome === "period") {
+      this.store.setMeta("daily-choice", JSON.stringify({
+        time: operation.time,
+        topic: operation.topic,
+        executorId: operation.executorId,
+        similarId: result.id,
+        kind: "period",
+        schedule: result.schedule,
+      }));
+      return `已有${result.schedule}（${zone}）的调研，这和每天 ${operation.time} 不是同一周期，没有改成每天。回复「保留原任务」或「另建一条」。`;
+    }
+    if (result && result.outcome === "similar") {
+      this.store.setMeta("daily-choice", JSON.stringify({
+        time: operation.time,
+        topic: operation.topic,
+        executorId: operation.executorId,
+        similarId: result.id,
+        kind: "similar",
+        schedule: result.schedule ?? `每天 ${operation.time}`,
+      }));
+      return `已有${result.schedule ?? `每天 ${operation.time}`}（${zone}）的调研，报告仍发回原来的会话。回复「保留原任务」「改投到这里」或「另建一条」。`;
+    }
+    const confirmed: DailyOperation = {
+      ...operation,
+      status: "confirmed",
+      ...(result && result.outcome === "confirmed" && result.id ? { flowId: result.id } : {}),
+    };
+    this.store.setMeta(dailyOperationKey(operation), JSON.stringify(confirmed));
+    this.store.setMeta("daily-choice", "");
+    if (confirmed.flowId) this.rememberDailyTitle(confirmed.flowId, operation);
+    const schedule = result && result.outcome === "confirmed" && result.schedule
+      ? result.schedule
+      : `每天 ${operation.time}`;
+    return `已设置${schedule}（${zone}）调研，配置已保存。可在自动化中管理。`;
+  }
+
+  private rememberDaily(operation: DailyOperation, flowId?: string): void {
+    const savedId = flowId ?? operation.flowId;
+    this.store.setMeta(dailyOperationKey(operation), JSON.stringify({
+      ...operation,
+      status: "confirmed",
+      ...(savedId ? { flowId: savedId } : {}),
+    }));
+    this.store.setMeta("daily-choice", "");
+    this.rememberDailyTitle(savedId, operation);
+  }
+
+  private rememberDailyTitle(flowId: string | undefined, operation: DailyOperation): void {
+    const title = operation.flow?.name?.trim();
+    if (!flowId || !title) return;
+    this.store.setMeta(dailyTitleKey(flowId), title);
+  }
+
+  private dailyCommandId(flowId: string, bubbleId: string): string {
+    return `daily-try:${flowId}:${bubbleId}`.replace(/[^\x21-\x7e]/g, "").slice(0, 128);
+  }
+
+  private async triggerDaily(
+    id: string | undefined,
+    commandId: string,
+    expected: { app_id: string; session_id: string; request_id?: string },
+  ): Promise<string> {
+    if (!id || !this.kernel.tryDailyFlow) return "";
+    try {
+      const result = await this.step(() => this.kernel.tryDailyFlow!(id, { command_id: commandId }));
+      const report = result?.report_to;
+      if (!report) return "";
+      const here = report.app_id === expected.app_id
+        && report.session_id === expected.session_id
+        && (!expected.request_id || report.request_id === expected.request_id);
+      return here ? " 这次执行的报告会发往这里。" : " 这次执行没有发往这里。";
+    } catch (error) {
+      return " 这次没有触发成功。" + (error instanceof Error ? error.message : "");
+    }
+  }
+
+  /** A similar task is a question, not a receipt. Only these three replies change it. */
+  private async consumeDailyChoice(bubble: { id: string; body: string }): Promise<boolean> {
+    const raw = this.store.meta("daily-choice");
+    if (!raw) return false;
+    const phrase = bubble.body.trim();
+    if (phrase !== "保留原任务" && phrase !== "改投到这里" && phrase !== "另建一条") return false;
+    let choice: { time: string; topic: string; executorId: string; similarId: string; kind?: string; schedule?: string };
+    try {
+      choice = JSON.parse(raw) as typeof choice;
+    } catch {
+      return false;
+    }
+    const daily = dailyRequest(`每天 ${choice.time} 调研 ${choice.topic}`);
+    const executor = selectExecutor(this.executors, this.store.meta("executor_id") ?? undefined);
+    if (!daily || !executor) return false;
+    let reply: string;
+    try {
+      if (phrase === "保留原任务") {
+        this.store.setMeta("daily-choice", "");
+        reply = "原来的定时调研保持不变，报告仍发回原来的会话。";
+      } else if (phrase === "改投到这里" && choice.kind === "period") {
+        reply = `这个任务是${choice.schedule ?? "另一个周期"}，和每天 ${choice.time} 不是同一周期，没有改投。`;
+      } else if (phrase === "改投到这里") {
+        const retarget = this.kernel.retargetDailyFlow;
+        if (!retarget) throw new Error("核心不支持改投");
+        const flow = dailyFlow(daily, bubble.id, executor.id);
+        const saved = await this.step(() => retarget(choice.similarId, flow));
+        const schedule = saved?.schedule || choice.schedule || describeSchedule(flow.config.trigger);
+        const note = await this.triggerDaily(
+          choice.similarId,
+          this.dailyCommandId(choice.similarId, bubble.id),
+          flow.config.report_to,
+        );
+        this.rememberDaily({
+          id: bubble.id, time: daily.time, topic: daily.topic, executorId: executor.id,
+          flow, status: "confirmed", flowId: choice.similarId,
+        });
+        reply = `配置已保存。${schedule} 的任务已改投到这里。${note}`;
+      } else {
+        const ensure = this.kernel.ensureDailyFlow;
+        if (!ensure) throw new Error("核心不支持定时调研");
+        const pending = this.store.meta(dailyOperationKey(daily));
+        let operation: DailyOperation | undefined;
+        if (pending) {
+          try {
+            const saved = JSON.parse(pending) as DailyOperation;
+            if (saved.executorId === executor.id && saved.flow) operation = saved;
+          } catch {
+            operation = undefined;
+          }
+        }
+        const flow = operation?.flow ?? dailyFlow(daily, bubble.id, executor.id);
+        const result = await this.step(() => ensure(flow, { create: true }));
+        if (!result || result.outcome !== "confirmed" || !result.id) throw new Error("核心没有确认新建的任务");
+        const schedule = result.schedule || describeSchedule(flow.config.trigger);
+        const note = await this.triggerDaily(result.id, this.dailyCommandId(result.id, bubble.id), flow.config.report_to);
+        this.rememberDaily({
+          id: operation?.id ?? bubble.id, time: daily.time, topic: daily.topic,
+          executorId: executor.id, flow, status: "confirmed", flowId: result.id,
+        }, result.id);
+        reply = `配置已保存。已另建${schedule}（${flow.config.trigger.timezone}）调研。${note}`;
+      }
+    } catch (error) {
+      reply = "没有改动定时调研。" + (error instanceof Error ? error.message : "") + " 请重新发送每天的调研指令。";
+    }
+    this.store.transaction(() => {
+      this.store.setTurn(bubble.id, "done");
+      this.system("text", reply, null, "daily-choice-" + bubble.id);
+    });
+    return true;
+  }
+
   private async pump(): Promise<void> {
     this.noteSequenceWait();
     const active = this.store.runs().find((run) =>
@@ -613,6 +794,28 @@ export class PersonalAgent {
     if (next.note === SEQUENCE_WAIT_NOTE) this.store.updateBubble(next.id, { note: null });
     const savedChain = next.start_request ? parseStartRequest(next.start_request)?.chainId : null;
     if (this.chainPending(savedChain ?? this.store.meta("front_chain"))) return;
+    if (!next.start_request && await this.consumeDailyChoice(next)) return;
+    const daily = !next.start_request && dailyRequest(next.body);
+    if (daily) {
+      const executor = selectExecutor(this.executors, this.store.meta("executor_id") ?? undefined);
+      if (!executor || this.preferredExecutor) return;
+      const operation = this.dailyOperationFor(daily, next.id, executor.id);
+      const flow = operation.flow;
+      let reply: string;
+      try {
+        const ensure = this.kernel.ensureDailyFlow;
+        if (!ensure) throw new Error("核心不支持定时调研");
+        const result = await this.step(() => ensure(flow));
+        reply = await this.finishDailyOperation(operation, result);
+      } catch (error) {
+        reply = "未能确认定时调研，请先检查自动化列表。" + (error instanceof Error ? error.message : "");
+      }
+      this.store.transaction(() => {
+        this.store.setTurn(next.id, "done");
+        this.system("text", reply, null, "daily-" + next.id);
+      });
+      return;
+    }
     const request = this.frontStart(next);
     if (!request) return;
     try {
@@ -752,7 +955,7 @@ export class PersonalAgent {
       const current = this.store.runs().find((run) => run.run_id === active.run_id);
       if (!current || TERMINAL.has(current.status)) return;
       const next = this.store.nextPending();
-      if (!next || (next.steer_run_id === current.run_id && next.note === NEXT_TURN_NOTE)) return;
+      if (!next || dailyRequest(next.body) || (next.steer_run_id === current.run_id && next.note === NEXT_TURN_NOTE)) return;
       const requestId = next.client_request_id ?? `steer-${next.id}`;
       this.store.updateBubble(next.id, {
         client_request_id: requestId,

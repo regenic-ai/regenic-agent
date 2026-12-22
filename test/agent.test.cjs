@@ -14,6 +14,373 @@ const { validateAnswers } = require("../dist/questions");
 const { startAgentServer } = require("../dist/server");
 
 describe("personal agent", () => {
+  it("creates one local-time research flow addressed to the original message", async () => {
+    const { agent, kernel } = await openAgent();
+    const flows = [];
+    kernel.ensureDailyFlow = async flow => { flows.push(flow); };
+    try {
+      await agent.postMessage("每天 09:00 调研 消息可靠性", "daily");
+      await agent.postMessage("每天 09:00 调研 消息可靠性", "daily");
+      const user = agent.snapshot().bubbles.find(b => b.client_id === "daily");
+      assert.equal(kernel.starts.length, 0);
+      assert.equal(flows.length, 1);
+      const { trigger, report_to, handler } = flows[0].config;
+      assert.equal(trigger.at_minute, 540);
+      assert.equal(trigger.timezone, Intl.DateTimeFormat().resolvedOptions().timeZone);
+      assert.equal(handler.executor_type, "inst-a");
+      assert.deepEqual(report_to, { app_id: "regenic.agent", session_id: user.id, request_id: user.id });
+      assert.ok(agent.snapshot().bubbles.some(b => b.body.startsWith("已设置每天 09:00")));
+    } finally { agent.close(); }
+  });
+
+  it("reuses the first daily receipt when a later send follows a lost response", async () => {
+    const { agent, kernel } = await openAgent();
+    const flows = [];
+    let lost = true;
+    kernel.ensureDailyFlow = async flow => {
+      flows.push(flow);
+      if (lost) {
+        lost = false;
+        throw new Error("lost response");
+      }
+    };
+    try {
+      await agent.postMessage("每天 09:00 调研 消息可靠性", "daily-1");
+      await agent.postMessage("每天 09:00 调研 消息可靠性", "daily-2");
+      assert.equal(flows.length, 2);
+      assert.equal(flows[0].config.report_to.session_id, flows[1].config.report_to.session_id);
+      assert.ok(agent.snapshot().bubbles.some(b => b.body.startsWith("已设置每天 09:00")));
+    } finally { agent.close(); }
+  });
+
+  it("recovers the existing receipt after an interrupted flow creation", async () => {
+    const { dailyRequest, dailyFlow } = require("../dist/daily");
+    assert.equal(dailyRequest("每天 09:00 调研项目？"), null);
+    assert.equal(dailyRequest("每天 25:00 调研项目"), null);
+    const flow = dailyFlow(dailyRequest("每天 09:00 调研项目"), "b1", "dsh");
+    const saved = [];
+    const kernel = createHttpKernel({ origin: "http://localhost", personalKey: "test",
+      fetch: async (_, init) => {
+        if (init.method === "GET") return Response.json(saved);
+        saved.push(JSON.parse(init.body));
+        throw new Error("lost response");
+      },
+    });
+    await assert.rejects(kernel.ensureDailyFlow(flow), /lost response/);
+    assert.deepEqual(await kernel.ensureDailyFlow(flow), { outcome: "confirmed", id: "", schedule: "每天 09:00" });
+    const resent = dailyFlow(dailyRequest("每天 09:00 调研项目"), "b2", "dsh");
+    assert.deepEqual(await kernel.ensureDailyFlow(resent), { outcome: "similar", id: "", schedule: "每天 09:00" });
+    assert.equal(saved.length, 1);
+  });
+
+  it("does not treat a different period as the requested daily task", async () => {
+    const { dailyRequest, dailyFlow, describeSchedule } = require("../dist/daily");
+    const monday = dailyFlow(dailyRequest("每天 09:00 调研项目"), "a", "dsh");
+    monday.config.trigger.weekdays = [1];
+    const weekdays = dailyFlow(dailyRequest("每天 09:00 调研项目"), "a", "dsh");
+    weekdays.config.trigger.weekdays = [1, 2, 3, 4, 5];
+    const monthday = dailyFlow(dailyRequest("每天 09:00 调研项目"), "a", "dsh");
+    monthday.config.trigger.monthdays = [15];
+    assert.equal(describeSchedule(monday.config.trigger), "每周一 09:00");
+    assert.equal(describeSchedule(weekdays.config.trigger), "每个工作日 09:00");
+    assert.equal(describeSchedule(monthday.config.trigger), "每月15日 09:00");
+    assert.equal(describeSchedule({ at_minute: 540, weekdays: [2] }), "每周二 09:00");
+    const posts = [];
+    let rows = [];
+    const kernel = createHttpKernel({
+      origin: "http://core",
+      personalKey: "k",
+      fetch: async (_url, init = {}) => {
+        if ((init.method ?? "GET") === "POST") {
+          posts.push(JSON.parse(init.body));
+          return Response.json({ id: "posted" });
+        }
+        return Response.json(rows);
+      },
+    });
+    const requested = dailyFlow(dailyRequest("每天 09:00 调研项目"), "b", "dsh");
+    for (const [id, row, schedule] of [
+      ["mon", monday, "每周一 09:00"],
+      ["week", weekdays, "每个工作日 09:00"],
+      ["month", monthday, "每月15日 09:00"],
+    ]) {
+      rows = [{ id, ...row }];
+      assert.deepEqual(await kernel.ensureDailyFlow(requested), { outcome: "period", id, schedule });
+    }
+    assert.equal(posts.length, 0);
+    const elsewhere = dailyFlow(dailyRequest("每天 09:00 调研项目"), "other", "dsh");
+    rows = [{ id: "daily", ...elsewhere }];
+    assert.deepEqual(await kernel.ensureDailyFlow(requested), { outcome: "similar", id: "daily", schedule: "每天 09:00" });
+  });
+
+  it("reuses the pending daily operation after a restart", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    let current = agent;
+    const flows = [];
+    let lost = true;
+    kernel.ensureDailyFlow = async (flow) => {
+      flows.push(flow);
+      if (lost) {
+        lost = false;
+        throw new Error("lost response");
+      }
+      return { outcome: "confirmed", id: "flow-1" };
+    };
+    try {
+      await current.postMessage("每天 09:00 调研 消息可靠性", "daily-1");
+      current.close();
+      current = new PersonalAgent({ dataDir, kernel, now: () => new Date("2026-12-16T07:00:00.000Z") });
+      await current.start();
+      await current.postMessage("每天 09:00 调研 消息可靠性", "daily-2");
+      assert.equal(flows.length, 2);
+      assert.equal(flows[0].config.report_to.session_id, flows[1].config.report_to.session_id);
+      assert.ok(current.snapshot().bubbles.some((bubble) => bubble.body.startsWith("已设置每天 09:00")));
+    } finally { current.close(); }
+  });
+
+  it("does not treat another assistant's daily task as this session's receipt", async () => {
+    const saved = [];
+    const fetch = async (url, init = {}) => {
+      const path = new URL(url).pathname;
+      const method = init.method ?? "GET";
+      if (method === "GET" && path === "/v1/me/flows") return Response.json(saved);
+      if (method === "POST" && path === "/v1/me/flows") {
+        const row = { id: `flow-${saved.length + 1}`, ...JSON.parse(init.body) };
+        saved.push(row);
+        return Response.json(row);
+      }
+      if (method === "GET" && path === "/v1/me/executors") {
+        return Response.json([
+          { id: "inst-a", label: "DSH", capabilities: { interactive: true, steer: true, continue: true, cancel: true, prompts: true } },
+          { id: "inst-b", label: "Cursor", capabilities: { interactive: true, steer: true, continue: true, cancel: true, prompts: true } },
+        ]);
+      }
+      if (method === "GET" && path === "/v1/me/schedule-deliveries") return Response.json({ deliveries: [], cursor: "0" });
+      return Response.json([]);
+    };
+    const open = async () => {
+      const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+      const kernel = createHttpKernel({ origin: "http://core", personalKey: "k", fetch });
+      const agent = new PersonalAgent({ dataDir, kernel, now: () => new Date("2026-12-16T07:00:00.000Z") });
+      await agent.start();
+      return agent;
+    };
+    const first = await open();
+    const second = await open();
+    try {
+      await first.postMessage("每天 09:00 调研 消息可靠性", "a-1");
+      const origin = saved[0].config.report_to.session_id;
+      await second.postMessage("每天 09:00 调研 消息可靠性", "b-1");
+      assert.equal(saved.length, 1);
+      assert.equal(saved[0].config.report_to.session_id, origin);
+      assert.equal(second.snapshot().bubbles.some((bubble) => bubble.body.includes("报告会发回这里")), false);
+      assert.equal(second.snapshot().bubbles.some((bubble) => bubble.body.includes("保留原任务")), true);
+      await second.postMessage("保留原任务", "b-keep");
+      assert.equal(saved.length, 1);
+      assert.equal(second.snapshot().bubbles.some((bubble) => bubble.body.startsWith("原来的定时调研保持不变")), true);
+      await second.switchExecutor("inst-b");
+      await second.postMessage("每天 09:00 调研 消息可靠性", "b-2");
+      assert.equal(saved.length, 1);
+      assert.equal(saved[0].config.report_to.session_id, origin);
+      assert.equal(second.snapshot().bubbles.some((bubble) => bubble.body.includes("报告会发回这里")), false);
+      saved[0].config.enabled = false;
+      await second.postMessage("每天 09:00 调研 消息可靠性", "b-3");
+      assert.equal(saved.length, 2);
+      assert.equal(saved[0].config.report_to.session_id, origin);
+      assert.equal(saved[1].config.handler.executor_type, "inst-b");
+      assert.equal(saved[1].config.enabled, true);
+      assert.ok(second.snapshot().bubbles.some((bubble) => bubble.body.startsWith("已设置每天 09:00")));
+      saved.splice(1, 1);
+      await second.postMessage("每天 09:00 调研 消息可靠性", "b-4");
+      assert.equal(saved.length, 2);
+      assert.equal(saved[1].config.handler.executor_type, "inst-b");
+      assert.notEqual(saved[1].config.report_to.session_id, origin);
+    } finally {
+      first.close();
+      second.close();
+    }
+  });
+
+  it("shows one report after an explicit new daily task, online and after restart", async () => {
+    const { dailyRequest: requestDaily, dailyFlow: flowDaily } = require("../dist/daily");
+    const { agent, kernel, dataDir } = await openAgent();
+    let current = agent;
+    const saved = [{ id: "flow-a", ...flowDaily(requestDaily("每天 09:00 调研 消息可靠性"), "other-bubble", "inst-a") }];
+    const tries = [];
+    kernel.ensureDailyFlow = async (flow, options) => {
+      const exact = saved.find((row) => row.config.report_to.session_id === flow.config.report_to.session_id);
+      if (exact) return { outcome: "confirmed", id: exact.id };
+      if (!options?.create) return { outcome: "similar", id: saved[0].id };
+      const row = { id: `flow-${saved.length + 1}`, ...flow };
+      saved.push(row);
+      return { outcome: "confirmed", id: row.id };
+    };
+    kernel.retargetDailyFlow = async (id, flow) => {
+      const row = saved.find((item) => item.id === id);
+      assert.equal(row.config.handler.executor_type, flow.config.handler.executor_type);
+      row.config = { ...row.config, report_to: flow.config.report_to };
+    };
+    kernel.tryDailyFlow = async (id, input) => {
+      tries.push({ id, command_id: input?.command_id });
+      const row = saved.find((item) => item.id === id);
+      return {
+        run_id: "run-" + id,
+        work_item_id: "work-" + id,
+        report_to: row?.config.report_to ?? null,
+      };
+    };
+    try {
+      await current.postMessage("每天 09:00 调研 消息可靠性", "mine");
+      await current.postMessage("改投到这里", "retarget");
+      assert.equal(saved.length, 1);
+      assert.equal(saved[0].config.report_to.session_id, current.snapshot().bubbles.find((bubble) => bubble.client_id === "retarget").id);
+      assert.deepEqual(tries.map((item) => item.id), ["flow-a"]);
+      assert.equal(tries[0].command_id.startsWith("daily-try:flow-a:"), true);
+      assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("配置已保存") && bubble.body.includes("这次执行的报告会发往这里")), true);
+      await current.postMessage("每天 09:00 调研 消息可靠性", "again");
+      await current.postMessage("另建一条", "create");
+      assert.equal(saved.length, 2);
+      assert.equal(saved[1].config.trigger.weekdays, undefined);
+      assert.deepEqual(tries.map((item) => item.id), ["flow-a", "flow-2"]);
+      const target = saved[1].config.report_to.session_id;
+      assert.notEqual(target, saved[0].config.report_to.session_id);
+      current.close();
+      kernel.pushDelivery({
+        key: "daily/new",
+        schedule_id: "daily",
+        run_id: "run-new",
+        destination_id: target,
+        request_id: target,
+        app_id: "regenic.agent",
+        body: "今日结论",
+        disposition: "notify",
+      });
+      current = new PersonalAgent({ dataDir, kernel, now: () => new Date("2026-12-16T07:00:00.000Z") });
+      await current.start();
+      assert.equal(current.snapshot().bubbles.filter((bubble) => bubble.body.startsWith("今日结论")).length, 1);
+      kernel.pushDelivery({
+        key: "daily/new",
+        schedule_id: "daily",
+        run_id: "run-new",
+        destination_id: target,
+        request_id: target,
+        app_id: "regenic.agent",
+        body: "今日结论",
+        disposition: "notify",
+      });
+      await current.poll();
+      assert.equal(current.snapshot().bubbles.filter((bubble) => bubble.body.startsWith("今日结论")).length, 1);
+      assert.equal(tries.length, 2);
+    } finally { current.close(); }
+  });
+
+  it("keeps a different period and does not claim a delivery aimed somewhere else", async () => {
+    const { agent, kernel } = await openAgent();
+    const saved = [];
+    let retargets = 0;
+    kernel.ensureDailyFlow = async () => ({ outcome: "period", id: "mon", schedule: "每周一 09:00" });
+    kernel.retargetDailyFlow = async () => { retargets += 1; };
+    kernel.tryDailyFlow = async () => ({
+      run_id: "run-a",
+      work_item_id: "work-a",
+      report_to: { app_id: "regenic.agent", session_id: "session-a", request_id: "session-a" },
+    });
+    try {
+      await agent.postMessage("每天 09:00 调研 消息可靠性", "daily");
+      const asked = agent.snapshot().bubbles.map((bubble) => bubble.body).join("\n");
+      assert.equal(asked.includes("每周一 09:00"), true);
+      assert.equal(asked.includes("已设置每天"), false);
+      assert.equal(asked.includes("报告会发回这里"), false);
+      await agent.postMessage("改投到这里", "retarget");
+      assert.equal(retargets, 0);
+      assert.equal(saved.length, 0);
+      const refused = agent.snapshot().bubbles.map((bubble) => bubble.body).join("\n");
+      assert.equal(refused.includes("没有改投"), true);
+      assert.equal(refused.includes("这次执行的报告会发往这里"), false);
+      kernel.ensureDailyFlow = async (flow, options) => {
+        if (!options?.create) return { outcome: "period", id: "mon", schedule: "每周一 09:00" };
+        saved.push(flow);
+        return { outcome: "confirmed", id: "flow-daily", schedule: "每天 09:00" };
+      };
+      await agent.postMessage("另建一条", "create");
+      assert.equal(saved.length, 1);
+      assert.equal(saved[0].config.trigger.weekdays, undefined);
+      assert.equal(saved[0].config.trigger.monthdays, undefined);
+      const created = agent.snapshot().bubbles.map((bubble) => bubble.body).join("\n");
+      assert.equal(created.includes("配置已保存"), true);
+      assert.equal(created.includes("这次执行没有发往这里"), true);
+      assert.equal(created.includes("这次执行的报告会发往这里"), false);
+    } finally { agent.close(); }
+  });
+
+  it("cites each retargeted report by its research topic", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    let current = agent;
+    const saved = [
+      { id: "flow-a", name: "每日调研 · 消息可靠性", config: { report_to: { app_id: "regenic.agent", session_id: "other-a", request_id: "other-a" } } },
+      { id: "flow-b", name: "每日调研 · 交付延迟", config: { report_to: { app_id: "regenic.agent", session_id: "other-b", request_id: "other-b" } } },
+    ];
+    kernel.ensureDailyFlow = async (flow) => {
+      const row = saved.find((item) => item.name === flow.name);
+      if (row && row.config.report_to.session_id !== flow.config.report_to.session_id) {
+        return { outcome: "similar", id: row.id, schedule: "每天 09:00" };
+      }
+      return { outcome: "confirmed", id: row?.id, schedule: "每天 09:00" };
+    };
+    kernel.retargetDailyFlow = async (id, flow) => {
+      const row = saved.find((item) => item.id === id);
+      row.config.report_to = flow.config.report_to;
+      return { schedule: "每天 09:00" };
+    };
+    kernel.tryDailyFlow = async (id) => {
+      const row = saved.find((item) => item.id === id);
+      return { run_id: "run-" + id, work_item_id: "work-" + id, report_to: row.config.report_to };
+    };
+    try {
+      await current.postMessage("每天 09:00 调研 消息可靠性", "topic-a");
+      await current.postMessage("改投到这里", "retarget-a");
+      await current.postMessage("每天 09:00 调研 交付延迟", "topic-b");
+      await current.postMessage("改投到这里", "retarget-b");
+      const bubbles = current.snapshot().bubbles;
+      const destA = bubbles.find((bubble) => bubble.client_id === "retarget-a").id;
+      const destB = bubbles.find((bubble) => bubble.client_id === "retarget-b").id;
+      current.store.deleteBubble(bubbles.find((bubble) => bubble.client_id === "topic-a").id);
+      current.store.deleteBubble(bubbles.find((bubble) => bubble.client_id === "topic-b").id);
+      kernel.pushDelivery({
+        key: "flow-a/1", schedule_id: "flow-a", run_id: "run-a",
+        destination_id: destA, request_id: destA, app_id: "regenic.agent",
+        body: "可靠性结论", disposition: "notify",
+      });
+      kernel.pushDelivery({
+        key: "flow-b/1", schedule_id: "flow-b", run_id: "run-b",
+        destination_id: destB, request_id: destB, app_id: "regenic.agent",
+        body: "延迟结论", disposition: "notify",
+      });
+      await current.poll();
+      const shown = () => current.snapshot().bubbles.map((bubble) => bubble.body);
+      assert.equal(shown().includes("可靠性结论\n\n关于「每日调研 · 消息可靠性」"), true);
+      assert.equal(shown().includes("延迟结论\n\n关于「每日调研 · 交付延迟」"), true);
+      assert.equal(shown().some((body) => body.includes("关于「改投到这里」")), false);
+      current.close();
+      current = new PersonalAgent({ dataDir, kernel, now: () => new Date("2026-12-16T07:00:00.000Z") });
+      await current.start();
+      assert.equal(shown().includes("可靠性结论\n\n关于「每日调研 · 消息可靠性」"), true);
+      assert.equal(shown().includes("延迟结论\n\n关于「每日调研 · 交付延迟」"), true);
+      kernel.pushDelivery({
+        key: "flow-a/1", schedule_id: "flow-a", run_id: "run-a",
+        destination_id: destA, request_id: destA, app_id: "regenic.agent",
+        body: "可靠性结论", disposition: "notify",
+      });
+      await current.poll();
+      assert.equal(current.snapshot().bubbles.filter((bubble) => bubble.body.startsWith("可靠性结论")).length, 1);
+      assert.equal(current.snapshot().bubbles.filter((bubble) => bubble.body.startsWith("延迟结论")).length, 1);
+      assert.equal(saved[0].config.report_to.session_id, destA);
+      assert.equal(saved[1].config.report_to.session_id, destB);
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "flow-a/1").destination_id, destA);
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "flow-b/1").destination_id, destB);
+    } finally { current.close(); }
+  });
+
   it("chooses an executor by capability, not by its label", () => {
     const chosen = selectExecutor([
       { id: "inst-dsh", label: "DSH", interactive: false, steer: false, cancel: false, prompts: true },

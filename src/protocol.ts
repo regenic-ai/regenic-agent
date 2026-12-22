@@ -73,7 +73,9 @@ export function parseAgentText(input: string): AgentAction[] {
   const directives = directiveLines(lines);
   const firstDirective = directives.findIndex((matched) => matched);
   if (firstDirective < 0) {
-    const text = input.trim();
+    // DSH sometimes sends a one-line SAY. Treat its payload as literal text,
+    // never as a second directive.
+    const text = input.trim().replace(/^SAY[ \t]+(?=\S+[^\n]*$)/, "");
     return text ? [{ type: "say", text }] : [{ type: "quiet" }];
   }
   const intro = lines.slice(0, firstDirective).join("\n").trim();

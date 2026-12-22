@@ -3,6 +3,11 @@ const { describe, it } = require("node:test");
 const { parseAgentText, composeInstruction, recentConversationContext } = require("../dist/protocol");
 
 describe("agent text protocol", () => {
+  it("shows an inline SAY without interpreting its payload as a command", () => {
+    assert.deepEqual(parseAgentText("SAY 已连接。"), [{ type: "say", text: "已连接。" }]);
+    assert.deepEqual(parseAgentText("SAY TASK 示例"), [{ type: "say", text: "TASK 示例" }]);
+  });
+
   it("keeps a plain reply as one say", () => {
     assert.deepEqual(parseAgentText("  好的，我看一下。  "), [
       { type: "say", text: "好的，我看一下。" },
