@@ -800,6 +800,7 @@ export class PersonalAgent {
       await this.steerOrQueue(active);
       return;
     }
+    if (this.unconfirmedFrontStart()) return;
     const next = this.store.nextPending();
     if (!next) return;
     if (next.note === SEQUENCE_WAIT_NOTE) this.store.updateBubble(next.id, { note: null });
@@ -830,6 +831,7 @@ export class PersonalAgent {
     const request = this.frontStart(next);
     if (!request) return;
     if (!this.continueStillBound(next, request)) return;
+    if (this.isContinueRequest(request)) this.store.updateBubble(next.id, { turn_state: "running" });
     try {
       const run = await this.step(() => this.kernel.startRun(request));
       this.commitFrontRun(next.id, run);
@@ -837,6 +839,19 @@ export class PersonalAgent {
     } catch (error) {
       this.settleFrontStartError(next, request, error);
     }
+  }
+
+  /** A submitted start with no local run yet must finish reconciling before another front message starts. */
+  private unconfirmedFrontStart(): boolean {
+    return this.store.bubbles().some((bubble) =>
+      bubble.role === "user"
+      && bubble.turn_state === "running"
+      && Boolean(bubble.start_request)
+      && !this.store.runByBubble(bubble.id));
+  }
+
+  private isContinueRequest(request: StartRunInput): boolean {
+    return request.continue === true && request.clientRequestId.startsWith("continue-");
   }
 
   /** A finished run blocks only the next instruction on its own chain. */
@@ -1423,9 +1438,10 @@ export class PersonalAgent {
     await this.poll();
   }
 
-  /** Recheck a queued continue before it starts. A changed context keeps the card and its notice. */
+  /** Recheck a queued continue before it starts. A submitted request keeps reconciling. */
   private continueStillBound(bubble: BubbleRecord, request: StartRunInput): boolean {
-    if (!request.continue || !request.clientRequestId.startsWith("continue-")) return true;
+    if (!this.isContinueRequest(request)) return true;
+    if (bubble.turn_state !== "pending") return true;
     const cardId = request.clientRequestId.slice("continue-".length);
     const card = this.store.card(cardId);
     const payload = card ? JSON.parse(card.payload) as { run_id?: string } : {};
@@ -1440,11 +1456,11 @@ export class PersonalAgent {
 
   /**
    * Queued and started continue requests stay closed.
-   * A definite rejection reopens the card. An unknown start stays pending for the same request id.
+   * A definite rejection reopens the card. An unknown start stays running for the same request id.
    */
   private settleFrontStartError(bubble: BubbleRecord, request: StartRunInput, error: unknown): void {
     if (error instanceof KernelRequestError && error.code === "chain_busy") return;
-    const continueRequest = request.continue === true && request.clientRequestId.startsWith("continue-");
+    const continueRequest = this.isContinueRequest(request);
     const rejected = error instanceof KernelRequestError && error.httpStatus >= 400 && error.httpStatus < 500;
     const uncertain = error instanceof KernelRequestError && error.code === "execution_start_uncertain";
     if (rejected && !(continueRequest && uncertain)) {
@@ -1458,7 +1474,10 @@ export class PersonalAgent {
     const note = uncertain && error instanceof KernelRequestError
       ? startErrorMessage(error)
       : `${START_WAIT_NOTE}：${detail}`;
-    this.store.updateBubble(bubble.id, { note });
+    this.store.updateBubble(bubble.id, {
+      ...(continueRequest ? { turn_state: "running" as const } : {}),
+      note,
+    });
   }
 
   private reopenContinueCard(request: StartRunInput, notice: string): void {

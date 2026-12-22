@@ -1064,6 +1064,47 @@ describe("personal agent", () => {
     restarted.close();
   });
 
+  it("keeps reconciling an unknown continue after a later message", async () => {
+    for (const fault of ["lost", "uncertain"]) {
+      const { agent, kernel, dataDir } = await openAgent();
+      await agent.switchExecutor("inst-b");
+      await agent.postMessage("看截断", `cut-${fault}`);
+      const cutId = kernel.starts[kernel.starts.length - 1].returned.run_id;
+      const cutRun = kernel.runs.get(cutId);
+      kernel.runs.get(cutId).status = "completed";
+      kernel.runs.get(cutId).summary = "半句";
+      kernel.runs.get(cutId).result_kind = "truncated";
+      await agent.poll();
+      const card = agent.snapshot().cards.find((item) => item.id === `card-${cutId}-continue`);
+      if (fault === "lost") kernel.loseNextStart = true;
+      else kernel.rejectNextStart = new KernelRequestError(409, "execution_start_uncertain", "启动结果还不能确认");
+      const before = kernel.starts.length;
+      await agent.continueTruncated(card.id);
+      const waiting = agent.snapshot().bubbles.find((bubble) => bubble.client_id === `continue-${card.id}`);
+      assert.equal(waiting.turn_state, "running");
+      assert.equal(agent.snapshot().cards.find((item) => item.id === card.id).status, "done");
+      await agent.postMessage("下一句", `after-${fault}`);
+      const continued = kernel.starts.filter((item) => item.continue === true && item.chainId === cutRun.chain_id);
+      assert.equal(continued.length, 1);
+      assert.equal(continued[0].clientRequestId, `continue-${card.id}`);
+      const linked = agent.snapshot().bubbles.find((bubble) => bubble.client_id === `continue-${card.id}`);
+      assert.equal(linked.turn_state, "running");
+      assert.equal(agent.snapshot().activities.some((item) => item.bubble_id === linked.id), true);
+      assert.equal(agent.snapshot().cards.find((item) => item.id === card.id).status, "done");
+      agent.close();
+
+      const restarted = new PersonalAgent({ dataDir, kernel });
+      await restarted.start();
+      const restored = restarted.snapshot().bubbles.find((bubble) => bubble.client_id === `continue-${card.id}`);
+      assert.equal(kernel.starts.filter((item) => item.continue === true && item.chainId === cutRun.chain_id).length, 1);
+      assert.equal(restarted.snapshot().cards.find((item) => item.id === card.id).status, "done");
+      assert.equal(restored.turn_state, "running");
+      assert.equal(restarted.snapshot().activities.some((item) => item.bubble_id === restored.id), true);
+      restarted.close();
+      assert.equal(kernel.starts.length >= before + 1, true);
+    }
+  });
+
   it("shows one close notice for a confirmed empty result", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     await agent.postMessage("看空结果", "empty-confirmed");
