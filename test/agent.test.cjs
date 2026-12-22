@@ -986,6 +986,47 @@ describe("personal agent", () => {
     restarted.close();
   });
 
+  it("retries a continue that never started after the executor returns", async () => {
+    let clock = new Date("2026-12-16T07:00:00.000Z");
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    const agent = new PersonalAgent({ dataDir, kernel, now: () => clock });
+    await agent.start();
+    await agent.switchExecutor("inst-b");
+    await agent.postMessage("看截断", "cut-retry");
+    const cutId = kernel.starts[kernel.starts.length - 1].returned.run_id;
+    const cutRun = kernel.runs.get(cutId);
+    kernel.runs.get(cutId).status = "completed";
+    kernel.runs.get(cutId).summary = "半句";
+    kernel.runs.get(cutId).result_kind = "truncated";
+    await agent.poll();
+    clock = new Date("2026-12-17T07:00:00.000Z");
+    await agent.postMessage("第二天", "next-day-retry");
+    const liveId = kernel.starts[kernel.starts.length - 1].returned.run_id;
+    const card = agent.snapshot().cards.find((item) => item.id === `card-${cutId}-continue`);
+    await agent.continueTruncated(card.id);
+    assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === `continue-${card.id}`).turn_state, "pending");
+    const available = kernel.listExecutors.bind(kernel);
+    kernel.listExecutors = async () => (await available()).filter((item) => item.id !== "inst-b");
+    kernel.complete(liveId, "收到");
+    await agent.poll();
+    const reopened = agent.snapshot().cards.find((item) => item.id === card.id);
+    assert.equal(reopened.status, "open");
+    assert.match(reopened.payload.notice, /手动继续/);
+    assert.equal(kernel.starts.some((item) => item.continue === true && item.chainId === cutRun.chain_id), false);
+    kernel.listExecutors = available;
+    await agent.poll();
+    const before = kernel.starts.length;
+    await agent.continueTruncated(card.id);
+    await agent.continueTruncated(card.id);
+    assert.equal(kernel.starts.length, before + 1);
+    assert.equal(kernel.starts[before].chainId, cutRun.chain_id);
+    assert.equal(kernel.starts[before].executorId, "inst-b");
+    assert.equal(kernel.starts[before].continue, true);
+    assert.equal(agent.snapshot().cards.find((item) => item.id === card.id).status, "done");
+    agent.close();
+  });
+
   it("shows one close notice for a confirmed empty result", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     await agent.postMessage("看空结果", "empty-confirmed");
@@ -1027,6 +1068,30 @@ describe("personal agent", () => {
     assert.equal(late.agent.snapshot().bubbles.filter((bubble) => bubble.body === "补回的回答").length, 1);
     assert.equal(late.agent.snapshot().bubbles.some((bubble) => bubble.body.includes("没有收到可显示的结果")), false);
     late.agent.close();
+
+    const confirmed = await openAgent();
+    await confirmed.agent.postMessage("看空结果", "empty-then-answer");
+    const emptyId = confirmed.kernel.starts[0].returned.run_id;
+    confirmed.kernel.runs.get(emptyId).status = "completed";
+    confirmed.kernel.runs.get(emptyId).summary = "";
+    confirmed.kernel.runs.get(emptyId).result_kind = "empty";
+    await confirmed.agent.poll();
+    assert.equal(confirmed.agent.snapshot().bubbles.some((bubble) => bubble.id === `b-${emptyId}-close`), true);
+    confirmed.kernel.pushItem(emptyId, {
+      seq: 1,
+      kind: "result",
+      body: { summary: "SAY\n补回的回答", source: { thread_id: "sess-empty-late" } },
+    });
+    await confirmed.agent.poll();
+    assert.equal(confirmed.agent.snapshot().bubbles.filter((bubble) => bubble.body === "补回的回答").length, 1);
+    assert.equal(confirmed.agent.snapshot().bubbles.some((bubble) => bubble.id === `b-${emptyId}-close`), false);
+    assert.equal(confirmed.agent.snapshot().bubbles.some((bubble) => (bubble.body ?? "").includes("这一轮没有新的回答")), false);
+    confirmed.agent.close();
+    const again = new PersonalAgent({ dataDir: confirmed.dataDir, kernel: confirmed.kernel });
+    await again.start();
+    assert.equal(again.snapshot().bubbles.filter((bubble) => bubble.body === "补回的回答").length, 1);
+    assert.equal(again.snapshot().bubbles.some((bubble) => bubble.id === `b-${emptyId}-close`), false);
+    again.close();
   });
 
   it("resets a failure streak after a later success", async () => {

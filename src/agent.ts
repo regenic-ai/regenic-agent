@@ -142,6 +142,7 @@ export class PersonalAgent {
     for (const run of this.store.runs()) {
       if (run.role === "front" && run.applied === 1 && run.result_kind === "empty") {
         this.clearEmptyResult(run.run_id);
+        this.retireEmptyNotices(run);
         continue;
       }
       if (!this.pendingEmptyRun(run)) continue;
@@ -160,7 +161,10 @@ export class PersonalAgent {
 
   /** Replies that arrived after the first verified result. Restart shows each once. */
   private recoverLaterMessages(): void {
-    for (const run of this.store.runs()) this.messages.showAdditional(run);
+    for (const run of this.store.runs()) {
+      this.messages.showAdditional(run);
+      this.retireEmptyNotices(run);
+    }
   }
 
   /** Restore replies that the old parser mistook for a trailing NOTE directive. */
@@ -1079,6 +1083,8 @@ export class PersonalAgent {
     this.store.setMeta(`item_more:${run.run_id}`, caughtUp ? "0" : "1");
     if (this.store.meta(`item_retry:${run.run_id}`) === "1") this.store.setMeta(`item_retry:${run.run_id}`, "0");
     this.noteSealedFace(run.run_id, priorThread);
+    const sealed = this.store.runs().find((item) => item.run_id === run.run_id);
+    if (sealed) this.retireEmptyNotices(sealed);
   }
 
   /**
@@ -1225,8 +1231,8 @@ export class PersonalAgent {
       const shown = current;
       this.store.transaction(() => {
         this.projectSealedReplies(shown, summary);
-        this.clearEmptyResult(shown.run_id);
-        this.clearUnresolved(shown.run_id);
+        const latest = this.store.runs().find((item) => item.run_id === shown.run_id) ?? shown;
+        this.retireEmptyNotices(latest);
       });
     }
     return caughtUp;
@@ -1383,10 +1389,13 @@ export class PersonalAgent {
       const runId = payload.run_id?.trim() || card.run_id || "";
       const run = this.store.runs().find((item) => item.run_id === runId);
       const clientId = `continue-${card.id}`;
-      if (this.store.bubbleByClient(clientId)) {
+      const existing = this.store.bubbleByClient(clientId);
+      const started = existing != null && this.store.runs().some((item) => item.bubble_id === existing.id);
+      if (existing && (started || existing.turn_state !== "done")) {
         this.store.updateCard(card.id, { status: "done" });
         return;
       }
+      this.executors = await this.step(() => this.kernel.listExecutors());
       const blocked = this.continueBlock(run);
       if (blocked) {
         this.savePayload(card.id, { notice: blocked });
@@ -1403,10 +1412,22 @@ export class PersonalAgent {
         continue: true,
       };
       this.store.transaction(() => {
-        const bubble = this.userBubble(request.task, clientId, this.nextUserSeq());
-        bubble.start_request = JSON.stringify(request);
-        this.store.insertBubble(bubble);
+        if (existing) {
+          this.store.updateBubble(existing.id, {
+            turn_state: "pending",
+            note: null,
+            start_request: JSON.stringify(request),
+          });
+        } else {
+          const bubble = this.userBubble(request.task, clientId, this.nextUserSeq());
+          bubble.start_request = JSON.stringify(request);
+          this.store.insertBubble(bubble);
+        }
         this.store.updateCard(card.id, { status: "done", client_request_id: clientId });
+        this.savePayload(card.id, { notice: null });
+        const prompt = this.store.bubble(card.bubble_id);
+        const ready = "回答已截断。可以继续这一轮，不会自动重跑。";
+        if (prompt && prompt.body !== ready) this.store.updateBubble(prompt.id, { body: ready });
         this.followUp = true;
       });
     });
@@ -1488,6 +1509,27 @@ export class PersonalAgent {
   private clearEmptyResult(runId: string): void {
     this.store.deleteCard(`card-${runId}-empty`);
     this.store.deleteBubble(`b-${runId}-empty`);
+  }
+
+  /** A visible answer replaces the empty and close notices for that run. */
+  private retireEmptyNotices(run: RunRecord): void {
+    const latest = this.store.runs().find((item) => item.run_id === run.run_id) ?? run;
+    if (!this.arrivedAnswer(latest)) return;
+    this.clearEmptyResult(latest.run_id);
+    this.clearUnresolved(latest.run_id);
+    this.store.deleteBubble(`b-${latest.run_id}-close`);
+  }
+
+  /**
+   * A later result item can show an answer. Status text on an empty, quiet,
+   * failed, or truncated run is not that answer.
+   */
+  private arrivedAnswer(run: RunRecord): boolean {
+    const outcome = resolveOutcome(run);
+    if (outcome === "quiet" || outcome === "error" || outcome === "truncated" || outcome === "open") return false;
+    if (this.messages.usesResultList(run)) return this.messages.resultFace(run) === "visible";
+    if (outcome === "empty") return false;
+    return this.messages.resultFace(run) === "visible";
   }
 
   private showUnresolved(run: RunRecord): void {
@@ -1667,6 +1709,8 @@ export class PersonalAgent {
       this.clearUnresolved(local.run_id);
     }
     this.messages.showAdditional(this.store.runs().find((run) => run.run_id === local.run_id) ?? local);
+    const projected = this.store.runs().find((run) => run.run_id === local.run_id) ?? local;
+    this.retireEmptyNotices(projected);
     const finished = this.store.runs().find((run) => run.run_id === local.run_id) ?? local;
     this.finishRun(finished);
     this.store.updateRun(local.run_id, { applied: 1, status: snapshot.status });
