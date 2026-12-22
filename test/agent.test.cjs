@@ -1549,8 +1549,9 @@ describe("personal agent", () => {
       }
     });
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const chrome = await openChrome(`http://127.0.0.1:${server.address().port}/`);
+    let chrome;
     try {
+      chrome = await openChrome(`http://127.0.0.1:${server.address().port}/`);
       const waitFor = async (condition) => {
         for (let n = 0; n < 80; n += 1) {
           if (await chrome.evaluate(condition)) return;
@@ -1566,7 +1567,7 @@ describe("personal agent", () => {
       state.bubbles.push({ id: "a1", role: "agent", body: "完成了", turn_state: "done", note: null });
       await waitFor(`!document.querySelector(".activity") && document.querySelector("#chat").innerText.includes("完成了")`);
     } finally {
-      await chrome.close();
+      if (chrome) await chrome.close();
       await new Promise((resolve) => server.close(resolve));
     }
   });
@@ -1593,8 +1594,9 @@ describe("personal agent", () => {
       }
     });
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const chrome = await openChrome(`http://127.0.0.1:${server.address().port}/`);
+    let chrome;
     try {
+      chrome = await openChrome(`http://127.0.0.1:${server.address().port}/`);
       const seen = await chrome.evaluate(`
         new Promise((resolve) => {
           const read = () => {
@@ -1618,7 +1620,7 @@ describe("personal agent", () => {
       assert.equal(page.open, false);
       assert.match(page.record, /NOTE\n内部记录/);
     } finally {
-      await chrome.close();
+      if (chrome) await chrome.close();
       await new Promise((resolve) => server.close(resolve));
     }
   });
@@ -1659,8 +1661,9 @@ describe("personal agent", () => {
       }
     });
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const chrome = await openChrome(`http://127.0.0.1:${server.address().port}/`);
+    let chrome;
     try {
+      chrome = await openChrome(`http://127.0.0.1:${server.address().port}/`);
       const seen = await chrome.evaluate(`
         new Promise((resolve) => {
           const read = () => {
@@ -1684,7 +1687,7 @@ describe("personal agent", () => {
       assert.match(page.loose, /未归属到某一轮/);
       assert.match(page.loose, /别人的句子/);
     } finally {
-      await chrome.close();
+      if (chrome) await chrome.close();
       await new Promise((resolve) => server.close(resolve));
     }
   });
@@ -1721,8 +1724,9 @@ describe("personal agent", () => {
       }
     });
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const chrome = await openChrome(`http://127.0.0.1:${server.address().port}/`);
+    let chrome;
     try {
+      chrome = await openChrome(`http://127.0.0.1:${server.address().port}/`);
       const seen = await chrome.evaluate(`
         new Promise((resolve) => {
           const read = () => {
@@ -1745,7 +1749,7 @@ describe("personal agent", () => {
       assert.match(page.body, /没有执行回执/);
       assert.equal(page.caption, "");
     } finally {
-      await chrome.close();
+      if (chrome) await chrome.close();
       await new Promise((resolve) => server.close(resolve));
     }
   });
@@ -5512,8 +5516,9 @@ describe("personal agent", () => {
     });
     await new Promise((resolve) => pageServer.listen(0, "127.0.0.1", resolve));
     const pagePort = pageServer.address().port;
-    const chrome = await openChrome(`http://127.0.0.1:${pagePort}/`);
+    let chrome;
     try {
+      chrome = await openChrome(`http://127.0.0.1:${pagePort}/`);
       await chrome.evaluate(`new Promise((resolve, reject) => {
         const started = Date.now();
         const wait = () => {
@@ -5539,7 +5544,7 @@ describe("personal agent", () => {
       assert.deepEqual(stored.map((item) => item.text), ["第一条", "第二条"]);
       await chrome.navigate("about:blank");
     } finally {
-      await chrome.close();
+      if (chrome) await chrome.close();
       pageServer.closeAllConnections();
       await new Promise((resolve, reject) => pageServer.close((error) => error ? reject(error) : resolve()));
     }
@@ -5584,8 +5589,9 @@ describe("personal agent", () => {
     });
     await new Promise((resolve) => pageServer.listen(0, "127.0.0.1", resolve));
     const pagePort = pageServer.address().port;
-    const chrome = await openChrome(`http://127.0.0.1:${pagePort}/`);
+    let chrome;
     try {
+      chrome = await openChrome(`http://127.0.0.1:${pagePort}/`);
       await chrome.evaluate(`new Promise((resolve, reject) => {
         const started = Date.now();
         const wait = () => {
@@ -5619,7 +5625,7 @@ describe("personal agent", () => {
       }
       assert.deepEqual(requests[1], ["还没发出去"]);
     } finally {
-      await chrome.close();
+      if (chrome) await chrome.close();
       pageServer.closeAllConnections();
       await new Promise((resolve, reject) => pageServer.close((error) => error ? reject(error) : resolve()));
     }
@@ -5663,8 +5669,9 @@ describe("personal agent", () => {
       res.end();
     });
     await new Promise((resolve) => pageServer.listen(0, "127.0.0.1", resolve));
-    const chrome = await openChrome(`http://127.0.0.1:${pageServer.address().port}/`);
+    let chrome;
     try {
+      chrome = await openChrome(`http://127.0.0.1:${pageServer.address().port}/`);
       await chrome.evaluate(`new Promise((resolve, reject) => {
         const started = Date.now();
         const wait = () => {
@@ -5717,7 +5724,7 @@ describe("personal agent", () => {
       }
       assert.deepEqual(requests[1], ["先", "后"]);
     } finally {
-      await chrome.close();
+      if (chrome) await chrome.close();
       pageServer.closeAllConnections();
       await new Promise((resolve, reject) => pageServer.close((error) => error ? reject(error) : resolve()));
     }
@@ -5772,8 +5779,9 @@ describe("personal agent", () => {
       res.end();
     });
     await new Promise((resolve) => pageServer.listen(0, "127.0.0.1", resolve));
-    const chrome = await openChrome(`http://127.0.0.1:${pageServer.address().port}/`);
+    let chrome;
     try {
+      chrome = await openChrome(`http://127.0.0.1:${pageServer.address().port}/`);
       await chrome.evaluate(`new Promise((resolve, reject) => {
         const started = Date.now();
         const wait = () => {
@@ -5828,7 +5836,7 @@ describe("personal agent", () => {
       assert.deepEqual(saved[0].map((item) => item.text), ["留下"]);
     } finally {
       releaseSave();
-      await chrome.close();
+      if (chrome) await chrome.close();
       pageServer.closeAllConnections();
       await new Promise((resolve, reject) => pageServer.close((error) => error ? reject(error) : resolve()));
     }
@@ -5871,8 +5879,9 @@ describe("personal agent", () => {
       res.end();
     });
     await new Promise((resolve) => pageServer.listen(0, "127.0.0.1", resolve));
-    const chrome = await openChrome(`http://127.0.0.1:${pageServer.address().port}/`);
+    let chrome;
     try {
+      chrome = await openChrome(`http://127.0.0.1:${pageServer.address().port}/`);
       await chrome.evaluate(`new Promise((resolve, reject) => {
         const started = Date.now();
         const wait = () => {
@@ -5908,7 +5917,7 @@ describe("personal agent", () => {
       assert.equal(posted.length, 1);
       assert.deepEqual(posted[0].map((item) => item.text), ["你能做什么"]);
     } finally {
-      await chrome.close();
+      if (chrome) await chrome.close();
       pageServer.closeAllConnections();
       await new Promise((resolve, reject) => pageServer.close((error) => error ? reject(error) : resolve()));
     }
@@ -6552,8 +6561,9 @@ describe("personal agent", () => {
       res.end();
     });
     await new Promise((resolve) => pageServer.listen(0, "127.0.0.1", resolve));
-    const chrome = await openChrome(`http://127.0.0.1:${pageServer.address().port}/`);
+    let chrome;
     try {
+      chrome = await openChrome(`http://127.0.0.1:${pageServer.address().port}/`);
       await chrome.evaluate(`new Promise((resolve, reject) => {
         const started = Date.now();
         const wait = () => {
@@ -6575,7 +6585,7 @@ describe("personal agent", () => {
       assert.deepEqual(stored.map((item) => item.text), ["看看「财务群」最近在说什么"]);
       assert.deepEqual(dismissed, ["welcome-card"]);
     } finally {
-      await chrome.close();
+      if (chrome) await chrome.close();
       await new Promise((resolve, reject) => pageServer.close((error) => error ? reject(error) : resolve()));
     }
   });
@@ -7596,37 +7606,47 @@ function chromeBinary() {
 
 async function openChrome(url) {
   const { createServer } = require("node:http");
-  const port = await new Promise((resolve) => {
-    const probe = createServer();
-    probe.listen(0, "127.0.0.1", () => {
-      const value = probe.address().port;
-      probe.close(() => resolve(value));
+  let lastError = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const port = await new Promise((resolve) => {
+      const probe = createServer();
+      probe.listen(0, "127.0.0.1", () => {
+        const value = probe.address().port;
+        probe.close(() => resolve(value));
+      });
     });
-  });
-  const profile = await mkdtemp(join(tmpdir(), "regenic-page-"));
-  const child = spawn(chromeBinary(), [
-    "--headless=new",
-    "--disable-gpu",
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--remote-allow-origins=*",
-    `--remote-debugging-port=${port}`,
-    `--user-data-dir=${profile}`,
-    "about:blank",
-  ], { stdio: "ignore" });
-  let page = null;
-  for (let i = 0; i < 50 && !page; i += 1) {
-    try {
-      const list = await fetch(`http://127.0.0.1:${port}/json/list`).then((response) => response.json());
-      page = list.find((item) => item.type === "page" && item.webSocketDebuggerUrl);
-    } catch {
-      await new Promise((resolve) => setTimeout(resolve, 100));
+    const profile = await mkdtemp(join(tmpdir(), "regenic-page-"));
+    const child = spawn(chromeBinary(), [
+      "--headless=new",
+      "--disable-gpu",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--remote-allow-origins=*",
+      `--remote-debugging-port=${port}`,
+      `--user-data-dir=${profile}`,
+      "about:blank",
+    ], { stdio: "ignore" });
+    let page = null;
+    for (let i = 0; i < 150 && !page; i += 1) {
+      try {
+        const list = await fetch(`http://127.0.0.1:${port}/json/list`).then((response) => response.json());
+        page = list.find((item) => item.type === "page" && item.webSocketDebuggerUrl);
+      } catch {
+        page = null;
+      }
+      if (!page) await new Promise((resolve) => setTimeout(resolve, 100));
     }
+    if (!page) {
+      child.kill("SIGKILL");
+      lastError = new Error("Chrome 调试端口没有起来");
+      continue;
+    }
+    return attachChrome(url, child, page);
   }
-  if (!page) {
-    child.kill("SIGKILL");
-    throw new Error("Chrome 调试端口没有起来");
-  }
+  throw lastError ?? new Error("Chrome 调试端口没有起来");
+}
+
+async function attachChrome(url, child, page) {
   const socket = new WebSocket(page.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => {
     socket.addEventListener("open", resolve, { once: true });
