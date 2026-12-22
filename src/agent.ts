@@ -2,6 +2,7 @@ import { dailyFlow, dailyOperationKey, dailyRequest, dailyTitleKey, describeSche
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
+import { adoptExecutor, chainDay, openFrontChain } from "./conversation-router";
 import { openItemCursors, runsToRead, type ItemCursor } from "./conversation-sync";
 import { DELIVERY_READ_LIMIT, DeliverySync } from "./delivery-sync";
 import { deliveryFeedAction, nextDeliveryDelay } from "./delivery-state";
@@ -11,7 +12,9 @@ import { MessageProjector, collectResults } from "./message-projector";
 import { nextTaskFace } from "./task-state";
 import { mayExecute, resolveOutcome } from "./outcome";
 import { parseStartRequest } from "./start-request";
-import { bubbleRoute, routeMatchesRun } from "./message-route";
+import { bubbleRoute, routeExecutorId, routeMatchesRun } from "./message-route";
+import { EXECUTOR_WAIT_NOTE, planReadyMessage, QUEUED_CANCEL_NOTE } from "./message-scheduler";
+import { keepUnknownContinue } from "./run-reconciler";
 import { MemoryFiles } from "./memory";
 import { dropStoredOutgoing, readOutgoing, rememberOutgoing } from "./outbox";
 import { chatEnvelope, composeInstruction, displayReply, parseAgentText, parseLegacyAgentText, recentConversationContext, type AgentAction } from "./protocol";
@@ -88,6 +91,8 @@ export class PersonalAgent {
   /** Runs whose snapshot was already fetched in this poll. */
   private readonly snappedRuns = new Set<string>();
   private preferredExecutor: string | null = null;
+  /** Chain reserved while a switch is loading, so messages queued then keep the new conversation. */
+  private switchChain: string | null = null;
   private executors: ExecutorChoice[] = [];
   private sequence = 0;
   private readonly messages: MessageProjector;
@@ -331,16 +336,55 @@ export class PersonalAgent {
           if (yielded) this.followUp = true;
           return;
         }
-        this.store.setMeta("executor_id", chosen.id);
-        this.store.setMeta("front_chain", `front-${this.createId()}`);
-        this.store.setMeta("front_chain_day", chainDay(this.now()));
-        this.store.setMeta("executor_notice", "");
-        this.system("handover", `从这里起由 ${chosen.label} 接手`);
+        this.bindConversation(chosen, true);
         this.followUp = true;
       } finally {
         this.preferredExecutor = null;
+        this.switchChain = null;
       }
     });
+  }
+
+  /** A pending message whose executor is offline can move to the current conversation. */
+  async retargetQueued(bubbleId: string): Promise<void> {
+    await this.enqueue(async () => {
+      const bubble = this.requireQueued(bubbleId);
+      if (bubble.start_request) throw new AgentError("这条已经按原来的请求发出，不能改投");
+      const executorId = this.store.meta("executor_id");
+      const chainId = this.store.meta("front_chain");
+      if (!executorId || !chainId || !selectExecutor(this.executors, executorId)) {
+        throw new AgentError("当前没有能接手的执行器");
+      }
+      this.store.updateBubble(bubble.id, {
+        target_executor_id: executorId,
+        target_chain_id: chainId,
+        note: null,
+      });
+      this.followUp = true;
+    });
+    await this.poll();
+  }
+
+  /** Drop a pending message that has not started. */
+  async cancelQueued(bubbleId: string): Promise<void> {
+    await this.enqueue(async () => {
+      const bubble = this.requireQueued(bubbleId);
+      if (bubble.start_request && bubble.turn_state !== "pending") {
+        throw new AgentError("这条已经开始，不能取消");
+      }
+      this.store.updateBubble(bubble.id, { turn_state: "done", note: QUEUED_CANCEL_NOTE });
+      this.followUp = true;
+    });
+    await this.poll();
+  }
+
+  private requireQueued(bubbleId: string): BubbleRecord {
+    const bubble = this.store.bubble(bubbleId);
+    if (!bubble || bubble.role !== "user" || bubble.turn_state !== "pending") {
+      throw new AgentError("这条消息已经不在等待中");
+    }
+    if (this.store.runByBubble(bubble.id)) throw new AgentError("这条消息已经开始");
+    return bubble;
   }
 
   async stopTask(taskId: string): Promise<void> {
@@ -600,17 +644,34 @@ export class PersonalAgent {
   private ensureExecutor(): void {
     if (this.preferredExecutor) return;
     if (!this.store.meta("front_chain")) {
-      this.store.setMeta("front_chain", `front-${this.createId()}`);
-      this.store.setMeta("front_chain_day", chainDay(this.now()));
+      const opened = openFrontChain(this.createId, this.now());
+      this.store.setMeta("front_chain", opened.chainId);
+      this.store.setMeta("front_chain_day", opened.day);
     }
     const saved = this.store.meta("executor_id") ?? undefined;
-    const chosen = (saved ? selectExecutor(this.executors, saved) : null)
-      ?? selectExecutor(this.executors);
-    if (!chosen) return;
-    if (saved && saved !== chosen.id) {
+    const adopted = adoptExecutor(this.executors, saved);
+    if (!adopted) return;
+    if (adopted.switched) {
+      this.bindConversation(adopted.executor, true);
+      return;
+    }
+    this.store.setMeta("executor_id", adopted.executor.id);
+  }
+
+  /** Manual and automatic executor changes both open a new conversation chain. */
+  private bindConversation(chosen: ExecutorChoice, handover: boolean): void {
+    const previous = this.store.meta("executor_id");
+    const opened = this.switchChain
+      ? { chainId: this.switchChain, day: chainDay(this.now()) }
+      : openFrontChain(this.createId, this.now());
+    this.switchChain = null;
+    this.store.setMeta("executor_id", chosen.id);
+    this.store.setMeta("front_chain", opened.chainId);
+    this.store.setMeta("front_chain_day", opened.day);
+    this.store.setMeta("executor_notice", "");
+    if (handover && previous && previous !== chosen.id) {
       this.system("handover", `从这里起由 ${chosen.label} 接手`);
     }
-    this.store.setMeta("executor_id", chosen.id);
   }
 
   private dailyOperationFor(
@@ -722,7 +783,7 @@ export class PersonalAgent {
   }
 
   /** A similar task is a question, not a receipt. Only these three replies change it. */
-  private async consumeDailyChoice(bubble: { id: string; body: string }): Promise<boolean> {
+  private async consumeDailyChoice(bubble: BubbleRecord): Promise<boolean> {
     const raw = this.store.meta("daily-choice");
     if (!raw) return false;
     const phrase = bubble.body.trim();
@@ -734,7 +795,10 @@ export class PersonalAgent {
       return false;
     }
     const daily = dailyRequest(`每天 ${choice.time} 调研 ${choice.topic}`);
-    const executor = selectExecutor(this.executors, this.store.meta("executor_id") ?? undefined);
+    const executor = selectExecutor(
+      this.executors,
+      routeExecutorId(bubble) ?? this.store.meta("executor_id") ?? undefined,
+    );
     if (!daily || !executor) return false;
     let reply: string;
     try {
@@ -802,16 +866,16 @@ export class PersonalAgent {
       return;
     }
     if (this.unconfirmedFrontStart()) return;
-    const next = this.store.nextPending();
+    const next = this.nextReadyMessage();
     if (!next) return;
     if (next.note === SEQUENCE_WAIT_NOTE) this.store.updateBubble(next.id, { note: null });
-    const savedChain = next.start_request ? parseStartRequest(next.start_request)?.chainId : null;
-    const queuedChain = savedChain ?? bubbleRoute(next)?.chainId ?? this.store.meta("front_chain");
-    if (this.chainPending(queuedChain)) return;
     if (!next.start_request && await this.consumeDailyChoice(next)) return;
     const daily = !next.start_request && dailyRequest(next.body);
     if (daily) {
-      const executor = selectExecutor(this.executors, this.store.meta("executor_id") ?? undefined);
+      const executor = selectExecutor(
+        this.executors,
+        routeExecutorId(next) ?? this.store.meta("executor_id") ?? undefined,
+      );
       if (!executor || this.preferredExecutor) return;
       const operation = this.dailyOperationFor(daily, next.id, executor.id);
       const flow = operation.flow;
@@ -896,6 +960,40 @@ export class PersonalAgent {
     }
   }
 
+  /** Pick the next message that can run, and leave offline sessions waiting without blocking others. */
+  private nextReadyMessage(): BubbleRecord | null {
+    const plan = planReadyMessage(this.store.runnablePending(), {
+      available: (executorId) => !executorId || Boolean(selectExecutor(this.executors, executorId)),
+      chainBusy: (chainId) => this.chainPending(chainId),
+      currentChain: this.store.meta("front_chain"),
+      holdWhenUnavailable: (bubble) => !bubble.client_id?.startsWith("continue-"),
+    });
+    for (const item of plan.waiting) {
+      if (item.bubble.note !== item.note) this.store.updateBubble(item.bubble.id, { note: item.note });
+    }
+    if (plan.next && (plan.next.note === EXECUTOR_WAIT_NOTE || plan.next.note === "等上一轮结果写完")) {
+      this.store.updateBubble(plan.next.id, { note: null });
+      plan.next.note = null;
+    }
+    if (!plan.next && plan.waiting.length === 0 && this.store.nextPending() && !selectExecutor(this.executors)) {
+      if (this.store.meta("executor_notice") !== "missing") {
+        this.system("text", "还没有能对话的执行器");
+        this.store.setMeta("executor_notice", "missing");
+      }
+    }
+    return plan.next;
+  }
+
+  private queuedRoute(): { executorId: string | null; chainId: string | null } {
+    const currentExecutor = this.store.meta("executor_id");
+    const currentChain = this.store.meta("front_chain");
+    if (this.preferredExecutor && this.preferredExecutor !== currentExecutor) {
+      if (!this.switchChain) this.switchChain = `front-${this.createId()}`;
+      return { executorId: this.preferredExecutor, chainId: this.switchChain };
+    }
+    return { executorId: currentExecutor, chainId: currentChain };
+  }
+
   private frontStart(bubble: BubbleRecord): StartRunInput | null {
     if (this.preferredExecutor) return null;
     const stored = bubble.start_request ? parseStartRequest(bubble.start_request) : null;
@@ -903,6 +1001,10 @@ export class PersonalAgent {
     const route = bubbleRoute(bubble);
     const executor = selectExecutor(this.executors, route?.executorId ?? this.store.meta("executor_id") ?? undefined);
     const turn = this.frontTurnFor(route, executor);
+    if (!executor && route && selectExecutor(this.executors)) {
+      if (bubble.note !== EXECUTOR_WAIT_NOTE) this.store.updateBubble(bubble.id, { note: EXECUTOR_WAIT_NOTE });
+      return null;
+    }
     if (!executor || !turn) {
       if (this.store.meta("executor_notice") !== "missing") {
         this.system("text", "还没有能对话的执行器");
@@ -1515,9 +1617,14 @@ export class PersonalAgent {
     const continueRequest = this.isContinueRequest(request);
     const rejected = error instanceof KernelRequestError && error.httpStatus >= 400 && error.httpStatus < 500;
     const uncertain = error instanceof KernelRequestError && error.code === "execution_start_uncertain";
-    const reconciling = continueRequest && bubble.turn_state === "running" && Boolean(bubble.note);
     const unavailable = error instanceof KernelRequestError && error.code === "executor_unavailable";
-    if (rejected && reconciling && unavailable) {
+    if (keepUnknownContinue({
+      continueRequest,
+      turnState: bubble.turn_state,
+      note: bubble.note,
+      rejected,
+      unavailable,
+    })) {
       const detail = error instanceof Error && error.message ? error.message : "连接中断";
       this.store.updateBubble(bubble.id, { turn_state: "running", note: `${START_WAIT_NOTE}：${detail}` });
       return;
@@ -2544,8 +2651,8 @@ export class PersonalAgent {
       client_request_id: null,
       steer_run_id: null,
       start_request: null,
-      target_executor_id: this.store.meta("executor_id"),
-      target_chain_id: this.store.meta("front_chain"),
+      target_executor_id: this.queuedRoute().executorId,
+      target_chain_id: this.queuedRoute().chainId,
       seq,
       created_at: this.stamp(),
     };
@@ -2661,16 +2768,6 @@ function orderBubbles(rows: BubbleRecord[]): BubbleRecord[] {
 
 function sourceCursorKey(threadId: string): string {
   return `source_cursor:${threadId}`;
-}
-
-function chainDay(now: Date): string {
-  const shifted = new Date(now.getTime() - 4 * 60 * 60 * 1000);
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(shifted);
 }
 
 function starterSuggestions(threads: Array<{ title: string }>): string[] {

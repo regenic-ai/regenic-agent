@@ -26,3 +26,12 @@ export function routeMatchesRun(
 ): boolean {
   return route != null && route.executorId === run.executor_id && route.chainId === run.chain_id;
 }
+
+/** Daily research and ordinary turns share the executor saved at enqueue. */
+export function routeExecutorId(bubble: {
+  target_executor_id?: string | null;
+  target_chain_id?: string | null;
+  start_request?: string | null;
+}): string | null {
+  return bubbleRoute(bubble)?.executorId ?? bubble.target_executor_id?.trim() ?? null;
+}

@@ -608,6 +608,125 @@ describe("personal agent", () => {
     }
   });
 
+  it("binds a queued daily task to the executor chosen when it was sent", async () => {
+    const { agent, kernel } = await openAgent();
+    const flows = [];
+    kernel.ensureDailyFlow = async (flow) => {
+      flows.push(flow);
+      return { outcome: "confirmed", id: "flow-daily", schedule: "每天 09:00" };
+    };
+    try {
+      await agent.switchExecutor("inst-b");
+      await agent.postMessage("一", "daily-live");
+      const liveId = kernel.starts[0].returned.run_id;
+      await agent.switchExecutor("inst-a");
+      await agent.acceptMessage("每天 09:00 调研 消息可靠性", "daily-queued");
+      await agent.poll();
+      assert.equal(flows.length, 0);
+      const queued = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "daily-queued");
+      assert.equal(queued.turn_state, "pending");
+      assert.equal(queued.target_executor_id, "inst-a");
+      await agent.switchExecutor("inst-b");
+      kernel.complete(liveId, "SAY\n收到");
+      await agent.poll();
+      assert.equal(flows.length, 1);
+      assert.equal(flows[0].config.handler.executor_type, "inst-a");
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("opens a new chain when the saved executor goes offline", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.switchExecutor("inst-b");
+      await agent.postMessage("先在 B", "auto-b");
+      const first = kernel.starts[0];
+      kernel.complete(first.returned.run_id, "SAY\n收到");
+      await agent.poll();
+      const available = kernel.listExecutors.bind(kernel);
+      kernel.listExecutors = async () => (await available()).filter((item) => item.id !== "inst-b");
+      await agent.poll();
+      assert.equal(agent.snapshot().executor_id, "inst-a");
+      await agent.postMessage("改到 A", "auto-a");
+      assert.equal(kernel.starts.length, 2);
+      assert.equal(kernel.starts[1].executorId, "inst-a");
+      assert.notEqual(kernel.starts[1].chainId, first.chainId);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("lets a later message run while an earlier executor stays offline", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    let closed = false;
+    try {
+      await agent.switchExecutor("inst-b");
+      await agent.postMessage("B 在跑", "offline-live");
+      const liveId = kernel.starts[0].returned.run_id;
+      await agent.switchExecutor("inst-a");
+      await agent.acceptMessage("给 A", "offline-a");
+      await agent.poll();
+      const available = kernel.listExecutors.bind(kernel);
+      kernel.listExecutors = async () => (await available()).filter((item) => item.id !== "inst-a");
+      kernel.complete(liveId, "SAY\n收到");
+      await agent.poll();
+      const waiting = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "offline-a");
+      assert.equal(waiting.turn_state, "pending");
+      assert.match(waiting.note, /原来的执行器暂时不在/);
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body === "还没有能对话的执行器"), false);
+      await agent.postMessage("给 B", "offline-b");
+      assert.equal(kernel.starts.length, 2);
+      assert.equal(kernel.starts[1].executorId, "inst-b");
+      assert.match(kernel.starts[1].task, /给 B/);
+      assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "offline-a").turn_state, "pending");
+      agent.close();
+      closed = true;
+
+      const restarted = new PersonalAgent({ dataDir, kernel, now: () => new Date("2026-12-16T07:00:00.000Z") });
+      await restarted.start();
+      kernel.complete(kernel.starts[1].returned.run_id, "SAY\n收到 B");
+      await restarted.poll();
+      await restarted.postMessage("B 再一句", "offline-b2");
+      assert.equal(kernel.starts.at(-1).executorId, "inst-b");
+      kernel.complete(kernel.starts.at(-1).returned.run_id, "SAY\n收到 B2");
+      await restarted.poll();
+      assert.equal(restarted.snapshot().bubbles.find((bubble) => bubble.client_id === "offline-a").turn_state, "pending");
+      const held = restarted.snapshot().bubbles.find((bubble) => bubble.client_id === "offline-a");
+      await restarted.retargetQueued(held.id);
+      assert.equal(kernel.starts.at(-1).executorId, "inst-b");
+      assert.match(kernel.starts.at(-1).task, /给 A/);
+      restarted.close();
+    } finally {
+      if (!closed) agent.close();
+    }
+  });
+
+  it("cancels a queued message whose executor is offline", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.switchExecutor("inst-b");
+      await agent.postMessage("B 在跑", "cancel-live");
+      const liveId = kernel.starts[0].returned.run_id;
+      await agent.switchExecutor("inst-a");
+      await agent.acceptMessage("给 A", "cancel-a");
+      await agent.poll();
+      const available = kernel.listExecutors.bind(kernel);
+      kernel.listExecutors = async () => (await available()).filter((item) => item.id !== "inst-a");
+      kernel.complete(liveId, "SAY\n收到");
+      await agent.poll();
+      const waiting = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "cancel-a");
+      await agent.cancelQueued(waiting.id);
+      assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "cancel-a").turn_state, "done");
+      assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "cancel-a").note, "已取消");
+      await agent.postMessage("给 B", "cancel-b");
+      assert.equal(kernel.starts.at(-1).executorId, "inst-b");
+      assert.equal(kernel.starts.some((item) => String(item.task).includes("给 A")), false);
+    } finally {
+      agent.close();
+    }
+  });
+
   it("exposes truthful front-turn activity and waiting states", async () => {
     const { agent, kernel } = await openAgent();
     try {
@@ -4173,6 +4292,10 @@ describe("personal agent", () => {
     assert.match(page, /已交给应用/);
     assert.match(page, /data-act="stop"/);
     assert.match(page, /\/api\/tasks\//);
+    assert.match(page, /data-act="retarget"/);
+    assert.match(page, /data-act="cancel-queued"/);
+    assert.match(page, /改到当前执行器/);
+    assert.match(page, /继续等待/);
     assert.match(page, /正在发送/);
     assert.match(page, /结果还没确认/);
     assert.match(page, /查看原会话/);

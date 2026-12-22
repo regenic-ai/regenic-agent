@@ -735,6 +735,16 @@ export function agentPageHtml(): string {
         await refresh();
         return;
       }
+      if (button.dataset.act === "wait-queued") {
+        return;
+      }
+      if (button.dataset.act === "retarget" || button.dataset.act === "cancel-queued") {
+        button.disabled = true;
+        const action = button.dataset.act === "retarget" ? "retarget" : "cancel";
+        await fetch("/api/messages/" + encodeURIComponent(button.dataset.bubble || "") + "/" + action, { method: "POST" });
+        await refresh();
+        return;
+      }
       const card = button.closest("[data-card]");
       if (button.dataset.act === "suggest") {
         const text = (button.dataset.text || "").trim();
@@ -1007,7 +1017,10 @@ export function agentPageHtml(): string {
           ? '<div class="bubble agent"><div class="activity ' + state + '" role="status"><span class="activity-dot" aria-hidden="true"></span>' + label
             + (meta ? '<span class="activity-meta">' + escapeText(meta) + "</span>" : "") + '</div></div>'
           : "";
-        return '<div class="bubble ' + klass + '"' + client + ">" + escapeText(body) + note + "</div>" + indicator;
+        const waitActions = bubble.role === "user" && bubble.turn_state === "pending" && status === "原来的执行器暂时不在，这条会等它回来"
+          ? '<div class="card-actions"><button class="quiet" data-act="wait-queued" data-bubble="' + escapeAttr(bubble.id) + '" type="button">继续等待</button> <button data-act="retarget" data-bubble="' + escapeAttr(bubble.id) + '" type="button">改到当前执行器</button> <button class="quiet" data-act="cancel-queued" data-bubble="' + escapeAttr(bubble.id) + '" type="button">取消</button></div>'
+          : "";
+        return '<div class="bubble ' + klass + '"' + client + ">" + escapeText(body) + note + waitActions + "</div>" + indicator;
       }
       const thread = card.payload && card.payload.thread_id
         ? ' data-thread="' + escapeAttr(card.payload.thread_id) + '"'

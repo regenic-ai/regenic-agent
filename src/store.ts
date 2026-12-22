@@ -344,6 +344,14 @@ export class AgentStore {
     return this.pendingPlan().next;
   }
 
+  /** Pending user messages whose earlier sequence is already stored. */
+  runnablePending(): BubbleRecord[] {
+    const waiting = new Set(this.pendingPlan().waiting.map((row) => row.id));
+    return this.bubbles()
+      .filter((row) => row.role === "user" && row.turn_state === "pending" && !waiting.has(row.id))
+      .sort(comparePending);
+  }
+
   /** Messages whose earlier sequence has not arrived yet. */
   blockedPending(): BubbleRecord[] {
     return this.pendingPlan().waiting;
