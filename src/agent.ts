@@ -1313,6 +1313,16 @@ export class PersonalAgent {
     this.store.updateCard(cardId, { payload });
   }
 
+  private showCloseReason(run: RunRecord, reason: string): void {
+    const thread = run.source_thread_id?.trim() || "";
+    const where = thread ? `原会话是 ${thread}。` : `运行 ${run.run_id} 还没有可打开的原会话。`;
+    const body = `${reason}。${where}不会重新执行。`;
+    const bubbleId = `b-${run.run_id}-close`;
+    this.clearUnresolved(run.run_id);
+    const bubble = this.system("card", body, null, bubbleId);
+    if (bubble.body !== body) this.store.updateBubble(bubble.id, { body });
+  }
+
   private clearEmptyResult(runId: string): void {
     this.store.deleteCard(`card-${runId}-empty`);
     this.store.deleteBubble(`b-${runId}-empty`);
@@ -1465,7 +1475,10 @@ export class PersonalAgent {
       && snapshot.status === "completed"
       && !summary.trim()
       && !this.messages.usesResultList(fresh);
-    if (!stopped && !awaitingTaskResult) {
+    const closeReason = closeReasonOf(snapshot.status, summary);
+    if (!stopped && closeReason && local.role === "front") {
+      this.showCloseReason(fresh, closeReason);
+    } else if (!stopped && !awaitingTaskResult) {
       await this.applyText(fresh, summary, { skipSay: this.messages.usesResultList(fresh) });
     }
     if (parseAgentText(summary).some((action) =>
@@ -2362,6 +2375,15 @@ function remoteStopLine(value: string | undefined): string {
   if (value === "unsupported") return "本地已停止，远端可能还在收尾";
   if (value === "not_running") return "没有在跑";
   return "已停止";
+}
+
+/** A verified end without an answer. The summary is a reason, not a reply to execute. */
+function closeReasonOf(status: string, summary: string): string | undefined {
+  const text = summary.trim();
+  if (status === "failed" && text) return text;
+  if (status === "cancelled" && text) return text;
+  if (status === "completed" && text === "这一轮没有新的回答") return text;
+  return undefined;
 }
 
 function finishedStopLine(status: string): string {

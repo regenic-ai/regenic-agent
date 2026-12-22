@@ -673,6 +673,32 @@ describe("personal agent", () => {
     restarted.close();
   });
 
+  it("shows a verified failure reason once and lets the next message start", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.postMessage("看失败原因", "turn-fail-reason");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.pushItem(runId, { seq: 1, kind: "source", body: { thread_id: "sess-reason", output: "unresolved" } });
+    await agent.poll();
+    kernel.runs.get(runId).status = "failed";
+    kernel.runs.get(runId).summary = "这一轮失败：failed";
+    await agent.poll();
+    const notice = agent.snapshot().bubbles.find((bubble) => bubble.id === `b-${runId}-close`);
+    assert.match(notice.body, /这一轮失败：failed/);
+    assert.match(notice.body, /原会话是 sess-reason/);
+    assert.match(notice.body, /不会重新执行/);
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("SAY")), false);
+    await agent.postMessage("下一件", "after-fail");
+    await agent.poll();
+    assert.equal(kernel.starts.length, 2);
+    assert.match(kernel.starts[1].task, /下一件/);
+    agent.close();
+    const restarted = new PersonalAgent({ dataDir, kernel });
+    await restarted.start();
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.id === `b-${runId}-close`).length, 1);
+    assert.equal(kernel.starts.length, 2);
+    restarted.close();
+  });
+
   it("reads an executor failure claim without starting another run", async () => {
     const { agent, kernel } = await openAgent();
     await agent.postMessage("看声称", "claim-fail");
