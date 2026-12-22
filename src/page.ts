@@ -1044,6 +1044,9 @@ export function agentPageHtml(): string {
         ).join(" ");
       }
       if (card.type === "source") {
+        if (card.payload && card.payload.output === "truncated" && card.status === "open") {
+          return '<div class="card-actions"><button data-act="continue" type="button">继续这一轮</button></div>';
+        }
         const open = card.payload && card.payload.output === "unresolved" && card.status === "open";
         const waiting = open && Boolean(card.payload.requested);
         const disabled = waiting ? " disabled" : "";

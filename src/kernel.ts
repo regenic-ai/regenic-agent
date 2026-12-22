@@ -22,6 +22,10 @@ export interface RunSnapshot {
   status: string;
   remote_stop?: string;
   summary?: string;
+  /** Structured outcome. Absent on an older kernel. */
+  result_kind?: "message" | "quiet" | "empty" | "error" | "truncated";
+  /** Native end reason. Absent when the kernel did not report one. */
+  result_reason?: string;
   /** Verified session the kernel attached to this run. Absent when it has none. */
   source_thread_id?: string;
   questions: RunQuestion[];
@@ -236,7 +240,8 @@ export interface ScheduleDelivery {
   scope?: "occurrence" | "message";
   /** Visible text. Empty means this trigger has nothing new. */
   body: string | null;
-  disposition: "notify" | "quiet" | "cancelled";
+  disposition: "notify" | "quiet" | "cancelled" | "failed";
+  result_kind?: "message" | "quiet" | "empty" | "error" | "truncated";
 }
 
 export interface KernelPort {
@@ -500,7 +505,7 @@ function readOneScheduleDelivery(row: unknown): ScheduleDelivery | null {
   const destinationId = stringField(item.destination_id);
   const disposition = item.disposition;
   if (!key || !scheduleId || !runId || !destinationId) return null;
-  if (disposition !== "notify" && disposition !== "quiet" && disposition !== "cancelled") return null;
+  if (disposition !== "notify" && disposition !== "quiet" && disposition !== "cancelled" && disposition !== "failed") return null;
   const text = item.body;
   if (text !== null && text !== undefined && typeof text !== "string") return null;
   const appId = optionalIdentity(item.app_id);
@@ -522,6 +527,9 @@ function readOneScheduleDelivery(row: unknown): ScheduleDelivery | null {
     ...(scope ? { scope } : {}),
     body: typeof text === "string" ? text : null,
     disposition,
+    ...(item.result_kind === "message" || item.result_kind === "quiet" || item.result_kind === "empty" || item.result_kind === "error" || item.result_kind === "truncated"
+      ? { result_kind: item.result_kind }
+      : {}),
   };
 }
 
@@ -836,6 +844,10 @@ function snapshotFrom(value: unknown): RunSnapshot {
     status: stringField(record.status),
     ...(typeof record.remote_stop === "string" ? { remote_stop: record.remote_stop } : {}),
     ...(typeof result.summary === "string" ? { summary: result.summary } : {}),
+    ...(result.kind === "message" || result.kind === "quiet" || result.kind === "empty" || result.kind === "error" || result.kind === "truncated"
+      ? { result_kind: result.kind }
+      : {}),
+    ...(typeof result.reason === "string" && result.reason.trim() ? { result_reason: result.reason.trim() } : {}),
     ...(threadIdOf(asRecord(record.source).thread_id)
       ? { source_thread_id: threadIdOf(asRecord(record.source).thread_id) }
       : {}),

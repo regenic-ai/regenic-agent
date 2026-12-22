@@ -27,7 +27,7 @@ export class DeliverySync {
     const destinationId = delivery.destination_id.trim();
     if (!key || !scheduleId || !runId || !destinationId) return;
     const body = delivery.body?.trim() ?? "";
-    const disposition = delivery.disposition === "notify" && !body ? "quiet" : delivery.disposition;
+    const disposition = delivery.disposition === "notify" && !body && delivery.result_kind !== "truncated" ? "quiet" : delivery.disposition;
     if (delivery.scope === "occurrence" && (disposition === "quiet" || disposition === "cancelled")) {
       const hold = holdKey(delivery);
       if (hold) this.store.setMeta(hold, disposition);
@@ -52,7 +52,7 @@ export class DeliverySync {
         this.store.updateDelivery(key, { disposition, shown: 0, ...(identity ? { message_id: identity } : {}) });
         return;
       }
-      if (disposition !== "notify") return;
+      if (disposition !== "notify" && disposition !== "failed") return;
       if (revision < (existing.revision ?? 0)) {
         if (identity) this.store.updateDelivery(key, { message_id: identity });
         return;
@@ -70,6 +70,7 @@ export class DeliverySync {
         disposition,
         revision,
         shown: 0,
+        result_kind: delivery.result_kind ?? null,
         ...(identity ? { message_id: identity } : {}),
       });
       return;
@@ -89,6 +90,7 @@ export class DeliverySync {
         revision,
         body: body || null,
         disposition,
+        result_kind: delivery.result_kind ?? null,
         shown: 0,
         created_at: this.stamp(),
       });
@@ -101,7 +103,12 @@ export class DeliverySync {
    */
   project(): void {
     for (const row of this.store.deliveries()) {
-      if (row.shown || row.disposition !== "notify") continue;
+      if (row.shown) continue;
+      if (row.disposition === "failed") {
+        this.projectFailure(row);
+        continue;
+      }
+      if (row.disposition !== "notify") continue;
       const body = row.body?.trim() ?? "";
       if (!body) continue;
       // Unattended flows use REPLY as a standalone header. Routing and
@@ -113,7 +120,9 @@ export class DeliverySync {
       const target = this.resolve(row.destination_id, row.schedule_id);
       if (!target.known) continue;
       const title = this.store.meta(dailyTitleKey(row.schedule_id))?.trim() || "";
-      const text = cited(visible, title || verifiedRequest(row.request_id, target.bubble));
+      const text = row.result_kind === "truncated"
+        ? cited(`${visible}\n回答已截断`, title || verifiedRequest(row.request_id, target.bubble))
+        : cited(visible, title || verifiedRequest(row.request_id, target.bubble));
       this.store.transaction(() => {
         const current = this.store.delivery(row.key);
         if (!current || current.shown || current.disposition !== "notify" || this.held(current)) return;
@@ -128,6 +137,29 @@ export class DeliverySync {
    * make an unknown destination deliverable. It is used as the citation only
    * when that message belongs to the destination that was just confirmed.
    */
+  private projectFailure(row: { key: string; schedule_id: string; destination_id: string; body: string | null; app_id?: string | null }): void {
+    if (row.app_id && row.app_id !== "regenic.agent") return;
+    const target = this.resolve(row.destination_id, row.schedule_id);
+    if (!target.known) return;
+    const title = this.store.meta(dailyTitleKey(row.schedule_id))?.trim() || "定时任务";
+    const reason = row.body?.trim() || "failed";
+    const earlier = this.store.deliveries().some((item) =>
+      item.key !== row.key
+      && item.schedule_id === row.schedule_id
+      && item.disposition === "failed"
+      && item.shown === 1);
+    const body = earlier
+      ? `${title} 连续失败：${reason}。不会重新执行。`
+      : `${title} 失败：${reason}。已记在任务里，不会重新执行。`;
+    this.store.transaction(() => {
+      const current = this.store.delivery(row.key);
+      if (!current || current.shown || current.disposition !== "failed") return;
+      this.store.updateDelivery(row.key, { shown: 1 });
+      if (earlier) this.show(body, `b-del-${row.key}`);
+      else if (target.bubble) this.store.updateBubble(target.bubble.id, { note: body });
+    });
+  }
+
   private held(row: { app_id?: string | null; destination_id: string; schedule_id: string; occurrence_id?: string | null }): boolean {
     const key = holdKey(row);
     if (!key) return false;

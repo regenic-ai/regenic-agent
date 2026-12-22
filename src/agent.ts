@@ -12,7 +12,7 @@ import { nextTaskFace } from "./task-state";
 import { parseStartRequest } from "./start-request";
 import { MemoryFiles } from "./memory";
 import { dropStoredOutgoing, readOutgoing, rememberOutgoing } from "./outbox";
-import { chatEnvelope, composeInstruction, parseAgentText, parseLegacyAgentText, recentConversationContext, type AgentAction } from "./protocol";
+import { chatEnvelope, composeInstruction, displayReply, parseAgentText, parseLegacyAgentText, recentConversationContext, type AgentAction } from "./protocol";
 import {
   protocolFollowUp,
   protocolQuestion,
@@ -474,7 +474,7 @@ export class PersonalAgent {
       } catch (error) {
         const current = this.store.runs().find((item) => item.run_id === run.run_id) ?? run;
         if (error instanceof KernelRequestError && error.httpStatus === 404 && !current.applied) {
-          if (current.summary) await this.applyText(current, current.summary);
+          if (current.summary && !statusOnlyResult(current.result_kind)) await this.applyText(current, current.summary);
           this.finishRun(current);
           this.store.updateRun(current.run_id, { status: "failed", applied: 1 });
         } else if (TERMINAL.has(current.status) && !current.applied) {
@@ -1207,7 +1207,8 @@ export class PersonalAgent {
 
   /** Saved result messages, or the summary when no result list exists. Display only. */
   private projectSealedReplies(run: RunRecord, summary: string): void {
-    if (!this.messages.usesResultList(run)) {
+    // Quiet, empty, failure, and truncation are status. Their summary is not a reply to parse.
+    if (!statusOnlyResult(run.result_kind) && !this.messages.usesResultList(run)) {
       const actions = run.parser_version === 1 ? parseLegacyAgentText(summary) : parseAgentText(summary);
       actions.forEach((action, index) => {
         if (action.type === "say") this.messages.showPrimary(run, index, action.text, run.task_id);
@@ -1311,6 +1312,36 @@ export class PersonalAgent {
       return;
     }
     this.store.updateCard(cardId, { payload });
+  }
+
+  private showTruncatedContinue(run: RunRecord, summary: string): void {
+    const partial = displayReply(summary).body.trim();
+    if (partial && partial !== "QUIET") {
+      this.messages.showPrimary(run, 0, `${partial}\n回答已截断`, null);
+    }
+    const thread = run.source_thread_id?.trim() || "";
+    const cardId = `card-${run.run_id}-continue`;
+    if (this.store.card(cardId)) return;
+    const bubble = this.system("card", "回答已截断。可以继续这一轮，不会自动重跑。", null, `b-${run.run_id}-continue`);
+    this.store.insertCard({
+      id: cardId,
+      bubble_id: bubble.id,
+      type: "source",
+      status: "open",
+      run_id: run.run_id,
+      question_id: null,
+      client_request_id: null,
+      payload: JSON.stringify({ output: "truncated", thread_id: thread || null, run_id: run.run_id }),
+    });
+  }
+
+  async continueTruncated(cardId: string): Promise<void> {
+    const card = this.store.card(cardId);
+    if (!card || card.status !== "open") return;
+    const payload = JSON.parse(card.payload) as { output?: string; run_id?: string };
+    if (payload.output !== "truncated") return;
+    this.store.updateCard(card.id, { status: "done" });
+    await this.postMessage("继续刚才被截断的回答", `continue-${card.id}`);
   }
 
   private showCloseReason(run: RunRecord, reason: string): void {
@@ -1435,6 +1466,7 @@ export class PersonalAgent {
     this.store.updateRun(local.run_id, {
       status: snapshot.status,
       ...(terminalSummary ? { summary: terminalSummary } : {}),
+      ...(snapshot.result_kind ? { result_kind: snapshot.result_kind } : {}),
     });
     if (terminalSummary) local.summary = terminalSummary;
     const caughtUp = await this.pullItems(local);
@@ -1475,8 +1507,13 @@ export class PersonalAgent {
       && snapshot.status === "completed"
       && !summary.trim()
       && !this.messages.usesResultList(fresh);
-    const closeReason = closeReasonOf(snapshot.status, summary);
-    if (!stopped && closeReason && local.role === "front") {
+    const closeReason = closeReasonOf(snapshot);
+    if (!stopped && snapshot.result_kind === "quiet" && local.role === "front") {
+      this.clearUnresolved(fresh.run_id);
+    } else if (!stopped && snapshot.result_kind === "truncated" && local.role === "front") {
+      this.showTruncatedContinue(fresh, summary);
+      this.clearUnresolved(fresh.run_id);
+    } else if (!stopped && closeReason && local.role === "front") {
       this.showCloseReason(fresh, closeReason);
     } else if (!stopped && !awaitingTaskResult) {
       await this.applyText(fresh, summary, { skipSay: this.messages.usesResultList(fresh) });
@@ -2377,12 +2414,21 @@ function remoteStopLine(value: string | undefined): string {
   return "已停止";
 }
 
-/** A verified end without an answer. The summary is a reason, not a reply to execute. */
-function closeReasonOf(status: string, summary: string): string | undefined {
-  const text = summary.trim();
-  if (status === "failed" && text) return text;
-  if (status === "cancelled" && text) return text;
-  if (status === "completed" && text === "这一轮没有新的回答") return text;
+/** Quiet, empty, failure, and truncation are status. Their text is not an instruction. */
+function statusOnlyResult(kind: string | null | undefined): boolean {
+  return kind === "quiet" || kind === "empty" || kind === "error" || kind === "truncated";
+}
+
+/** A verified end without an answer. The kind decides this, not the wording. */
+function closeReasonOf(snapshot: { status: string; summary?: string; result_kind?: string; result_reason?: string }): string | undefined {
+  const kind = snapshot.result_kind;
+  const reason = snapshot.result_reason?.trim() || snapshot.summary?.trim() || "";
+  if (kind === "quiet") return "";
+  if (kind === "empty") return "这一轮没有新的回答";
+  if (kind === "error") return reason || (snapshot.status === "cancelled" ? "cancelled" : "failed");
+  if (kind === "truncated") return "回答已截断";
+  if (!kind && snapshot.status === "failed" && reason) return reason;
+  if (!kind && snapshot.status === "cancelled" && reason) return reason;
   return undefined;
 }
 

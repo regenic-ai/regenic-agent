@@ -87,6 +87,11 @@ async function handle(
       send(response, 200, agent.snapshot());
       return;
     }
+    if (request.method === "POST" && card?.[2] === "continue") {
+      await agent.continueTruncated(decodeURIComponent(card[1] ?? ""));
+      send(response, 200, agent.snapshot());
+      return;
+    }
     if (request.method === "POST" && card?.[2] === "release") {
       await agent.releaseUnresolved(decodeURIComponent(card[1] ?? ""));
       send(response, 200, agent.snapshot());

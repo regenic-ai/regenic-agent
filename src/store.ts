@@ -38,6 +38,8 @@ export interface RunRecord {
   /** Latest structured transcript face: working, awaiting_user, or ended. */
   activity_state: string | null;
   summary: string | null;
+  /** Structured outcome from the kernel. Null when the kernel did not report one. */
+  result_kind?: "message" | "quiet" | "empty" | "error" | "truncated" | null;
   /** Session the kernel attached to this run. Null when the run has no openable source. */
   source_thread_id: string | null;
   /**
@@ -77,7 +79,8 @@ export interface DeliveryRecord {
   occurrence_id?: string | null;
   scope?: "occurrence" | "message" | null;
   body: string | null;
-  disposition: "notify" | "quiet" | "cancelled";
+  disposition: "notify" | "quiet" | "cancelled" | "failed";
+  result_kind?: "message" | "quiet" | "empty" | "error" | "truncated" | null;
   shown: number;
   created_at: string;
 }
@@ -198,6 +201,7 @@ export class AgentStore {
     this.ensureColumn("runs", "activity_state", "ALTER TABLE runs ADD COLUMN activity_state TEXT");
     this.ensureColumn("runs", "more_messages", "ALTER TABLE runs ADD COLUMN more_messages TEXT");
     this.ensureColumn("runs", "last_item_at", "ALTER TABLE runs ADD COLUMN last_item_at TEXT");
+    this.ensureColumn("runs", "result_kind", "ALTER TABLE runs ADD COLUMN result_kind TEXT");
     this.ensureColumn("tasks", "start_request", "ALTER TABLE tasks ADD COLUMN start_request TEXT");
     this.ensureColumn("bubbles", "start_request", "ALTER TABLE bubbles ADD COLUMN start_request TEXT");
     this.ensureColumn("bubbles", "seq", "ALTER TABLE bubbles ADD COLUMN seq INTEGER");
@@ -207,6 +211,7 @@ export class AgentStore {
     this.ensureColumn("deliveries", "revision", "ALTER TABLE deliveries ADD COLUMN revision INTEGER");
     this.ensureColumn("deliveries", "occurrence_id", "ALTER TABLE deliveries ADD COLUMN occurrence_id TEXT");
     this.ensureColumn("deliveries", "scope", "ALTER TABLE deliveries ADD COLUMN scope TEXT");
+    this.ensureColumn("deliveries", "result_kind", "ALTER TABLE deliveries ADD COLUMN result_kind TEXT");
   }
 
   transaction(work: () => void): void {
@@ -356,12 +361,12 @@ export class AgentStore {
 
   updateRun(
     runId: string,
-    patch: Partial<Pick<RunRecord, "status" | "applied" | "apply_cursor" | "activity_seen" | "activity_state" | "summary" | "source_thread_id" | "output_state" | "more_messages" | "last_item_at" | "items_cursor">>,
+    patch: Partial<Pick<RunRecord, "status" | "applied" | "apply_cursor" | "activity_seen" | "activity_state" | "summary" | "result_kind" | "source_thread_id" | "output_state" | "more_messages" | "last_item_at" | "items_cursor">>,
   ): void {
     const current = this.one<RunRecord>(`SELECT * FROM runs WHERE run_id = ?`, runId);
     if (!current) return;
     this.db.prepare(`
-      UPDATE runs SET status = ?, applied = ?, apply_cursor = ?, activity_seen = ?, activity_state = ?, summary = ?, source_thread_id = ?, output_state = ?, more_messages = ?, last_item_at = ?, items_cursor = ? WHERE run_id = ?
+      UPDATE runs SET status = ?, applied = ?, apply_cursor = ?, activity_seen = ?, activity_state = ?, summary = ?, result_kind = ?, source_thread_id = ?, output_state = ?, more_messages = ?, last_item_at = ?, items_cursor = ? WHERE run_id = ?
     `).run(
       patch.status ?? current.status,
       patch.applied ?? current.applied,
@@ -369,6 +374,7 @@ export class AgentStore {
       patch.activity_seen ?? current.activity_seen,
       patch.activity_state === undefined ? current.activity_state : patch.activity_state,
       patch.summary === undefined ? current.summary : patch.summary,
+      patch.result_kind === undefined ? current.result_kind ?? null : patch.result_kind,
       patch.source_thread_id === undefined ? current.source_thread_id : patch.source_thread_id,
       patch.output_state === undefined ? current.output_state : patch.output_state,
       patch.more_messages === undefined ? current.more_messages : patch.more_messages,
@@ -407,18 +413,19 @@ export class AgentStore {
 
   updateDelivery(
     key: string,
-    patch: Partial<Pick<DeliveryRecord, "body" | "disposition" | "shown" | "revision" | "message_id">>,
+    patch: Partial<Pick<DeliveryRecord, "body" | "disposition" | "shown" | "revision" | "message_id" | "result_kind">>,
   ): void {
     const current = this.delivery(key);
     if (!current) return;
     this.db.prepare(`
-      UPDATE deliveries SET body = ?, disposition = ?, shown = ?, revision = ?, message_id = ? WHERE key = ?
+      UPDATE deliveries SET body = ?, disposition = ?, shown = ?, revision = ?, message_id = ?, result_kind = ? WHERE key = ?
     `).run(
       patch.body === undefined ? current.body : patch.body,
       patch.disposition ?? current.disposition,
       patch.shown === undefined ? current.shown : patch.shown,
       patch.revision === undefined ? current.revision ?? null : patch.revision,
       patch.message_id === undefined ? current.message_id ?? null : patch.message_id,
+      patch.result_kind === undefined ? current.result_kind ?? null : patch.result_kind,
       key,
     );
   }
@@ -427,13 +434,13 @@ export class AgentStore {
     this.db.prepare(`
       INSERT INTO deliveries (
         key, schedule_id, run_id, destination_id, app_id, request_id, message_id, revision,
-        occurrence_id, scope, body, disposition, shown, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        occurrence_id, scope, body, disposition, result_kind, shown, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       row.key, row.schedule_id, row.run_id, row.destination_id,
       row.app_id ?? null, row.request_id ?? null, row.message_id ?? null, row.revision ?? null,
       row.occurrence_id ?? null, row.scope ?? null,
-      row.body, row.disposition, row.shown, row.created_at,
+      row.body, row.disposition, row.result_kind ?? null, row.shown, row.created_at,
     );
   }
 
