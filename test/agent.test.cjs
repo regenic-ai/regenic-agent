@@ -1027,6 +1027,43 @@ describe("personal agent", () => {
     agent.close();
   });
 
+  it("reopens continue after a definite start rejection and retries once", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.switchExecutor("inst-b");
+    await agent.postMessage("看截断", "cut-reject");
+    const cutId = kernel.starts[kernel.starts.length - 1].returned.run_id;
+    const cutRun = kernel.runs.get(cutId);
+    kernel.runs.get(cutId).status = "completed";
+    kernel.runs.get(cutId).summary = "半句";
+    kernel.runs.get(cutId).result_kind = "truncated";
+    await agent.poll();
+    const card = agent.snapshot().cards.find((item) => item.id === `card-${cutId}-continue`);
+    kernel.rejectNextStart = new KernelRequestError(409, "executor_unavailable", "原来的执行器暂时不能续上这一轮。");
+    const before = kernel.starts.length;
+    await agent.continueTruncated(card.id);
+    assert.equal(kernel.starts.length, before);
+    assert.equal(kernel.starts.some((item) => item.continue === true && item.chainId === cutRun.chain_id), false);
+    const reopened = agent.snapshot().cards.find((item) => item.id === card.id);
+    assert.equal(reopened.status, "open");
+    assert.match(reopened.payload.notice, /暂时不能续上/);
+    assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === `continue-${card.id}`).turn_state, "done");
+    await agent.poll();
+    assert.equal(kernel.starts.length, before);
+    agent.close();
+
+    const restarted = new PersonalAgent({ dataDir, kernel });
+    await restarted.start();
+    assert.equal(restarted.snapshot().cards.find((item) => item.id === card.id).status, "open");
+    await restarted.continueTruncated(card.id);
+    await restarted.continueTruncated(card.id);
+    assert.equal(kernel.starts.length, before + 1);
+    assert.equal(kernel.starts[before].chainId, cutRun.chain_id);
+    assert.equal(kernel.starts[before].executorId, "inst-b");
+    assert.equal(kernel.starts[before].continue, true);
+    assert.equal(restarted.snapshot().cards.find((item) => item.id === card.id).status, "done");
+    restarted.close();
+  });
+
   it("shows one close notice for a confirmed empty result", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     await agent.postMessage("看空结果", "empty-confirmed");
@@ -7450,6 +7487,11 @@ class FakeKernel {
     if (this.failNextStart) {
       this.failNextStart = false;
       throw new KernelRequestError(502, "unavailable", "连接中断");
+    }
+    if (this.rejectNextStart) {
+      const rejected = this.rejectNextStart;
+      this.rejectNextStart = null;
+      throw rejected;
     }
     const prior = this.starts.find((item) => item.clientRequestId === input.clientRequestId);
     if (prior) {

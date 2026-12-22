@@ -378,6 +378,14 @@ export class AgentStore {
     return this.db.prepare(`SELECT * FROM runs`).all() as unknown as RunRecord[];
   }
 
+  run(runId: string): RunRecord | null {
+    return this.one<RunRecord>(`SELECT * FROM runs WHERE run_id = ?`, runId);
+  }
+
+  runByBubble(bubbleId: string): RunRecord | null {
+    return this.one<RunRecord>(`SELECT * FROM runs WHERE bubble_id = ?`, bubbleId);
+  }
+
   updateRun(
     runId: string,
     patch: Partial<Pick<RunRecord, "status" | "applied" | "apply_cursor" | "activity_seen" | "activity_state" | "summary" | "result_kind" | "source_thread_id" | "output_state" | "more_messages" | "last_item_at" | "items_cursor">>,

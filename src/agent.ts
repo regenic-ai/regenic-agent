@@ -128,6 +128,7 @@ export class PersonalAgent {
     this.recoverEmptyResultNotices();
     this.recoverUnresolved();
     this.recoverLaterMessages();
+    this.recoverClosedContinues();
     await this.poll();
   }
 
@@ -445,6 +446,7 @@ export class PersonalAgent {
     this.pulledCursors.clear();
     this.snappedRuns.clear();
     this.importOutgoing();
+    this.recoverClosedContinues();
     this.executors = await this.step(() => this.kernel.listExecutors());
     this.ensureExecutor();
     await this.welcome();
@@ -833,14 +835,7 @@ export class PersonalAgent {
       this.commitFrontRun(next.id, run);
       await this.observe(run);
     } catch (error) {
-      if (error instanceof KernelRequestError && error.code === "chain_busy") return;
-      if (error instanceof KernelRequestError && error.httpStatus >= 400 && error.httpStatus < 500) {
-        this.store.setTurn(next.id, "done");
-        this.system("text", startErrorMessage(error));
-        return;
-      }
-      const detail = error instanceof Error && error.message ? error.message : "连接中断";
-      this.store.updateBubble(next.id, { note: `${START_WAIT_NOTE}：${detail}` });
+      this.settleFrontStartError(next, request, error);
     }
   }
 
@@ -864,7 +859,7 @@ export class PersonalAgent {
   private async recoverFrontRuns(): Promise<void> {
     for (const bubble of this.store.bubbles()) {
       if (bubble.role !== "user" || bubble.turn_state !== "running" || !bubble.start_request) continue;
-      if (this.store.runs().some((run) => run.bubble_id === bubble.id)) continue;
+      if (this.store.runByBubble(bubble.id)) continue;
       const request = parseStartRequest(bubble.start_request);
       if (!request) continue;
       try {
@@ -872,13 +867,7 @@ export class PersonalAgent {
         this.commitFrontRun(bubble.id, run);
         await this.observe(run);
       } catch (error) {
-        if (error instanceof KernelRequestError && error.httpStatus >= 400 && error.httpStatus < 500) {
-          this.store.setTurn(bubble.id, "done");
-          this.system("text", startErrorMessage(error));
-          continue;
-        }
-        const detail = error instanceof Error && error.message ? error.message : "连接中断";
-        this.store.updateBubble(bubble.id, { note: `${START_WAIT_NOTE}：${detail}` });
+        this.settleFrontStartError(bubble, request, error);
       }
     }
   }
@@ -1083,7 +1072,7 @@ export class PersonalAgent {
     this.store.setMeta(`item_more:${run.run_id}`, caughtUp ? "0" : "1");
     if (this.store.meta(`item_retry:${run.run_id}`) === "1") this.store.setMeta(`item_retry:${run.run_id}`, "0");
     this.noteSealedFace(run.run_id, priorThread);
-    const sealed = this.store.runs().find((item) => item.run_id === run.run_id);
+    const sealed = this.store.run(run.run_id);
     if (sealed) this.retireEmptyNotices(sealed);
   }
 
@@ -1231,7 +1220,7 @@ export class PersonalAgent {
       const shown = current;
       this.store.transaction(() => {
         this.projectSealedReplies(shown, summary);
-        const latest = this.store.runs().find((item) => item.run_id === shown.run_id) ?? shown;
+        const latest = this.store.run(shown.run_id) ?? shown;
         this.retireEmptyNotices(latest);
       });
     }
@@ -1387,10 +1376,10 @@ export class PersonalAgent {
       const payload = JSON.parse(card.payload) as { output?: string; run_id?: string; notice?: string | null };
       if (payload.output !== "truncated") return;
       const runId = payload.run_id?.trim() || card.run_id || "";
-      const run = this.store.runs().find((item) => item.run_id === runId);
+      const run = runId ? this.store.run(runId) ?? undefined : undefined;
       const clientId = `continue-${card.id}`;
       const existing = this.store.bubbleByClient(clientId);
-      const started = existing != null && this.store.runs().some((item) => item.bubble_id === existing.id);
+      const started = existing != null && this.store.runByBubble(existing.id) != null;
       if (existing && (started || existing.turn_state !== "done")) {
         this.store.updateCard(card.id, { status: "done" });
         return;
@@ -1441,17 +1430,66 @@ export class PersonalAgent {
     const card = this.store.card(cardId);
     const payload = card ? JSON.parse(card.payload) as { run_id?: string } : {};
     const runId = payload.run_id?.trim() || card?.run_id || "";
-    const run = this.store.runs().find((item) => item.run_id === runId);
+    const run = runId ? this.store.run(runId) ?? undefined : undefined;
     const blocked = this.continueBlock(run);
     if (!blocked) return true;
     this.store.setTurn(bubble.id, "done");
-    if (card) {
-      this.store.updateCard(card.id, { status: "open" });
-      this.savePayload(card.id, { notice: blocked });
-      const notice = this.store.bubble(card.bubble_id);
-      if (notice && notice.body !== blocked) this.store.updateBubble(notice.id, { body: blocked });
-    }
+    this.reopenContinueCard(request, blocked);
     return false;
+  }
+
+  /**
+   * Queued and started continue requests stay closed.
+   * A definite rejection reopens the card. An unknown start stays pending for the same request id.
+   */
+  private settleFrontStartError(bubble: BubbleRecord, request: StartRunInput, error: unknown): void {
+    if (error instanceof KernelRequestError && error.code === "chain_busy") return;
+    const continueRequest = request.continue === true && request.clientRequestId.startsWith("continue-");
+    const rejected = error instanceof KernelRequestError && error.httpStatus >= 400 && error.httpStatus < 500;
+    const uncertain = error instanceof KernelRequestError && error.code === "execution_start_uncertain";
+    if (rejected && !(continueRequest && uncertain)) {
+      this.store.setTurn(bubble.id, "done");
+      const message = startErrorMessage(error);
+      this.system("text", message);
+      if (continueRequest) this.reopenContinueCard(request, message);
+      return;
+    }
+    const detail = error instanceof Error && error.message ? error.message : "连接中断";
+    const note = uncertain && error instanceof KernelRequestError
+      ? startErrorMessage(error)
+      : `${START_WAIT_NOTE}：${detail}`;
+    this.store.updateBubble(bubble.id, { note });
+  }
+
+  private reopenContinueCard(request: StartRunInput, notice: string): void {
+    if (!request.clientRequestId.startsWith("continue-")) return;
+    const card = this.store.card(request.clientRequestId.slice("continue-".length));
+    if (!card) return;
+    this.store.updateCard(card.id, { status: "open" });
+    this.savePayload(card.id, { notice });
+    const prompt = this.store.bubble(card.bubble_id);
+    if (prompt && prompt.body !== notice) this.store.updateBubble(prompt.id, { body: notice });
+  }
+
+  /** A continue card closed before its run started can be tried again. */
+  private recoverClosedContinues(): void {
+    for (const card of this.store.cards()) {
+      if (card.status !== "done") continue;
+      let output = "";
+      try {
+        output = (JSON.parse(card.payload) as { output?: string }).output ?? "";
+      } catch {
+        continue;
+      }
+      if (output !== "truncated") continue;
+      const bubble = this.store.bubbleByClient(`continue-${card.id}`);
+      if (!bubble || bubble.turn_state !== "done" || this.store.runByBubble(bubble.id)) continue;
+      const notice = "这一轮还没有续上。可以再试一次。";
+      this.store.updateCard(card.id, { status: "open" });
+      this.savePayload(card.id, { notice });
+      const prompt = this.store.bubble(card.bubble_id);
+      if (prompt && prompt.body !== notice) this.store.updateBubble(prompt.id, { body: notice });
+    }
   }
 
   /** Why this truncated turn cannot be continued automatically. Null means the original run can resume. */
@@ -1513,7 +1551,7 @@ export class PersonalAgent {
 
   /** A visible answer replaces the empty and close notices for that run. */
   private retireEmptyNotices(run: RunRecord): void {
-    const latest = this.store.runs().find((item) => item.run_id === run.run_id) ?? run;
+    const latest = this.store.run(run.run_id) ?? run;
     if (!this.arrivedAnswer(latest)) return;
     this.clearEmptyResult(latest.run_id);
     this.clearUnresolved(latest.run_id);
@@ -1709,7 +1747,7 @@ export class PersonalAgent {
       this.clearUnresolved(local.run_id);
     }
     this.messages.showAdditional(this.store.runs().find((run) => run.run_id === local.run_id) ?? local);
-    const projected = this.store.runs().find((run) => run.run_id === local.run_id) ?? local;
+    const projected = this.store.run(local.run_id) ?? local;
     this.retireEmptyNotices(projected);
     const finished = this.store.runs().find((run) => run.run_id === local.run_id) ?? local;
     this.finishRun(finished);
