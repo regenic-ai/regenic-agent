@@ -139,7 +139,12 @@ export interface ConversationSource {
 const CONTEXT_MESSAGE_LIMIT = 20;
 const CONTEXT_TEXT_LIMIT = 800;
 
-/** Already-visible turns before this message. Queued later messages stay out. */
+/** A finished turn may enter model context. A cancelled send is not a finished turn. */
+export function entersConversation(turnState: string): boolean {
+  return turnState === "done";
+}
+
+/** Already-visible turns before this message. Queued and cancelled messages stay out. */
 export function recentConversationContext(
   ordered: readonly ConversationSource[],
   currentBubbleId: string,
@@ -147,7 +152,7 @@ export function recentConversationContext(
   const current = ordered.findIndex((item) => item.id === currentBubbleId);
   if (current < 0) return undefined;
   const messages = ordered.slice(0, current).flatMap((item) => {
-    if (item.turn_state !== "done" || item.kind !== "text") return [];
+    if (!entersConversation(item.turn_state) || item.kind !== "text") return [];
     const text = item.body.trim();
     if (!text || (item.role !== "user" && item.role !== "agent")) return [];
     return [{

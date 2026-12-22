@@ -998,7 +998,7 @@ export function agentPageHtml(): string {
                   ? "failed"
                   : "pending";
         const starting = bubble.turn_state === "pending" && bubble.start_request && !bubble.note;
-        const showActivity = bubble.role === "user" && (bubble.turn_state === "running" || starting);
+        const showActivity = bubble.role === "user" && (bubble.turn_state === "running" || bubble.turn_state === "reconciling" || starting);
         const label = starting
           ? "正在启动"
           : state === "waiting"

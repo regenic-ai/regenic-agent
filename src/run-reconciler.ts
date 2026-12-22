@@ -1,17 +1,17 @@
-/** A submitted continue with no local run is still reconciling the original request. */
+/** An unknown continue start is still the original request until a local run exists. */
 export function continueReconciling(input: {
   continueRequest: boolean;
-  turnState: string;
-  note: string | null;
+  alreadySubmitted: boolean;
+  hasLocalRun: boolean;
 }): boolean {
-  return input.continueRequest && input.turnState === "running" && Boolean(input.note);
+  return input.continueRequest && input.alreadySubmitted && !input.hasLocalRun;
 }
 
 /** Offline during reconcile is not a first-start rejection. */
 export function keepUnknownContinue(input: {
   continueRequest: boolean;
-  turnState: string;
-  note: string | null;
+  alreadySubmitted: boolean;
+  hasLocalRun: boolean;
   rejected: boolean;
   unavailable: boolean;
 }): boolean {

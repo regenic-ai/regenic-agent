@@ -717,11 +717,59 @@ describe("personal agent", () => {
       await agent.poll();
       const waiting = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "cancel-a");
       await agent.cancelQueued(waiting.id);
-      assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "cancel-a").turn_state, "done");
+      assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "cancel-a").turn_state, "cancelled");
       assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "cancel-a").note, "已取消");
       await agent.postMessage("给 B", "cancel-b");
       assert.equal(kernel.starts.at(-1).executorId, "inst-b");
       assert.equal(kernel.starts.some((item) => String(item.task).includes("给 A")), false);
+      const context = kernel.starts.at(-1).context;
+      assert.equal(JSON.stringify(context ?? null).includes("给 A"), false);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("keeps a cancelled message out of another executor's context", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      const available = kernel.listExecutors.bind(kernel);
+      kernel.listExecutors = async () => (await available()).filter((item) => item.id !== "inst-a");
+      await agent.acceptMessage("不要带上的正文", "cancel-context");
+      await agent.poll();
+      const waiting = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "cancel-context");
+      assert.equal(waiting.turn_state, "pending");
+      kernel.listExecutors = available;
+      await agent.cancelQueued(waiting.id);
+      assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "cancel-context").turn_state, "cancelled");
+      await agent.switchExecutor("inst-b");
+      await agent.postMessage("给 B", "context-b");
+      const started = kernel.starts.at(-1);
+      assert.equal(started.executorId, "inst-b");
+      assert.equal(JSON.stringify(started.context ?? null).includes("不要带上的正文"), false);
+      assert.equal(JSON.stringify(started.task).includes("不要带上的正文"), false);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("steers a follow-up into the running turn while another executor stays offline", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.switchExecutor("inst-b");
+      await agent.postMessage("B 在跑", "steer-live");
+      const liveId = kernel.starts[0].returned.run_id;
+      await agent.switchExecutor("inst-a");
+      await agent.acceptMessage("给 A", "steer-a");
+      await agent.poll();
+      const available = kernel.listExecutors.bind(kernel);
+      kernel.listExecutors = async () => (await available()).filter((item) => item.id !== "inst-a");
+      kernel.complete(liveId, "SAY\n收到");
+      await agent.poll();
+      await agent.postMessage("B 开始", "steer-b");
+      assert.equal(kernel.starts.at(-1).executorId, "inst-b");
+      await agent.postMessage("B 追加", "steer-more");
+      assert.equal(kernel.inputs.some((item) => item.text === "B 追加" && item.runId === kernel.starts.at(-1).returned.run_id), true);
+      assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "steer-a").turn_state, "pending");
     } finally {
       agent.close();
     }
@@ -1225,7 +1273,7 @@ describe("personal agent", () => {
       const before = kernel.starts.length;
       await agent.continueTruncated(card.id);
       const waiting = agent.snapshot().bubbles.find((bubble) => bubble.client_id === `continue-${card.id}`);
-      assert.equal(waiting.turn_state, "running");
+      assert.equal(waiting.turn_state, "reconciling");
       assert.equal(agent.snapshot().cards.find((item) => item.id === card.id).status, "done");
       await agent.postMessage("下一句", `after-${fault}`);
       const continued = kernel.starts.filter((item) => item.continue === true && item.chainId === cutRun.chain_id);
@@ -1263,11 +1311,11 @@ describe("personal agent", () => {
     kernel.loseNextStart = true;
     await agent.continueTruncated(card.id);
     const waiting = agent.snapshot().bubbles.find((bubble) => bubble.client_id === `continue-${card.id}`);
-    assert.equal(waiting.turn_state, "running");
+    assert.equal(waiting.turn_state, "reconciling");
     kernel.rejectNextStart = new KernelRequestError(409, "executor_unavailable", "原来的执行器暂时不能续上这一轮。");
     await agent.poll();
     assert.equal(agent.snapshot().cards.find((item) => item.id === card.id).status, "done");
-    assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === `continue-${card.id}`).turn_state, "running");
+    assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === `continue-${card.id}`).turn_state, "reconciling");
     await agent.poll();
     const continued = kernel.starts.filter((item) => item.continue === true && item.chainId === cutRun.chain_id);
     assert.equal(continued.length, 1);

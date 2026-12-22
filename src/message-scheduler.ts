@@ -56,3 +56,25 @@ export function planReadyMessage(pending: readonly BubbleRecord[], input: Schedu
   }
   return { next: null, waiting };
 }
+
+/**
+ * The next message that may enter this running turn.
+ * Messages for another session stay queued and do not block this turn.
+ */
+export function planSteerMessage(
+  pending: readonly BubbleRecord[],
+  canEnter: (bubble: BubbleRecord) => boolean,
+  currentChain: string | null,
+): BubbleRecord | null {
+  const blocked = new Set<string>();
+  for (const bubble of pending) {
+    const route = bubbleRoute(bubble);
+    const session = route ? `${route.executorId}\0${route.chainId}` : `\0${currentChain ?? ""}`;
+    if (blocked.has(session) || !canEnter(bubble)) {
+      blocked.add(session);
+      continue;
+    }
+    return bubble;
+  }
+  return null;
+}

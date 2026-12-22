@@ -13,7 +13,7 @@ import { nextTaskFace } from "./task-state";
 import { mayExecute, resolveOutcome } from "./outcome";
 import { parseStartRequest } from "./start-request";
 import { bubbleRoute, routeExecutorId, routeMatchesRun } from "./message-route";
-import { EXECUTOR_WAIT_NOTE, planReadyMessage, QUEUED_CANCEL_NOTE } from "./message-scheduler";
+import { EXECUTOR_WAIT_NOTE, planReadyMessage, planSteerMessage, QUEUED_CANCEL_NOTE } from "./message-scheduler";
 import { keepUnknownContinue } from "./run-reconciler";
 import { MemoryFiles } from "./memory";
 import { dropStoredOutgoing, readOutgoing, rememberOutgoing } from "./outbox";
@@ -372,7 +372,7 @@ export class PersonalAgent {
       if (bubble.start_request && bubble.turn_state !== "pending") {
         throw new AgentError("这条已经开始，不能取消");
       }
-      this.store.updateBubble(bubble.id, { turn_state: "done", note: QUEUED_CANCEL_NOTE });
+      this.store.updateBubble(bubble.id, { turn_state: "cancelled", note: QUEUED_CANCEL_NOTE });
       this.followUp = true;
     });
     await this.poll();
@@ -903,7 +903,7 @@ export class PersonalAgent {
       this.commitFrontRun(next.id, run);
       await this.observe(run);
     } catch (error) {
-      this.settleFrontStartError(next, request, error);
+      this.settleFrontStartError(next, request, error, false);
     }
   }
 
@@ -911,7 +911,7 @@ export class PersonalAgent {
   private unconfirmedFrontStart(): boolean {
     return this.store.bubbles().some((bubble) =>
       bubble.role === "user"
-      && bubble.turn_state === "running"
+      && (bubble.turn_state === "running" || bubble.turn_state === "reconciling")
       && Boolean(bubble.start_request)
       && !this.store.runByBubble(bubble.id));
   }
@@ -939,7 +939,7 @@ export class PersonalAgent {
   /** A running message with no local run is retried from the request saved before the send. */
   private async recoverFrontRuns(): Promise<void> {
     for (const bubble of this.store.bubbles()) {
-      if (bubble.role !== "user" || bubble.turn_state !== "running" || !bubble.start_request) continue;
+      if (bubble.role !== "user" || (bubble.turn_state !== "running" && bubble.turn_state !== "reconciling") || !bubble.start_request) continue;
       if (this.store.runByBubble(bubble.id)) continue;
       const request = parseStartRequest(bubble.start_request);
       if (!request) continue;
@@ -948,7 +948,7 @@ export class PersonalAgent {
         this.commitFrontRun(bubble.id, run);
         await this.observe(run);
       } catch (error) {
-        this.settleFrontStartError(bubble, request, error);
+        this.settleFrontStartError(bubble, request, error, true);
       }
     }
   }
@@ -1096,9 +1096,12 @@ export class PersonalAgent {
     for (;;) {
       const current = this.store.runs().find((run) => run.run_id === active.run_id);
       if (!current || TERMINAL.has(current.status)) return;
-      const next = this.store.nextPending();
-      if (!next || dailyRequest(next.body) || (next.steer_run_id === current.run_id && next.note === NEXT_TURN_NOTE)) return;
-      if (!this.canSteerInto(next, current)) {
+      const next = planSteerMessage(
+        this.store.runnablePending(),
+        (bubble) => !dailyRequest(bubble.body) && this.canSteerInto(bubble, current) && !(bubble.steer_run_id === current.run_id && bubble.note === NEXT_TURN_NOTE),
+        current.chain_id,
+      );
+      if (!next) {
         this.markWaiting(current.run_id);
         return;
       }
@@ -1612,7 +1615,12 @@ export class PersonalAgent {
    * Queued and started continue requests stay closed.
    * A definite rejection reopens the card. An unknown start stays running for the same request id.
    */
-  private settleFrontStartError(bubble: BubbleRecord, request: StartRunInput, error: unknown): void {
+  private settleFrontStartError(
+    bubble: BubbleRecord,
+    request: StartRunInput,
+    error: unknown,
+    alreadySubmitted: boolean,
+  ): void {
     if (error instanceof KernelRequestError && error.code === "chain_busy") return;
     const continueRequest = this.isContinueRequest(request);
     const rejected = error instanceof KernelRequestError && error.httpStatus >= 400 && error.httpStatus < 500;
@@ -1620,13 +1628,13 @@ export class PersonalAgent {
     const unavailable = error instanceof KernelRequestError && error.code === "executor_unavailable";
     if (keepUnknownContinue({
       continueRequest,
-      turnState: bubble.turn_state,
-      note: bubble.note,
+      alreadySubmitted,
+      hasLocalRun: Boolean(this.store.runByBubble(bubble.id)),
       rejected,
       unavailable,
     })) {
       const detail = error instanceof Error && error.message ? error.message : "连接中断";
-      this.store.updateBubble(bubble.id, { turn_state: "running", note: `${START_WAIT_NOTE}：${detail}` });
+      this.store.updateBubble(bubble.id, { turn_state: "reconciling", note: `${START_WAIT_NOTE}：${detail}` });
       return;
     }
     if (rejected && !(continueRequest && uncertain)) {
@@ -1641,7 +1649,7 @@ export class PersonalAgent {
       ? startErrorMessage(error)
       : `${START_WAIT_NOTE}：${detail}`;
     this.store.updateBubble(bubble.id, {
-      ...(continueRequest ? { turn_state: "running" as const } : {}),
+      ...(continueRequest ? { turn_state: "reconciling" as const } : {}),
       note,
     });
   }
@@ -1703,7 +1711,7 @@ export class PersonalAgent {
     }
     const frontChain = this.store.meta("front_chain");
     for (const bubble of this.store.bubbles()) {
-      if (bubble.role !== "user" || bubble.id === origin.id) continue;
+      if (bubble.role !== "user" || bubble.id === origin.id || bubble.turn_state === "cancelled") continue;
       if (bubble.client_id?.startsWith("continue-")) continue;
       const saved = bubble.start_request ? parseStartRequest(bubble.start_request) : null;
       const chainId = saved?.chainId ?? bubble.target_chain_id ?? (bubble.turn_state === "pending" ? frontChain : null);

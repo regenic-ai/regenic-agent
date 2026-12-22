@@ -9,7 +9,7 @@ export interface BubbleRecord {
   body: string;
   client_id: string | null;
   task_id: string | null;
-  turn_state: "pending" | "running" | "held" | "done";
+  turn_state: "pending" | "running" | "reconciling" | "held" | "done" | "cancelled";
   note: string | null;
   client_request_id: string | null;
   steer_run_id: string | null;
@@ -215,6 +215,7 @@ export class AgentStore {
     this.ensureColumn("bubbles", "target_executor_id", "ALTER TABLE bubbles ADD COLUMN target_executor_id TEXT");
     this.ensureColumn("bubbles", "target_chain_id", "ALTER TABLE bubbles ADD COLUMN target_chain_id TEXT");
     this.ensureColumn("bubbles", "seq", "ALTER TABLE bubbles ADD COLUMN seq INTEGER");
+    this.db.prepare(`UPDATE bubbles SET turn_state = 'cancelled' WHERE turn_state = 'done' AND note = '已取消'`).run();
     this.ensureColumn("deliveries", "app_id", "ALTER TABLE deliveries ADD COLUMN app_id TEXT");
     this.ensureColumn("deliveries", "request_id", "ALTER TABLE deliveries ADD COLUMN request_id TEXT");
     this.ensureColumn("deliveries", "message_id", "ALTER TABLE deliveries ADD COLUMN message_id TEXT");
@@ -308,7 +309,7 @@ export class AgentStore {
   }
 
   setTurn(id: string, turn: BubbleRecord["turn_state"]): void {
-    const note = turn === "running" || turn === "done" ? null : undefined;
+    const note = turn === "running" || turn === "done" || turn === "cancelled" ? null : undefined;
     this.updateBubble(id, { turn_state: turn, ...(note === null ? { note } : {}) });
   }
 
