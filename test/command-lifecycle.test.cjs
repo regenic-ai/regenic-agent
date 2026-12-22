@@ -1,5 +1,5 @@
 const assert = require("node:assert/strict");
-const { mkdtemp, readFile, writeFile } = require("node:fs/promises");
+const { copyFile, mkdtemp, readFile, rm, writeFile } = require("node:fs/promises");
 const { DatabaseSync } = require("node:sqlite");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
@@ -194,9 +194,9 @@ describe("command lifecycle", () => {
     await agent.postMessage("B 在跑", "t05-live");
     const liveId = kernel.starts[0].returned.run_id;
     await agent.switchExecutor("inst-a");
+    kernel.offline.add("inst-a");
     await agent.acceptMessage("给 A", "t05-a");
     await agent.poll();
-    kernel.offline.add("inst-a");
     kernel.complete(liveId, "SAY\n收到");
     await agent.poll();
     await agent.postMessage("B 开始", "t05-b");
@@ -210,6 +210,26 @@ describe("command lifecycle", () => {
     assert.deepEqual(offline.allowed_actions, ["wait", "retarget", "cancel"]);
     const queued = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t05-more");
     if (queued?.turn_state === "pending") assert.deepEqual(queued.allowed_actions, ["cancel"]);
+    agent.close();
+  });
+
+  it("T05 lets B start while A is still reconciling an unknown start", async () => {
+    const { agent, kernel } = await openAgent();
+    kernel.uncertainNextStart = true;
+    await agent.postMessage("A 先说", "t05-a-unknown");
+    const waiting = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t05-a-unknown");
+    assert.equal(waiting.turn_state, "reconciling");
+    kernel.uncertainRequestIds.add(waiting.client_request_id);
+    kernel.stickyUncertain = true;
+    await agent.switchExecutor("inst-b");
+    await agent.postMessage("B 开始", "t05-b-independent");
+    const startedB = kernel.starts.find((item) => item.task.includes("B 开始"));
+    assert.equal(Boolean(startedB), true);
+    assert.equal(startedB.executorId, "inst-b");
+    assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t05-b-independent").turn_state, "running");
+    assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t05-a-unknown").turn_state, "reconciling");
+    await agent.poll();
+    assert.equal(kernel.starts.filter((item) => item.clientRequestId === waiting.client_request_id).length, 1);
     agent.close();
   });
 
@@ -260,10 +280,12 @@ describe("command lifecycle", () => {
     const live = kernel.starts.at(-1);
     assert.notEqual(live.chainId, cut.chainId);
     const card = agent.snapshot().cards.find((item) => item.id === `card-${cut.returned.run_id}-continue`);
-    const before = kernel.starts.length;
     await agent.continueTruncated(card.id);
     assert.equal(kernel.inputs.some((item) => String(item.text).includes("继续刚才被截断的回答")), false);
-    assert.equal(kernel.starts.length, before);
+    const continuedNow = kernel.starts.filter((item) => item.continue === true && item.chainId === cut.chainId);
+    assert.equal(continuedNow.length, 1);
+    assert.equal(continuedNow[0].executorId, "inst-b");
+    assert.notEqual(continuedNow[0].returned.run_id, live.returned.run_id);
     agent.close();
 
     const restarted = new PersonalAgent({ dataDir, kernel, now: () => clock });
@@ -298,6 +320,43 @@ describe("command lifecycle", () => {
     await agent.poll();
     assert.equal(kernel.starts.length, 1);
     agent.close();
+  });
+
+  it("T08 keeps a claimed steer on the original input after a crash and two restarts", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.switchExecutor("inst-b");
+    await agent.postMessage("B 在跑", "t08-crash-live");
+    const liveId = kernel.starts[0].returned.run_id;
+    const snapshot = join(dataDir, "crash-steer.db");
+    kernel.afterSteerAccepted = () => snapshotAgentDb(dataDir, snapshot);
+    await agent.postMessage("追加一句", "t08-crash-steer");
+    const requestId = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t08-crash-steer").client_request_id;
+    agent.close();
+    kernel.complete(liveId, "SAY\n收到追加");
+    await restoreAgentDb(dataDir, snapshot);
+
+    const first = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await first.start();
+    await first.poll();
+    assert.equal(kernel.starts.length, 1);
+    assert.equal(kernel.inputs.filter((item) => item.clientRequestId === requestId).length, 1);
+    first.close();
+
+    const second = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await second.start();
+    await second.poll();
+    assert.equal(kernel.starts.length, 1);
+    assert.equal(kernel.inputs.filter((item) => item.clientRequestId === requestId).length, 1);
+    assert.equal(second.snapshot().bubbles.filter((bubble) => bubble.body === "收到追加").length, 1);
+    second.close();
   });
 
   it("T09 delivers reverse answers to the matching run and question once", async () => {
@@ -354,6 +413,19 @@ async function openAgent() {
   return { agent, kernel, dataDir };
 }
 
+function snapshotAgentDb(dataDir, dest) {
+  const db = new DatabaseSync(join(dataDir, "agent.db"));
+  db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  db.close();
+  return copyFile(join(dataDir, "agent.db"), dest);
+}
+
+async function restoreAgentDb(dataDir, snapshot) {
+  await copyFile(snapshot, join(dataDir, "agent.db"));
+  await rm(join(dataDir, "agent.db-wal"), { force: true });
+  await rm(join(dataDir, "agent.db-shm"), { force: true });
+}
+
 function startRequestId(bubble) {
   if (!bubble) return null;
   if (bubble.client_request_id) return bubble.client_request_id;
@@ -403,6 +475,7 @@ class FakeKernel {
     this.sequence = 0;
     this.offline = new Set();
     this.inputs = [];
+    this.uncertainRequestIds = new Set();
   }
 
   async listExecutors() {
@@ -423,6 +496,9 @@ class FakeKernel {
       if (prior.task !== input.task || prior.chainId !== input.chainId || prior.executorId !== input.executorId
         || JSON.stringify(prior.context ?? null) !== JSON.stringify(input.context ?? null)) {
         throw new KernelRequestError(409, "request_conflict", "conflict");
+      }
+      if (this.stickyUncertain && this.uncertainRequestIds.has(input.clientRequestId)) {
+        throw new KernelRequestError(409, "execution_start_uncertain", "启动结果还不能确认");
       }
       return prior.returned;
     }
@@ -450,6 +526,7 @@ class FakeKernel {
     }
     if (this.uncertainNextStart) {
       this.uncertainNextStart = false;
+      this.uncertainRequestIds.add(input.clientRequestId);
       throw new KernelRequestError(409, "execution_start_uncertain", "启动结果还不能确认");
     }
     return run;
@@ -485,6 +562,7 @@ class FakeKernel {
     if (prior) return { status: prior.status ?? "delivered" };
     const receipt = { runId, ...input, status: "delivered" };
     this.inputs.push(receipt);
+    if (this.afterSteerAccepted) await this.afterSteerAccepted();
     if (this.loseNextSteer) {
       this.loseNextSteer = false;
       throw new KernelRequestError(502, "unavailable", "连接中断");
@@ -657,6 +735,7 @@ async function applyReplayOp(ctx) {
     if (snap) {
       try { await agent.cancelQueued(snap.id); } catch {}
     }
+    await agent.poll();
     model.settle(kernel);
     return;
   }
@@ -929,12 +1008,12 @@ class CommandReplayModel {
   }
 
   claim(kernel) {
-    if (this.unconfirmed()) return;
-    if ([...this.runs.values()].some((run) => run.status === "running")) return;
-    const next = this.nextReady();
-    if (!next) return;
-    next.state = "submitting";
-    this.dispatch(next, kernel, false);
+    for (let step = 0; step < 20; step += 1) {
+      const next = this.nextReady();
+      if (!next) return;
+      next.state = "submitting";
+      this.dispatch(next, kernel, false);
+    }
   }
 
   dispatch(command, kernel, replay) {
@@ -1005,6 +1084,10 @@ class CommandReplayModel {
   }
 
   chainBusy(chain) {
+    if (this.commands.some((row) => row.chain === chain && (row.state === "reconciling" || row.state === "submitting") && !row.runId)) {
+      return true;
+    }
+    if ([...this.runs.values()].some((run) => run.chain === chain && run.status === "running")) return true;
     return [...this.runs.values()].some((run) => run.chain === chain && run.status === "completed" && !run.shown);
   }
 

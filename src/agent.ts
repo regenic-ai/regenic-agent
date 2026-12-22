@@ -13,7 +13,7 @@ import { nextTaskFace } from "./task-state";
 import { arrivedAnswer, mayExecute, resolveOutcome } from "./outcome";
 import { parseStartRequest, serializeStartRequest, startRequestId } from "./start-request";
 import { bubbleRoute, canEnterRunningTurn, routeExecutorId, routeMatchesRun } from "./message-route";
-import { EXECUTOR_WAIT_NOTE, planReadyMessage, planSteerMessage, QUEUED_CANCEL_NOTE } from "./message-scheduler";
+import { APPLY_WAIT_NOTE as SCHEDULE_APPLY_WAIT_NOTE, EXECUTOR_WAIT_NOTE, NEXT_TURN_NOTE as SCHEDULE_NEXT_TURN_NOTE, planReadyMessage, planSteerMessage, QUEUED_CANCEL_NOTE } from "./message-scheduler";
 import { allowedActions, canCancelQueued, canRetargetQueued, classifyStartFailure } from "./run-reconciler";
 import { MemoryFiles } from "./memory";
 import { dropStoredOutgoing, readOutgoing, rememberOutgoing } from "./outbox";
@@ -577,11 +577,7 @@ export class PersonalAgent {
       if (receipt) this.applyReceipt(card.id, receipt);
     }
     await this.resumeSends();
-    for (const bubble of this.store.bubbles()) {
-      if (bubble.turn_state !== "held" || !bubble.steer_run_id || !bubble.client_request_id) continue;
-      const receipt = await this.step(() => this.kernel.getInput(bubble.steer_run_id!, bubble.client_request_id!));
-      if (receipt) this.applySteer(bubble.id, receipt);
-    }
+    await this.recoverSteerCommands();
     for (const task of this.store.tasks()) {
       if ((task.status !== "stopped" && task.status !== "stopping") || !task.run_id) continue;
       const run = this.store.runs().find((item) => item.run_id === task.run_id);
@@ -935,54 +931,53 @@ export class PersonalAgent {
 
   private async pump(): Promise<void> {
     this.noteSequenceWait();
-    const active = this.store.runs().find((run) =>
-      run.role === "front" && !TERMINAL.has(run.status) && !RELEASED.has(run.output_state ?? ""));
-    if (active) {
-      await this.steerOrQueue(active);
-      return;
+    for (const run of this.store.runs()) {
+      if (run.role !== "front" || TERMINAL.has(run.status) || RELEASED.has(run.output_state ?? "")) continue;
+      await this.steerOrQueue(run);
     }
-    if (this.unconfirmedFrontStart()) return;
-    const next = this.nextReadyMessage();
-    if (!next) return;
-    if (next.note === SEQUENCE_WAIT_NOTE || next.waiting_reason === "sequence") {
-      this.store.updateBubble(next.id, { note: null, waiting_reason: null });
-    }
-    if (!next.start_request && await this.consumeDailyChoice(next)) return;
-    const daily = !next.start_request && dailyRequest(next.body);
-    if (daily) {
-      const executor = selectExecutor(
-        this.executors,
-        routeExecutorId(next) ?? this.store.meta("executor_id") ?? undefined,
-      );
-      if (!executor || this.preferredExecutor) return;
-      const operation = this.dailyOperationFor(daily, next.id, executor.id);
-      const flow = operation.flow;
-      let reply: string;
-      try {
-        const ensure = this.kernel.ensureDailyFlow;
-        if (!ensure) throw new Error("核心不支持定时调研");
-        const result = await this.step(() => ensure(flow));
-        reply = await this.finishDailyOperation(operation, result);
-      } catch (error) {
-        reply = "未能确认定时调研，请先检查自动化列表。" + (error instanceof Error ? error.message : "");
+    for (let step = 0; step < 20; step += 1) {
+      const next = this.nextReadyMessage();
+      if (!next) return;
+      if (next.note === SEQUENCE_WAIT_NOTE || next.waiting_reason === "sequence") {
+        this.store.updateBubble(next.id, { note: null, waiting_reason: null });
       }
-      this.store.transaction(() => {
-        this.store.setTurn(next.id, "done");
-        this.acceptLocalCommand(next.id);
-        this.system("text", reply, null, "daily-" + next.id);
-      });
-      return;
-    }
-    const request = this.frontStart(next);
-    if (!request) return;
-    if (!this.continueStillBound(next, request)) return;
-    if (!this.claimFrontStart(next.id, request)) return;
-    try {
-      const run = await this.step(() => this.kernel.startRun(request));
-      this.commitFrontRun(next.id, run);
-      await this.observe(run);
-    } catch (error) {
-      this.settleFrontStartError(next, request, error, false);
+      if (!next.start_request && await this.consumeDailyChoice(next)) continue;
+      const daily = !next.start_request && dailyRequest(next.body);
+      if (daily) {
+        const executor = selectExecutor(
+          this.executors,
+          routeExecutorId(next) ?? this.store.meta("executor_id") ?? undefined,
+        );
+        if (!executor || this.preferredExecutor) return;
+        const operation = this.dailyOperationFor(daily, next.id, executor.id);
+        const flow = operation.flow;
+        let reply: string;
+        try {
+          const ensure = this.kernel.ensureDailyFlow;
+          if (!ensure) throw new Error("核心不支持定时调研");
+          const result = await this.step(() => ensure(flow));
+          reply = await this.finishDailyOperation(operation, result);
+        } catch (error) {
+          reply = "未能确认定时调研，请先检查自动化列表。" + (error instanceof Error ? error.message : "");
+        }
+        this.store.transaction(() => {
+          this.store.setTurn(next.id, "done");
+          this.acceptLocalCommand(next.id);
+          this.system("text", reply, null, "daily-" + next.id);
+        });
+        continue;
+      }
+      const request = this.frontStart(next);
+      if (!request) return;
+      if (!this.continueStillBound(next, request)) return;
+      if (!this.claimFrontStart(next.id, request)) return;
+      try {
+        const run = await this.step(() => this.kernel.startRun(request));
+        this.commitFrontRun(next.id, run);
+        await this.observe(run);
+      } catch (error) {
+        this.settleFrontStartError(next, request, error, false);
+      }
     }
   }
 
@@ -1007,13 +1002,39 @@ export class PersonalAgent {
     return claimed;
   }
 
-  /** A submitted start with no local run yet must finish reconciling before another front message starts. */
-  private unconfirmedFrontStart(): boolean {
-    return this.store.bubbles().some((bubble) =>
-      bubble.role === "user"
-      && (bubble.turn_state === "running" || bubble.turn_state === "reconciling")
-      && Boolean(bubble.start_request)
-      && !this.store.runByBubble(bubble.id));
+  /** A submitted start or steer with no settled receipt blocks only later messages on the same chain. */
+  private unconfirmedOnChain(chainId: string | null): boolean {
+    if (!chainId) return false;
+    if (this.store.commands().some((command) =>
+      command.chain_id === chainId
+      && (command.state === "submitting" || command.state === "reconciling")
+      && (command.operation === "steer" || !command.run_id || !this.store.run(command.run_id)))) {
+      return true;
+    }
+    return this.store.bubbles().some((bubble) => {
+      if (bubble.role !== "user") return false;
+      if (bubble.turn_state !== "running" && bubble.turn_state !== "reconciling" && bubble.turn_state !== "held") return false;
+      if (this.store.runByBubble(bubble.id) && bubble.turn_state !== "held") return false;
+      if (!bubble.start_request && bubble.turn_state !== "held") return false;
+      const route = bubbleRoute(bubble);
+      return (route?.chainId ?? this.store.meta("front_chain")) === chainId;
+    });
+  }
+
+  private chainWait(chainId: string | null): "active" | "apply" | "unconfirmed" | null {
+    if (this.unconfirmedOnChain(chainId)) return "unconfirmed";
+    if (this.chainPending(chainId)) return "apply";
+    if (this.chainActive(chainId)) return "active";
+    return null;
+  }
+
+  private chainActive(chainId: string | null): boolean {
+    if (!chainId) return false;
+    return this.store.runs().some((run) =>
+      run.role === "front"
+      && run.chain_id === chainId
+      && !TERMINAL.has(run.status)
+      && !RELEASED.has(run.output_state ?? ""));
   }
 
   private isContinueRequest(request: StartRunInput): boolean {
@@ -1049,6 +1070,7 @@ export class PersonalAgent {
     this.store.backfillCommands();
     this.store.recoverClaimedCommands();
     for (const command of this.store.commands()) {
+      if (command.operation === "steer") continue;
       if (command.state !== "submitting" && command.state !== "reconciling" && command.state !== "accepted") continue;
       if (command.run_id && this.store.run(command.run_id)) continue;
       const bubble = this.store.bubble(command.source_message_id);
@@ -1084,7 +1106,8 @@ export class PersonalAgent {
   private nextReadyMessage(): BubbleRecord | null {
     const plan = planReadyMessage(this.store.runnablePending(), {
       available: (executorId) => !executorId || Boolean(selectExecutor(this.executors, executorId)),
-      chainBusy: (chainId) => this.chainPending(chainId),
+      chainBusy: (chainId) => this.chainWait(chainId) != null,
+      chainWait: (chainId) => this.chainWait(chainId),
       currentChain: this.store.meta("front_chain"),
       holdWhenUnavailable: (bubble) => !bubble.client_id?.startsWith("continue-"),
     });
@@ -1093,7 +1116,7 @@ export class PersonalAgent {
         this.store.updateBubble(item.bubble.id, { note: item.note, waiting_reason: item.reason });
       }
     }
-    if (plan.next && (plan.next.note === EXECUTOR_WAIT_NOTE || plan.next.note === "等上一轮结果写完" || plan.next.waiting_reason)) {
+    if (plan.next && (plan.next.note === EXECUTOR_WAIT_NOTE || plan.next.note === SCHEDULE_APPLY_WAIT_NOTE || plan.next.note === SCHEDULE_NEXT_TURN_NOTE || plan.next.waiting_reason)) {
       this.store.updateBubble(plan.next.id, { note: null, waiting_reason: null });
       plan.next.note = null;
       plan.next.waiting_reason = null;
@@ -1250,10 +1273,7 @@ export class PersonalAgent {
         return;
       }
       const requestId = next.client_request_id ?? `steer-${next.id}`;
-      this.store.updateBubble(next.id, {
-        client_request_id: requestId,
-        steer_run_id: current.run_id,
-      });
+      if (!this.claimSteer(next, current, requestId)) return;
       try {
         const receipt = await this.step(() => this.kernel.steerRun(current.run_id, {
           text: next.body,
@@ -1263,6 +1283,7 @@ export class PersonalAgent {
         if (receipt.status !== "delivered") return;
       } catch (error) {
         if (error instanceof KernelRequestError && error.code === "steer_unsupported") {
+          this.releaseSteerClaim(next.id);
           this.markWaiting(current.run_id);
           return;
         }
@@ -1316,6 +1337,94 @@ export class PersonalAgent {
     const chainId = this.store.meta("front_chain")?.trim() ?? "";
     if (!executorId || !chainId) return null;
     return { executorId, chainId };
+  }
+
+  /** Persist the steer claim before the input call. A crash keeps the original run and request id. */
+  private claimSteer(bubble: BubbleRecord, run: RunRecord, requestId: string): boolean {
+    this.store.backfillCommands();
+    const payload = JSON.stringify({
+      text: bubble.body,
+      clientRequestId: requestId,
+      runId: run.run_id,
+    });
+    let claimed = false;
+    this.store.transaction(() => {
+      claimed = this.store.claimSteerCommand(bubble.id, payload, run.run_id, run.executor_id, run.chain_id);
+      if (!claimed) return;
+      this.store.updateBubble(bubble.id, {
+        turn_state: "held",
+        note: CHECKING_NOTE,
+        waiting_reason: "checking",
+        client_request_id: requestId,
+        steer_run_id: run.run_id,
+      });
+    });
+    return claimed;
+  }
+
+  private releaseSteerClaim(bubbleId: string): void {
+    this.store.transaction(() => {
+      const command = this.store.commandByBubble(bubbleId);
+      if (command && (command.state === "submitting" || command.state === "reconciling")) {
+        this.store.updateCommand(command.command_id, {
+          state: "queued",
+          operation: "start",
+          run_id: null,
+          waiting_reason: null,
+        });
+      }
+      this.store.updateBubble(bubbleId, {
+        turn_state: "pending",
+        note: NEXT_TURN_NOTE,
+        waiting_reason: "next_turn",
+      });
+    });
+  }
+
+  /** Recover claimed input by the original run and request id. Never turn that input into a new start. */
+  private async recoverSteerCommands(): Promise<void> {
+    this.store.backfillCommands();
+    for (const command of this.store.commands()) {
+      if (command.operation !== "steer") continue;
+      if (command.state !== "submitting" && command.state !== "reconciling" && command.state !== "accepted") continue;
+      const bubble = this.store.bubble(command.source_message_id);
+      if (!bubble || bubble.role !== "user" || bubble.turn_state === "done" || bubble.turn_state === "cancelled") continue;
+      const runId = command.run_id ?? bubble.steer_run_id;
+      const requestId = command.client_request_id || bubble.client_request_id;
+      if (!runId || !requestId) continue;
+      const receipt = await this.step(() => this.kernel.getInput(runId, requestId));
+      if (receipt) {
+        this.applySteer(bubble.id, receipt);
+        continue;
+      }
+      const run = this.store.run(runId);
+      if (!run || TERMINAL.has(run.status)) {
+        this.store.transaction(() => {
+          this.store.updateCommand(command.command_id, { state: "reconciling", waiting_reason: "checking" });
+          this.store.updateBubble(bubble.id, { turn_state: "held", note: CHECKING_NOTE, waiting_reason: "checking" });
+        });
+        continue;
+      }
+      try {
+        const replayed = await this.step(() => this.kernel.steerRun(runId, {
+          text: bubble.body,
+          clientRequestId: requestId,
+        }));
+        this.applySteer(bubble.id, replayed);
+      } catch {
+        this.store.transaction(() => {
+          this.store.updateCommand(command.command_id, { state: "reconciling", waiting_reason: "checking" });
+          this.store.updateBubble(bubble.id, { turn_state: "held", note: CHECKING_NOTE, waiting_reason: "checking" });
+        });
+      }
+    }
+    for (const bubble of this.store.bubbles()) {
+      if (bubble.turn_state !== "held" || !bubble.steer_run_id || !bubble.client_request_id) continue;
+      const command = this.store.commandByBubble(bubble.id);
+      if (command?.operation === "steer") continue;
+      const receipt = await this.step(() => this.kernel.getInput(bubble.steer_run_id!, bubble.client_request_id!));
+      if (receipt) this.applySteer(bubble.id, receipt);
+    }
   }
 
   private applySteer(bubbleId: string, receipt: InputReceipt): void {

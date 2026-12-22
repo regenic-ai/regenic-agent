@@ -3,10 +3,15 @@ import type { BubbleRecord } from "./store";
 
 export const EXECUTOR_WAIT_NOTE = "原来的执行器暂时不在，这条会等它回来";
 export const QUEUED_CANCEL_NOTE = "已取消";
+export const NEXT_TURN_NOTE = "这一轮结束后接着处理";
+export const APPLY_WAIT_NOTE = "等上一轮结果写完";
+
+export type ChainWait = "active" | "apply" | "unconfirmed";
 
 export interface ScheduleInput {
   available: (executorId: string | null) => boolean;
   chainBusy: (chainId: string | null) => boolean;
+  chainWait?: (chainId: string | null) => ChainWait | null;
   currentChain: string | null;
   /** Continue cards reopen when their executor is gone, so they still reach the pump. */
   holdWhenUnavailable?: (bubble: BubbleRecord) => boolean;
@@ -49,8 +54,11 @@ export function planReadyMessage(pending: readonly BubbleRecord[], input: Schedu
       continue;
     }
     const chainId = route?.chainId ?? input.currentChain;
-    if (input.chainBusy(chainId)) {
-      const item = { note: "等上一轮结果写完", reason: "apply_wait" as const };
+    const wait = input.chainWait?.(chainId) ?? (input.chainBusy(chainId) ? "apply" : null);
+    if (wait) {
+      const item = wait === "active"
+        ? { note: NEXT_TURN_NOTE, reason: "next_turn" as const }
+        : { note: APPLY_WAIT_NOTE, reason: "apply_wait" as const };
       blocked.set(session, item);
       waiting.push({ bubble, ...item });
       continue;

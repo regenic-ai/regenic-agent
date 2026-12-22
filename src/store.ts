@@ -663,17 +663,18 @@ export class AgentStore {
 
   updateCommand(
     commandId: string,
-    patch: Partial<Pick<CommandRecord, "executor_id" | "chain_id" | "state" | "payload" | "waiting_reason" | "attempt_count" | "next_check_at" | "run_id">>,
+    patch: Partial<Pick<CommandRecord, "executor_id" | "chain_id" | "operation" | "state" | "payload" | "waiting_reason" | "attempt_count" | "next_check_at" | "run_id">>,
   ): void {
     const current = this.command(commandId);
     if (!current) return;
     this.db.prepare(`
       UPDATE commands
-      SET executor_id = ?, chain_id = ?, state = ?, payload = ?, waiting_reason = ?, attempt_count = ?, next_check_at = ?, run_id = ?
+      SET executor_id = ?, chain_id = ?, operation = ?, state = ?, payload = ?, waiting_reason = ?, attempt_count = ?, next_check_at = ?, run_id = ?
       WHERE command_id = ?
     `).run(
       patch.executor_id === undefined ? current.executor_id : patch.executor_id,
       patch.chain_id === undefined ? current.chain_id : patch.chain_id,
+      patch.operation ?? current.operation,
       patch.state ?? current.state,
       patch.payload === undefined ? current.payload : patch.payload,
       patch.waiting_reason === undefined ? current.waiting_reason : patch.waiting_reason,
@@ -691,6 +692,23 @@ export class AgentStore {
       SET state = 'submitting', payload = ?, attempt_count = attempt_count + 1, waiting_reason = NULL
       WHERE source_message_id = ? AND state = 'queued'
     `).run(payload, bubbleId);
+    return result.changes === 1;
+  }
+
+  /** Freeze a queued message as input to one running turn before the network call. */
+  claimSteerCommand(
+    bubbleId: string,
+    payload: string,
+    runId: string,
+    executorId: string,
+    chainId: string,
+  ): boolean {
+    const result = this.db.prepare(`
+      UPDATE commands
+      SET state = 'submitting', operation = 'steer', payload = ?, run_id = ?, executor_id = ?, chain_id = ?,
+          attempt_count = attempt_count + 1, waiting_reason = NULL
+      WHERE source_message_id = ? AND state = 'queued'
+    `).run(payload, runId, executorId, chainId, bubbleId);
     return result.changes === 1;
   }
 
