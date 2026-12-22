@@ -583,6 +583,31 @@ describe("personal agent", () => {
     }
   });
 
+  it("does not steer a new message into the previous executor after a switch", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.switchExecutor("inst-b");
+      await agent.postMessage("一", "route-b");
+      const liveId = kernel.starts[0].returned.run_id;
+      await agent.switchExecutor("inst-a");
+      await agent.postMessage("二", "route-a");
+      assert.equal(kernel.inputs.length, 0);
+      assert.equal(kernel.starts.length, 1);
+      const waiting = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "route-a");
+      assert.equal(waiting.turn_state, "pending");
+      assert.equal(waiting.target_executor_id, "inst-a");
+      kernel.complete(liveId, "SAY\n收到");
+      await agent.poll();
+      assert.equal(kernel.inputs.length, 0);
+      assert.equal(kernel.starts.length, 2);
+      assert.equal(kernel.starts[1].executorId, "inst-a");
+      assert.notEqual(kernel.starts[1].chainId, kernel.starts[0].chainId);
+      assert.match(kernel.starts[1].task, /二/);
+    } finally {
+      agent.close();
+    }
+  });
+
   it("exposes truthful front-turn activity and waiting states", async () => {
     const { agent, kernel } = await openAgent();
     try {
@@ -1103,6 +1128,33 @@ describe("personal agent", () => {
       restarted.close();
       assert.equal(kernel.starts.length >= before + 1, true);
     }
+  });
+
+  it("keeps an unknown continue when reconcile sees the executor offline", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.switchExecutor("inst-b");
+    await agent.postMessage("看截断", "cut-offline");
+    const cutId = kernel.starts[kernel.starts.length - 1].returned.run_id;
+    const cutRun = kernel.runs.get(cutId);
+    kernel.runs.get(cutId).status = "completed";
+    kernel.runs.get(cutId).summary = "半句";
+    kernel.runs.get(cutId).result_kind = "truncated";
+    await agent.poll();
+    const card = agent.snapshot().cards.find((item) => item.id === `card-${cutId}-continue`);
+    kernel.loseNextStart = true;
+    await agent.continueTruncated(card.id);
+    const waiting = agent.snapshot().bubbles.find((bubble) => bubble.client_id === `continue-${card.id}`);
+    assert.equal(waiting.turn_state, "running");
+    kernel.rejectNextStart = new KernelRequestError(409, "executor_unavailable", "原来的执行器暂时不能续上这一轮。");
+    await agent.poll();
+    assert.equal(agent.snapshot().cards.find((item) => item.id === card.id).status, "done");
+    assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === `continue-${card.id}`).turn_state, "running");
+    await agent.poll();
+    const continued = kernel.starts.filter((item) => item.continue === true && item.chainId === cutRun.chain_id);
+    assert.equal(continued.length, 1);
+    assert.equal(continued[0].clientRequestId, `continue-${card.id}`);
+    assert.equal(agent.snapshot().cards.find((item) => item.id === card.id).status, "done");
+    agent.close();
   });
 
   it("shows one close notice for a confirmed empty result", async () => {

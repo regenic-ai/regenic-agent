@@ -15,6 +15,10 @@ export interface BubbleRecord {
   steer_run_id: string | null;
   /** Exact front-turn start saved before the first send. */
   start_request: string | null;
+  /** Executor chosen when the message entered the queue. */
+  target_executor_id?: string | null;
+  /** Chain chosen when the message entered the queue. */
+  target_chain_id?: string | null;
   /** Send order assigned by the page. Null when the caller did not choose one. */
   seq: number | null;
   created_at: string;
@@ -121,6 +125,8 @@ export class AgentStore {
         client_request_id TEXT,
         steer_run_id TEXT,
         start_request TEXT,
+        target_executor_id TEXT,
+        target_chain_id TEXT,
         seq INTEGER,
         created_at TEXT NOT NULL
       );
@@ -206,6 +212,8 @@ export class AgentStore {
     this.ensureColumn("runs", "result_kind", "ALTER TABLE runs ADD COLUMN result_kind TEXT");
     this.ensureColumn("tasks", "start_request", "ALTER TABLE tasks ADD COLUMN start_request TEXT");
     this.ensureColumn("bubbles", "start_request", "ALTER TABLE bubbles ADD COLUMN start_request TEXT");
+    this.ensureColumn("bubbles", "target_executor_id", "ALTER TABLE bubbles ADD COLUMN target_executor_id TEXT");
+    this.ensureColumn("bubbles", "target_chain_id", "ALTER TABLE bubbles ADD COLUMN target_chain_id TEXT");
     this.ensureColumn("bubbles", "seq", "ALTER TABLE bubbles ADD COLUMN seq INTEGER");
     this.ensureColumn("deliveries", "app_id", "ALTER TABLE deliveries ADD COLUMN app_id TEXT");
     this.ensureColumn("deliveries", "request_id", "ALTER TABLE deliveries ADD COLUMN request_id TEXT");
@@ -285,11 +293,12 @@ export class AgentStore {
     this.db.prepare(`
       INSERT INTO bubbles (
         id, role, kind, body, client_id, task_id, turn_state, note, client_request_id, steer_run_id,
-        start_request, seq, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        start_request, target_executor_id, target_chain_id, seq, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       row.id, row.role, row.kind, row.body, row.client_id, row.task_id,
       row.turn_state, row.note, row.client_request_id, row.steer_run_id, row.start_request,
+      row.target_executor_id ?? null, row.target_chain_id ?? null,
       row.seq, row.created_at,
     );
   }
@@ -305,13 +314,13 @@ export class AgentStore {
 
   updateBubble(
     id: string,
-    patch: Partial<Pick<BubbleRecord, "role" | "kind" | "body" | "task_id" | "turn_state" | "note" | "client_request_id" | "steer_run_id" | "start_request" | "created_at">>,
+    patch: Partial<Pick<BubbleRecord, "role" | "kind" | "body" | "task_id" | "turn_state" | "note" | "client_request_id" | "steer_run_id" | "start_request" | "target_executor_id" | "target_chain_id" | "created_at">>,
   ): void {
     const current = this.one<BubbleRecord>(`SELECT * FROM bubbles WHERE id = ?`, id);
     if (!current) return;
     this.db.prepare(`
       UPDATE bubbles
-      SET role = ?, kind = ?, body = ?, task_id = ?, turn_state = ?, note = ?, client_request_id = ?, steer_run_id = ?, start_request = ?, created_at = ?
+      SET role = ?, kind = ?, body = ?, task_id = ?, turn_state = ?, note = ?, client_request_id = ?, steer_run_id = ?, start_request = ?, target_executor_id = ?, target_chain_id = ?, created_at = ?
       WHERE id = ?
     `).run(
       patch.role ?? current.role,
@@ -323,6 +332,8 @@ export class AgentStore {
       patch.client_request_id === undefined ? current.client_request_id : patch.client_request_id,
       patch.steer_run_id === undefined ? current.steer_run_id : patch.steer_run_id,
       patch.start_request === undefined ? current.start_request : patch.start_request,
+      patch.target_executor_id === undefined ? current.target_executor_id ?? null : patch.target_executor_id,
+      patch.target_chain_id === undefined ? current.target_chain_id ?? null : patch.target_chain_id,
       patch.created_at ?? current.created_at,
       id,
     );

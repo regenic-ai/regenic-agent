@@ -11,6 +11,7 @@ import { MessageProjector, collectResults } from "./message-projector";
 import { nextTaskFace } from "./task-state";
 import { mayExecute, resolveOutcome } from "./outcome";
 import { parseStartRequest } from "./start-request";
+import { bubbleRoute, routeMatchesRun } from "./message-route";
 import { MemoryFiles } from "./memory";
 import { dropStoredOutgoing, readOutgoing, rememberOutgoing } from "./outbox";
 import { chatEnvelope, composeInstruction, displayReply, parseAgentText, parseLegacyAgentText, recentConversationContext, type AgentAction } from "./protocol";
@@ -805,7 +806,8 @@ export class PersonalAgent {
     if (!next) return;
     if (next.note === SEQUENCE_WAIT_NOTE) this.store.updateBubble(next.id, { note: null });
     const savedChain = next.start_request ? parseStartRequest(next.start_request)?.chainId : null;
-    if (this.chainPending(savedChain ?? this.store.meta("front_chain"))) return;
+    const queuedChain = savedChain ?? bubbleRoute(next)?.chainId ?? this.store.meta("front_chain");
+    if (this.chainPending(queuedChain)) return;
     if (!next.start_request && await this.consumeDailyChoice(next)) return;
     const daily = !next.start_request && dailyRequest(next.body);
     if (daily) {
@@ -898,8 +900,9 @@ export class PersonalAgent {
     if (this.preferredExecutor) return null;
     const stored = bubble.start_request ? parseStartRequest(bubble.start_request) : null;
     if (stored) return stored;
-    const executor = selectExecutor(this.executors, this.store.meta("executor_id") ?? undefined);
-    const turn = this.frontTurn(executor);
+    const route = bubbleRoute(bubble);
+    const executor = selectExecutor(this.executors, route?.executorId ?? this.store.meta("executor_id") ?? undefined);
+    const turn = this.frontTurnFor(route, executor);
     if (!executor || !turn) {
       if (this.store.meta("executor_notice") !== "missing") {
         this.system("text", "还没有能对话的执行器");
@@ -922,8 +925,31 @@ export class PersonalAgent {
       ...(context ? { context } : {}),
       ...(turn.resume ? { continue: true } : {}),
     };
-    this.store.updateBubble(bubble.id, { start_request: JSON.stringify(request) });
+    this.store.updateBubble(bubble.id, {
+      start_request: JSON.stringify(request),
+      target_executor_id: executor.id,
+      target_chain_id: turn.chainId,
+    });
     return request;
+  }
+
+  /**
+   * A queued message keeps the executor chosen at enqueue.
+   * If it still belongs to the current conversation, 4am and the turn limit may open a new chain.
+   */
+  private frontTurnFor(
+    route: { executorId: string; chainId: string } | null,
+    executor: ExecutorChoice | null,
+  ): { chainId: string; resume: boolean } | null {
+    const currentExecutor = this.store.meta("executor_id");
+    const currentChain = this.store.meta("front_chain");
+    if (!route || (route.executorId === currentExecutor && route.chainId === currentChain)) {
+      return this.frontTurn(executor);
+    }
+    return {
+      chainId: route.chainId,
+      resume: this.store.runs().some((run) => run.role === "front" && run.chain_id === route.chainId) && Boolean(executor?.continue),
+    };
   }
 
   private noteApplyWait(run: RunRecord, error: unknown): void {
@@ -970,6 +996,10 @@ export class PersonalAgent {
       if (!current || TERMINAL.has(current.status)) return;
       const next = this.store.nextPending();
       if (!next || dailyRequest(next.body) || (next.steer_run_id === current.run_id && next.note === NEXT_TURN_NOTE)) return;
+      if (!this.canSteerInto(next, current)) {
+        this.markWaiting(current.run_id);
+        return;
+      }
       // A saved start is a directed turn or a continue. It waits instead of entering the active run.
       if (next.start_request) {
         if (next.note !== NEXT_TURN_NOTE) {
@@ -1002,10 +1032,28 @@ export class PersonalAgent {
 
   private markWaiting(runId: string): void {
     const blocked = new Set(this.store.blockedPending().map((item) => item.id));
+    const active = this.store.run(runId);
     for (const bubble of this.store.bubbles()) {
       if (bubble.role !== "user" || bubble.turn_state !== "pending" || blocked.has(bubble.id)) continue;
+      if (active && !this.canSteerInto(bubble, active) && bubbleRoute(bubble)) {
+        if (bubble.note !== NEXT_TURN_NOTE) this.store.updateBubble(bubble.id, { note: NEXT_TURN_NOTE });
+        continue;
+      }
       this.store.updateBubble(bubble.id, { note: NEXT_TURN_NOTE, steer_run_id: runId });
     }
+  }
+
+  /** A queued message may enter a running turn only when its saved executor and chain match. */
+  private canSteerInto(bubble: BubbleRecord, run: RunRecord): boolean {
+    const route = bubbleRoute(bubble) ?? this.currentRoute();
+    return routeMatchesRun(route, run);
+  }
+
+  private currentRoute(): { executorId: string; chainId: string } | null {
+    const executorId = this.store.meta("executor_id")?.trim() ?? "";
+    const chainId = this.store.meta("front_chain")?.trim() ?? "";
+    if (!executorId || !chainId) return null;
+    return { executorId, chainId };
   }
 
   private applySteer(bubbleId: string, receipt: InputReceipt): void {
@@ -1421,10 +1469,14 @@ export class PersonalAgent {
             turn_state: "pending",
             note: null,
             start_request: JSON.stringify(request),
+            target_executor_id: request.executorId,
+            target_chain_id: request.chainId,
           });
         } else {
           const bubble = this.userBubble(request.task, clientId, this.nextUserSeq());
           bubble.start_request = JSON.stringify(request);
+          bubble.target_executor_id = request.executorId;
+          bubble.target_chain_id = request.chainId;
           this.store.insertBubble(bubble);
         }
         this.store.updateCard(card.id, { status: "done", client_request_id: clientId });
@@ -1463,6 +1515,13 @@ export class PersonalAgent {
     const continueRequest = this.isContinueRequest(request);
     const rejected = error instanceof KernelRequestError && error.httpStatus >= 400 && error.httpStatus < 500;
     const uncertain = error instanceof KernelRequestError && error.code === "execution_start_uncertain";
+    const reconciling = continueRequest && bubble.turn_state === "running" && Boolean(bubble.note);
+    const unavailable = error instanceof KernelRequestError && error.code === "executor_unavailable";
+    if (rejected && reconciling && unavailable) {
+      const detail = error instanceof Error && error.message ? error.message : "连接中断";
+      this.store.updateBubble(bubble.id, { turn_state: "running", note: `${START_WAIT_NOTE}：${detail}` });
+      return;
+    }
     if (rejected && !(continueRequest && uncertain)) {
       this.store.setTurn(bubble.id, "done");
       const message = startErrorMessage(error);
@@ -1540,7 +1599,7 @@ export class PersonalAgent {
       if (bubble.role !== "user" || bubble.id === origin.id) continue;
       if (bubble.client_id?.startsWith("continue-")) continue;
       const saved = bubble.start_request ? parseStartRequest(bubble.start_request) : null;
-      const chainId = saved?.chainId ?? (bubble.turn_state === "pending" ? frontChain : null);
+      const chainId = saved?.chainId ?? bubble.target_chain_id ?? (bubble.turn_state === "pending" ? frontChain : null);
       if (chainId !== run.chain_id) continue;
       if (this.bubbleAfter(origin, bubble)) return true;
     }
@@ -2485,6 +2544,8 @@ export class PersonalAgent {
       client_request_id: null,
       steer_run_id: null,
       start_request: null,
+      target_executor_id: this.store.meta("executor_id"),
+      target_chain_id: this.store.meta("front_chain"),
       seq,
       created_at: this.stamp(),
     };
@@ -2512,6 +2573,8 @@ export class PersonalAgent {
       client_request_id: null,
       steer_run_id: null,
       start_request: null,
+      target_executor_id: null,
+      target_chain_id: null,
       seq: null,
       created_at: this.stamp(),
     };
