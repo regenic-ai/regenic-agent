@@ -1,4 +1,4 @@
-import { dailyFlow, dailyOperationKey, dailyRequest, describeSchedule, type DailyOperation } from "./daily";
+import { dailyFlow, dailyOperationKey, dailyRequest, dailyTitleKey, describeSchedule, type DailyOperation } from "./daily";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
@@ -662,6 +662,7 @@ export class PersonalAgent {
     };
     this.store.setMeta(dailyOperationKey(operation), JSON.stringify(confirmed));
     this.store.setMeta("daily-choice", "");
+    if (confirmed.flowId) this.rememberDailyTitle(confirmed.flowId, operation);
     const schedule = result && result.outcome === "confirmed" && result.schedule
       ? result.schedule
       : `每天 ${operation.time}`;
@@ -669,12 +670,20 @@ export class PersonalAgent {
   }
 
   private rememberDaily(operation: DailyOperation, flowId?: string): void {
+    const savedId = flowId ?? operation.flowId;
     this.store.setMeta(dailyOperationKey(operation), JSON.stringify({
       ...operation,
       status: "confirmed",
-      ...(flowId ? { flowId } : {}),
+      ...(savedId ? { flowId: savedId } : {}),
     }));
     this.store.setMeta("daily-choice", "");
+    this.rememberDailyTitle(savedId, operation);
+  }
+
+  private rememberDailyTitle(flowId: string | undefined, operation: DailyOperation): void {
+    const title = operation.flow?.name?.trim();
+    if (!flowId || !title) return;
+    this.store.setMeta(dailyTitleKey(flowId), title);
   }
 
   private dailyCommandId(flowId: string, bubbleId: string): string {

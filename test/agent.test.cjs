@@ -313,6 +313,74 @@ describe("personal agent", () => {
     } finally { agent.close(); }
   });
 
+  it("cites each retargeted report by its research topic", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    let current = agent;
+    const saved = [
+      { id: "flow-a", name: "每日调研 · 消息可靠性", config: { report_to: { app_id: "regenic.agent", session_id: "other-a", request_id: "other-a" } } },
+      { id: "flow-b", name: "每日调研 · 交付延迟", config: { report_to: { app_id: "regenic.agent", session_id: "other-b", request_id: "other-b" } } },
+    ];
+    kernel.ensureDailyFlow = async (flow) => {
+      const row = saved.find((item) => item.name === flow.name);
+      if (row && row.config.report_to.session_id !== flow.config.report_to.session_id) {
+        return { outcome: "similar", id: row.id, schedule: "每天 09:00" };
+      }
+      return { outcome: "confirmed", id: row?.id, schedule: "每天 09:00" };
+    };
+    kernel.retargetDailyFlow = async (id, flow) => {
+      const row = saved.find((item) => item.id === id);
+      row.config.report_to = flow.config.report_to;
+      return { schedule: "每天 09:00" };
+    };
+    kernel.tryDailyFlow = async (id) => {
+      const row = saved.find((item) => item.id === id);
+      return { run_id: "run-" + id, work_item_id: "work-" + id, report_to: row.config.report_to };
+    };
+    try {
+      await current.postMessage("每天 09:00 调研 消息可靠性", "topic-a");
+      await current.postMessage("改投到这里", "retarget-a");
+      await current.postMessage("每天 09:00 调研 交付延迟", "topic-b");
+      await current.postMessage("改投到这里", "retarget-b");
+      const bubbles = current.snapshot().bubbles;
+      const destA = bubbles.find((bubble) => bubble.client_id === "retarget-a").id;
+      const destB = bubbles.find((bubble) => bubble.client_id === "retarget-b").id;
+      current.store.deleteBubble(bubbles.find((bubble) => bubble.client_id === "topic-a").id);
+      current.store.deleteBubble(bubbles.find((bubble) => bubble.client_id === "topic-b").id);
+      kernel.pushDelivery({
+        key: "flow-a/1", schedule_id: "flow-a", run_id: "run-a",
+        destination_id: destA, request_id: destA, app_id: "regenic.agent",
+        body: "可靠性结论", disposition: "notify",
+      });
+      kernel.pushDelivery({
+        key: "flow-b/1", schedule_id: "flow-b", run_id: "run-b",
+        destination_id: destB, request_id: destB, app_id: "regenic.agent",
+        body: "延迟结论", disposition: "notify",
+      });
+      await current.poll();
+      const shown = () => current.snapshot().bubbles.map((bubble) => bubble.body);
+      assert.equal(shown().includes("可靠性结论\n\n关于「每日调研 · 消息可靠性」"), true);
+      assert.equal(shown().includes("延迟结论\n\n关于「每日调研 · 交付延迟」"), true);
+      assert.equal(shown().some((body) => body.includes("关于「改投到这里」")), false);
+      current.close();
+      current = new PersonalAgent({ dataDir, kernel, now: () => new Date("2026-12-16T07:00:00.000Z") });
+      await current.start();
+      assert.equal(shown().includes("可靠性结论\n\n关于「每日调研 · 消息可靠性」"), true);
+      assert.equal(shown().includes("延迟结论\n\n关于「每日调研 · 交付延迟」"), true);
+      kernel.pushDelivery({
+        key: "flow-a/1", schedule_id: "flow-a", run_id: "run-a",
+        destination_id: destA, request_id: destA, app_id: "regenic.agent",
+        body: "可靠性结论", disposition: "notify",
+      });
+      await current.poll();
+      assert.equal(current.snapshot().bubbles.filter((bubble) => bubble.body.startsWith("可靠性结论")).length, 1);
+      assert.equal(current.snapshot().bubbles.filter((bubble) => bubble.body.startsWith("延迟结论")).length, 1);
+      assert.equal(saved[0].config.report_to.session_id, destA);
+      assert.equal(saved[1].config.report_to.session_id, destB);
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "flow-a/1").destination_id, destA);
+      assert.equal(current.snapshot().deliveries.find((row) => row.key === "flow-b/1").destination_id, destB);
+    } finally { current.close(); }
+  });
+
   it("chooses an executor by capability, not by its label", () => {
     const chosen = selectExecutor([
       { id: "inst-dsh", label: "DSH", interactive: false, steer: false, cancel: false, prompts: true },

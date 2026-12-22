@@ -1,3 +1,4 @@
+import { dailyTitleKey } from "./daily";
 import type { ScheduleDelivery } from "./kernel";
 import { displayReply } from "./protocol";
 import type { AgentStore, BubbleRecord } from "./store";
@@ -111,7 +112,8 @@ export class DeliverySync {
       if (this.held(row)) continue;
       const target = this.resolve(row.destination_id, row.schedule_id);
       if (!target.known) continue;
-      const text = cited(visible, verifiedRequest(row.request_id, target.bubble));
+      const title = this.store.meta(dailyTitleKey(row.schedule_id))?.trim() || "";
+      const text = cited(visible, title || verifiedRequest(row.request_id, target.bubble));
       this.store.transaction(() => {
         const current = this.store.delivery(row.key);
         if (!current || current.shown || current.disposition !== "notify" || this.held(current)) return;

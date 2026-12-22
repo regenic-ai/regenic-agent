@@ -7,6 +7,11 @@ export function dailyOperationKey(input: { time: string; topic: string }) {
   return `daily-op:${dailyIntentKey(input)}`;
 }
 
+/** Display title for a saved flow. The delivery address stays a separate field. */
+export function dailyTitleKey(flowId: string) {
+  return `daily-title:${flowId}`;
+}
+
 export interface DailyOperation {
   id: string;
   time: string;
