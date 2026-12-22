@@ -741,6 +741,8 @@ describe("personal agent", () => {
     agent.close();
     const restarted = new PersonalAgent({ dataDir, kernel });
     await restarted.start();
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.id === `b-${emptyId}-close`).length, 1);
+    assert.equal(restarted.snapshot().bubbles.some((bubble) => bubble.id === `b-${emptyId}-empty`), false);
     assert.equal(restarted.snapshot().bubbles.some((bubble) => bubble.id === `b-${emptyId}-0`), false);
     assert.equal(restarted.snapshot().tasks.some((task) => task.title?.includes("别执行") || task.status_line?.includes("别执行")), false);
     assert.equal(kernel.starts.length, started);
@@ -939,6 +941,92 @@ describe("personal agent", () => {
     await next.continueTruncated(dayCard.id);
     assert.equal(nextKernel.starts.length, dayBefore + 1);
     next.close();
+  });
+
+  it("keeps a queued continue off the next day's running turn", async () => {
+    let clock = new Date("2026-12-16T07:00:00.000Z");
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    const agent = new PersonalAgent({ dataDir, kernel, now: () => clock });
+    await agent.start();
+    await agent.switchExecutor("inst-b");
+    await agent.postMessage("看截断", "cut-steer");
+    const cutId = kernel.starts[kernel.starts.length - 1].returned.run_id;
+    const cutRun = kernel.runs.get(cutId);
+    kernel.runs.get(cutId).status = "completed";
+    kernel.runs.get(cutId).summary = "半句";
+    kernel.runs.get(cutId).result_kind = "truncated";
+    await agent.poll();
+    clock = new Date("2026-12-17T07:00:00.000Z");
+    await agent.postMessage("第二天", "next-day-live");
+    const liveId = kernel.starts[kernel.starts.length - 1].returned.run_id;
+    assert.equal(kernel.runs.get(liveId).status, "running");
+    const card = agent.snapshot().cards.find((item) => item.id === `card-${cutId}-continue`);
+    const before = kernel.starts.length;
+    await agent.continueTruncated(card.id);
+    await agent.continueTruncated(card.id);
+    assert.equal(kernel.inputs.some((item) => String(item.text).includes("继续刚才被截断的回答")), false);
+    assert.equal(kernel.starts.length, before);
+    assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === `continue-${card.id}`).turn_state, "pending");
+    agent.close();
+
+    const restarted = new PersonalAgent({ dataDir, kernel, now: () => clock });
+    await restarted.start();
+    assert.equal(kernel.inputs.some((item) => String(item.text).includes("继续刚才被截断的回答")), false);
+    assert.equal(kernel.starts.length, before);
+    kernel.complete(liveId, "收到");
+    await restarted.poll();
+    assert.equal(kernel.starts.length, before + 1);
+    assert.equal(kernel.starts[before].chainId, cutRun.chain_id);
+    assert.equal(kernel.starts[before].executorId, "inst-b");
+    assert.equal(kernel.starts[before].continue, true);
+    assert.equal(kernel.inputs.some((item) => item.runId === liveId && String(item.text).includes("继续刚才被截断的回答")), false);
+    await restarted.poll();
+    assert.equal(kernel.starts.filter((item) => item.continue === true && item.chainId === cutRun.chain_id).length, 1);
+    restarted.close();
+  });
+
+  it("shows one close notice for a confirmed empty result", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.postMessage("看空结果", "empty-confirmed");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.runs.get(runId).status = "completed";
+    kernel.runs.get(runId).summary = "";
+    kernel.runs.get(runId).result_kind = "empty";
+    await agent.poll();
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.id === `b-${runId}-close`).length, 1);
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.id === `b-${runId}-empty`), false);
+    assert.match(agent.snapshot().bubbles.find((bubble) => bubble.id === `b-${runId}-close`).body, /这一轮没有新的回答/);
+    agent.close();
+
+    const { DatabaseSync } = require("node:sqlite");
+    const db = new DatabaseSync(join(dataDir, "agent.db"));
+    db.prepare(`INSERT INTO bubbles (
+      id, role, kind, body, client_id, task_id, turn_state, note, client_request_id, steer_run_id, start_request, seq, created_at
+    ) VALUES (?, 'system', 'card', '没有收到可显示的结果', NULL, NULL, 'done', NULL, NULL, NULL, NULL, NULL, ?)`).run(
+      `b-${runId}-empty`,
+      "2026-12-16T07:00:00.000Z",
+    );
+    db.close();
+    const restarted = new PersonalAgent({ dataDir, kernel });
+    await restarted.start();
+    await restarted.poll();
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.id === `b-${runId}-close`).length, 1);
+    assert.equal(restarted.snapshot().bubbles.some((bubble) => bubble.id === `b-${runId}-empty`), false);
+    restarted.close();
+
+    const late = await openAgent();
+    await late.agent.postMessage("等补回", "empty-late");
+    const lateId = late.kernel.starts[0].returned.run_id;
+    late.kernel.complete(lateId, "");
+    await late.agent.poll();
+    assert.equal(late.agent.snapshot().bubbles.filter((bubble) => bubble.body.includes("没有收到可显示的结果")).length, 1);
+    late.kernel.pushItem(lateId, { seq: 1, kind: "result", body: { summary: "SAY\n补回的回答", source: { thread_id: "sess-late-empty" } } });
+    await late.agent.poll();
+    assert.equal(late.agent.snapshot().bubbles.filter((bubble) => bubble.body === "补回的回答").length, 1);
+    assert.equal(late.agent.snapshot().bubbles.some((bubble) => bubble.body.includes("没有收到可显示的结果")), false);
+    late.agent.close();
   });
 
   it("resets a failure streak after a later success", async () => {

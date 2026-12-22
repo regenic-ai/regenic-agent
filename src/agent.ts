@@ -140,6 +140,10 @@ export class PersonalAgent {
    */
   private recoverEmptyResultNotices(): void {
     for (const run of this.store.runs()) {
+      if (run.role === "front" && run.applied === 1 && run.result_kind === "empty") {
+        this.clearEmptyResult(run.run_id);
+        continue;
+      }
       if (!this.pendingEmptyRun(run)) continue;
       this.showEmptyResult(run);
     }
@@ -819,6 +823,7 @@ export class PersonalAgent {
     }
     const request = this.frontStart(next);
     if (!request) return;
+    if (!this.continueStillBound(next, request)) return;
     try {
       const run = await this.step(() => this.kernel.startRun(request));
       this.commitFrontRun(next.id, run);
@@ -957,6 +962,13 @@ export class PersonalAgent {
       if (!current || TERMINAL.has(current.status)) return;
       const next = this.store.nextPending();
       if (!next || dailyRequest(next.body) || (next.steer_run_id === current.run_id && next.note === NEXT_TURN_NOTE)) return;
+      // A saved start is a directed turn or a continue. It waits instead of entering the active run.
+      if (next.start_request) {
+        if (next.note !== NEXT_TURN_NOTE) {
+          this.store.updateBubble(next.id, { note: NEXT_TURN_NOTE, steer_run_id: current.run_id });
+        }
+        return;
+      }
       const requestId = next.client_request_id ?? `steer-${next.id}`;
       this.store.updateBubble(next.id, {
         client_request_id: requestId,
@@ -1102,6 +1114,10 @@ export class PersonalAgent {
     if (!latest || latest.status !== "completed" || !latest.applied) return;
     const face = this.messages.resultFace(latest);
     if (latest.role === "front" && face === "missing") {
+      if (latest.result_kind === "empty") {
+        this.clearEmptyResult(latest.run_id);
+        return;
+      }
       if (latest.result_kind === "truncated" || latest.result_kind === "quiet" || latest.result_kind === "error") return;
       const notice = this.store.bubble(`b-${latest.run_id}-empty`);
       if (!notice || latest.source_thread_id !== priorThread) this.showEmptyResult(latest);
@@ -1292,7 +1308,7 @@ export class PersonalAgent {
   }
 
   private pendingEmptyRun(run: RunRecord): boolean {
-    if (run.result_kind === "truncated" || run.result_kind === "quiet" || run.result_kind === "error") return false;
+    if (run.result_kind === "truncated" || run.result_kind === "quiet" || run.result_kind === "error" || run.result_kind === "empty") return false;
     return run.role === "front" && run.status === "completed" && run.applied === 1 && !run.summary?.trim() && !!run.bubble_id;
   }
 
@@ -1395,6 +1411,26 @@ export class PersonalAgent {
       });
     });
     await this.poll();
+  }
+
+  /** Recheck a queued continue before it starts. A changed context keeps the card and its notice. */
+  private continueStillBound(bubble: BubbleRecord, request: StartRunInput): boolean {
+    if (!request.continue || !request.clientRequestId.startsWith("continue-")) return true;
+    const cardId = request.clientRequestId.slice("continue-".length);
+    const card = this.store.card(cardId);
+    const payload = card ? JSON.parse(card.payload) as { run_id?: string } : {};
+    const runId = payload.run_id?.trim() || card?.run_id || "";
+    const run = this.store.runs().find((item) => item.run_id === runId);
+    const blocked = this.continueBlock(run);
+    if (!blocked) return true;
+    this.store.setTurn(bubble.id, "done");
+    if (card) {
+      this.store.updateCard(card.id, { status: "open" });
+      this.savePayload(card.id, { notice: blocked });
+      const notice = this.store.bubble(card.bubble_id);
+      if (notice && notice.body !== blocked) this.store.updateBubble(notice.id, { body: blocked });
+    }
+    return false;
   }
 
   /** Why this truncated turn cannot be continued automatically. Null means the original run can resume. */
