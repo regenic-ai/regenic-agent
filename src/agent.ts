@@ -12,9 +12,12 @@ import { MessageProjector, collectResults } from "./message-projector";
 import { nextTaskFace } from "./task-state";
 import { arrivedAnswer, mayExecute, resolveOutcome } from "./outcome";
 import { parseStartRequest, serializeStartRequest, startRequestId } from "./start-request";
-import { bubbleRoute, canEnterRunningTurn, routeExecutorId, routeMatchesRun } from "./message-route";
-import { APPLY_WAIT_NOTE as SCHEDULE_APPLY_WAIT_NOTE, EXECUTOR_WAIT_NOTE, NEXT_TURN_NOTE as SCHEDULE_NEXT_TURN_NOTE, planReadyMessage, planSteerMessage, QUEUED_CANCEL_NOTE } from "./message-scheduler";
+import { bubbleRoute, routeExecutorId } from "./message-route";
+import { EXECUTOR_WAIT_NOTE, QUEUED_CANCEL_NOTE } from "./message-scheduler";
 import { allowedActions, canCancelQueued, canRetargetQueued, classifyStartFailure } from "./run-reconciler";
+import { type AttemptRecord } from "./command-attempt";
+import { ReceiptReconciler } from "./receipt-reconciler";
+import { ConversationLoop } from "./conversation-loop";
 import { MemoryFiles } from "./memory";
 import { dropStoredOutgoing, readOutgoing, rememberOutgoing } from "./outbox";
 import { chatEnvelope, composeInstruction, displayReply, parseAgentText, parseLegacyAgentText, recentConversationContext, type AgentAction } from "./protocol";
@@ -38,11 +41,8 @@ import {
 
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 const RELEASED = new Set(["released", "left"]);
-const NEXT_TURN_NOTE = "这一轮结束后接着处理";
-const CHECKING_NOTE = "正在核对";
 const APPLY_WAIT_NOTE = "结果还没写完，正在重试";
 const START_WAIT_NOTE = "还没发出去，正在重试";
-const SEQUENCE_WAIT_NOTE = "等更早发出的消息";
 const SEND_UNCONFIRMED_NOTE = "结果还没确认，先看原会话";
 const UNCONFIRMED_SEND = new Set(["send_uncertain", "send_recovery_unavailable"]);
 const FRONT_TURN_LIMIT = 200;
@@ -98,6 +98,8 @@ export class PersonalAgent {
   private sequence = 0;
   private readonly messages: MessageProjector;
   private readonly deliveries: DeliverySync;
+  private readonly receipts: ReceiptReconciler;
+  private readonly loop: ConversationLoop;
   private deliveryFailures = 0;
   private deliveryRetryAt = 0;
 
@@ -119,6 +121,40 @@ export class PersonalAgent {
     this.deliveries = new DeliverySync(this.store, () => this.stamp(),
       (body, id) => this.system("text", body, null, id));
     this.memory = new MemoryFiles(options.dataDir);
+    this.receipts = new ReceiptReconciler({
+      store: this.store,
+      kernel: this.kernel,
+      now: () => this.now(),
+      step: (work) => this.step(work),
+      applySteer: (bubbleId, receipt, attempt) => this.applySteer(bubbleId, receipt, attempt),
+      commitStart: async (bubbleId, run, attempt) => {
+        this.commitFrontRun(bubbleId, run, attempt);
+        await this.observe(run);
+      },
+      settleStartError: (bubbleId, request, error) => {
+        const bubble = this.store.bubble(bubbleId);
+        if (bubble) this.settleFrontStartError(bubble, request, error, true);
+      },
+    });
+    const agent = this;
+    this.loop = new ConversationLoop({
+      store: this.store,
+      kernel: this.kernel,
+      get executors() { return agent.executors; },
+      get preferredExecutor() { return agent.preferredExecutor; },
+      step: (work) => this.step(work),
+      observe: (run) => this.observe(run),
+      consumeDailyChoice: (bubble) => this.consumeDailyChoice(bubble),
+      dailyOperationFor: (daily, bubbleId, executorId) => this.dailyOperationFor(daily, bubbleId, executorId),
+      finishDailyOperation: (operation, result) => this.finishDailyOperation(operation, result as never),
+      frontStart: (bubble) => this.frontStart(bubble),
+      continueStillBound: (bubble, request) => this.continueStillBound(bubble, request),
+      settleFrontStartError: (bubble, request, error, alreadySubmitted) => this.settleFrontStartError(bubble, request, error, alreadySubmitted),
+      rememberRun: (snapshot, role, bubbleId, taskId) => this.rememberRun(snapshot, role, bubbleId, taskId),
+      system: (kind, body, taskId, id) => this.system(kind, body, taskId, id),
+      acceptLocalCommand: (bubbleId) => this.acceptLocalCommand(bubbleId),
+      currentRoute: () => this.currentRoute(),
+    });
   }
 
   private readonly now: () => Date;
@@ -573,11 +609,15 @@ export class PersonalAgent {
       if ((card.status !== "checking" && card.status !== "submitting") || !card.run_id || !card.client_request_id) {
         continue;
       }
-      const receipt = await this.step(() => this.kernel.getAnswer(card.run_id!, card.client_request_id!));
-      if (receipt) this.applyReceipt(card.id, receipt);
+      try {
+        const receipt = await this.step(() => this.kernel.getAnswer(card.run_id!, card.client_request_id!));
+        if (receipt) this.applyReceipt(card.id, receipt);
+      } catch {
+        // One answer receipt must not stop the other sessions.
+      }
     }
     await this.resumeSends();
-    await this.recoverSteerCommands();
+    this.loop.noteIsolatedAttempts();
     for (const task of this.store.tasks()) {
       if ((task.status !== "stopped" && task.status !== "stopping") || !task.run_id) continue;
       const run = this.store.runs().find((item) => item.run_id === task.run_id);
@@ -607,7 +647,18 @@ export class PersonalAgent {
         }
       }
     }
-    await this.recoverFrontRuns();
+    this.store.backfillCommands();
+    this.store.backfillAttempts();
+    this.store.recoverClaimedCommands();
+    this.store.recoverClaimedAttempts();
+    this.store.reopenAcceptedStartsWithoutRun();
+    const pendingReceipts = new Set(
+      this.store.attempts()
+        .filter((attempt) => attempt.state === "submitting" || attempt.state === "reconciling")
+        .map((attempt) => attempt.attempt_id),
+    );
+    await this.pump();
+    await this.receipts.reconcileDue(pendingReceipts);
     await this.syncMovedItems();
     await this.syncScheduleDeliveries();
     await this.projectSourceActivities();
@@ -930,111 +981,15 @@ export class PersonalAgent {
   }
 
   private async pump(): Promise<void> {
-    this.noteSequenceWait();
-    for (const run of this.store.runs()) {
-      if (run.role !== "front" || TERMINAL.has(run.status) || RELEASED.has(run.output_state ?? "")) continue;
-      await this.steerOrQueue(run);
-    }
-    for (let step = 0; step < 20; step += 1) {
-      const next = this.nextReadyMessage();
-      if (!next) return;
-      if (next.note === SEQUENCE_WAIT_NOTE || next.waiting_reason === "sequence") {
-        this.store.updateBubble(next.id, { note: null, waiting_reason: null });
-      }
-      if (!next.start_request && await this.consumeDailyChoice(next)) continue;
-      const daily = !next.start_request && dailyRequest(next.body);
-      if (daily) {
-        const executor = selectExecutor(
-          this.executors,
-          routeExecutorId(next) ?? this.store.meta("executor_id") ?? undefined,
-        );
-        if (!executor || this.preferredExecutor) return;
-        const operation = this.dailyOperationFor(daily, next.id, executor.id);
-        const flow = operation.flow;
-        let reply: string;
-        try {
-          const ensure = this.kernel.ensureDailyFlow;
-          if (!ensure) throw new Error("核心不支持定时调研");
-          const result = await this.step(() => ensure(flow));
-          reply = await this.finishDailyOperation(operation, result);
-        } catch (error) {
-          reply = "未能确认定时调研，请先检查自动化列表。" + (error instanceof Error ? error.message : "");
-        }
-        this.store.transaction(() => {
-          this.store.setTurn(next.id, "done");
-          this.acceptLocalCommand(next.id);
-          this.system("text", reply, null, "daily-" + next.id);
-        });
-        continue;
-      }
-      const request = this.frontStart(next);
-      if (!request) return;
-      if (!this.continueStillBound(next, request)) return;
-      if (!this.claimFrontStart(next.id, request)) return;
-      try {
-        const run = await this.step(() => this.kernel.startRun(request));
-        this.commitFrontRun(next.id, run);
-        await this.observe(run);
-      } catch (error) {
-        this.settleFrontStartError(next, request, error, false);
-      }
-    }
+    await this.loop.pump();
   }
 
-  /** Persist the claim before any start call. Cancel and claim compete for the same queued row. */
-  private claimFrontStart(bubbleId: string, request: StartRunInput): boolean {
-    this.store.backfillCommands();
-    const payload = serializeStartRequest(request);
-    let claimed = false;
-    this.store.transaction(() => {
-      claimed = this.store.claimCommand(bubbleId, payload);
-      if (!claimed) return;
-      this.store.updateBubble(bubbleId, {
-        turn_state: "running",
-        note: null,
-        waiting_reason: null,
-        start_request: payload,
-        client_request_id: request.clientRequestId,
-        target_executor_id: request.executorId,
-        target_chain_id: request.chainId,
-      });
-    });
-    return claimed;
+  private commitFrontRun(bubbleId: string, run: RunSnapshot, attempt?: AttemptRecord | null): void {
+    this.loop.commitFrontRun(bubbleId, run, attempt);
   }
 
-  /** A submitted start or steer with no settled receipt blocks only later messages on the same chain. */
-  private unconfirmedOnChain(chainId: string | null): boolean {
-    if (!chainId) return false;
-    if (this.store.commands().some((command) =>
-      command.chain_id === chainId
-      && (command.state === "submitting" || command.state === "reconciling")
-      && (command.operation === "steer" || !command.run_id || !this.store.run(command.run_id)))) {
-      return true;
-    }
-    return this.store.bubbles().some((bubble) => {
-      if (bubble.role !== "user") return false;
-      if (bubble.turn_state !== "running" && bubble.turn_state !== "reconciling" && bubble.turn_state !== "held") return false;
-      if (this.store.runByBubble(bubble.id) && bubble.turn_state !== "held") return false;
-      if (!bubble.start_request && bubble.turn_state !== "held") return false;
-      const route = bubbleRoute(bubble);
-      return (route?.chainId ?? this.store.meta("front_chain")) === chainId;
-    });
-  }
-
-  private chainWait(chainId: string | null): "active" | "apply" | "unconfirmed" | null {
-    if (this.unconfirmedOnChain(chainId)) return "unconfirmed";
-    if (this.chainPending(chainId)) return "apply";
-    if (this.chainActive(chainId)) return "active";
-    return null;
-  }
-
-  private chainActive(chainId: string | null): boolean {
-    if (!chainId) return false;
-    return this.store.runs().some((run) =>
-      run.role === "front"
-      && run.chain_id === chainId
-      && !TERMINAL.has(run.status)
-      && !RELEASED.has(run.output_state ?? ""));
+  private applySteer(bubbleId: string, receipt: InputReceipt, attempt?: AttemptRecord | null): void {
+    this.loop.applySteer(bubbleId, receipt, attempt);
   }
 
   private isContinueRequest(request: StartRunInput): boolean {
@@ -1046,88 +1001,6 @@ export class PersonalAgent {
     if (!chainId) return false;
     return this.store.runs().some((run) =>
       run.chain_id === chainId && TERMINAL.has(run.status) && !run.applied && !RELEASED.has(run.output_state ?? ""));
-  }
-
-  private commitFrontRun(bubbleId: string, run: RunSnapshot): void {
-    this.store.transaction(() => {
-      this.store.setTurn(bubbleId, "running");
-      const command = this.store.commandByBubble(bubbleId);
-      if (command) {
-        this.store.updateCommand(command.command_id, {
-          state: "accepted",
-          run_id: run.run_id,
-          waiting_reason: null,
-        });
-      }
-      if (!this.store.runs().some((item) => item.run_id === run.run_id)) {
-        this.rememberRun(run, "front", bubbleId, null);
-      }
-    });
-  }
-
-  /** A running message with no local run is retried from the request saved before the send. */
-  private async recoverFrontRuns(): Promise<void> {
-    this.store.backfillCommands();
-    this.store.recoverClaimedCommands();
-    for (const command of this.store.commands()) {
-      if (command.operation === "steer") continue;
-      if (command.state !== "submitting" && command.state !== "reconciling" && command.state !== "accepted") continue;
-      if (command.run_id && this.store.run(command.run_id)) continue;
-      const bubble = this.store.bubble(command.source_message_id);
-      if (bubble?.role === "user") {
-        if (this.store.runByBubble(bubble.id)) continue;
-        const request = parseStartRequest(command.payload ?? bubble.start_request ?? "");
-        if (!request) continue;
-        if (command.state === "accepted") {
-          this.store.transaction(() => {
-            this.store.updateCommand(command.command_id, { state: "reconciling", waiting_reason: "reconciling" });
-            this.store.updateBubble(bubble.id, { turn_state: "reconciling", waiting_reason: "reconciling" });
-          });
-        }
-        try {
-          const run = await this.step(() => this.kernel.startRun(request));
-          this.commitFrontRun(bubble.id, run);
-          await this.observe(run);
-        } catch (error) {
-          this.settleFrontStartError(bubble, request, error, true);
-        }
-      }
-    }
-  }
-
-  private noteSequenceWait(): void {
-    for (const bubble of this.store.blockedPending()) {
-      if (bubble.note === SEQUENCE_WAIT_NOTE && bubble.waiting_reason === "sequence") continue;
-      this.store.updateBubble(bubble.id, { note: SEQUENCE_WAIT_NOTE, waiting_reason: "sequence" });
-    }
-  }
-
-  /** Pick the next message that can run, and leave offline sessions waiting without blocking others. */
-  private nextReadyMessage(): BubbleRecord | null {
-    const plan = planReadyMessage(this.store.runnablePending(), {
-      available: (executorId) => !executorId || Boolean(selectExecutor(this.executors, executorId)),
-      chainBusy: (chainId) => this.chainWait(chainId) != null,
-      chainWait: (chainId) => this.chainWait(chainId),
-      currentChain: this.store.meta("front_chain"),
-      holdWhenUnavailable: (bubble) => !bubble.client_id?.startsWith("continue-"),
-    });
-    for (const item of plan.waiting) {
-      if (item.bubble.note !== item.note || item.bubble.waiting_reason !== item.reason) {
-        this.store.updateBubble(item.bubble.id, { note: item.note, waiting_reason: item.reason });
-      }
-    }
-    if (plan.next && (plan.next.note === EXECUTOR_WAIT_NOTE || plan.next.note === SCHEDULE_APPLY_WAIT_NOTE || plan.next.note === SCHEDULE_NEXT_TURN_NOTE || plan.next.waiting_reason)) {
-      this.store.updateBubble(plan.next.id, { note: null, waiting_reason: null });
-      plan.next.note = null;
-      plan.next.waiting_reason = null;
-    }
-    if (!plan.next && plan.waiting.length === 0 && this.store.nextPending() && !selectExecutor(this.executors)) {
-      if (this.store.meta("executor_notice") !== "missing") {
-        this.system("text", "还没有能对话的执行器");
-        this.store.setMeta("executor_notice", "missing");
-      }
-    }
-    return plan.next;
   }
 
   private queuedRoute(): { executorId: string | null; chainId: string | null } {
@@ -1247,82 +1120,6 @@ export class PersonalAgent {
     return { chainId, resume: Boolean(executor?.continue) && turns > 0 };
   }
 
-  private async steerOrQueue(active: RunRecord): Promise<void> {
-    const bound = this.executors.find((item) => item.id === active.executor_id);
-    if (!bound?.steer) {
-      this.markWaiting(active.run_id);
-      return;
-    }
-    for (;;) {
-      const current = this.store.runs().find((run) => run.run_id === active.run_id);
-      if (!current || TERMINAL.has(current.status)) return;
-      const next = planSteerMessage(
-        this.store.runnablePending(),
-        (bubble) => this.canSteerInto(bubble, current) && !(bubble.steer_run_id === current.run_id && bubble.note === NEXT_TURN_NOTE),
-        current.chain_id,
-      );
-      if (!next) {
-        this.markWaiting(current.run_id);
-        return;
-      }
-      // A saved start is a directed turn or a continue. It waits instead of entering the active run.
-      if (next.start_request) {
-        if (next.note !== NEXT_TURN_NOTE || next.waiting_reason !== "next_turn") {
-          this.store.updateBubble(next.id, { note: NEXT_TURN_NOTE, waiting_reason: "next_turn", steer_run_id: current.run_id });
-        }
-        return;
-      }
-      const requestId = next.client_request_id ?? `steer-${next.id}`;
-      if (!this.claimSteer(next, current, requestId)) return;
-      try {
-        const receipt = await this.step(() => this.kernel.steerRun(current.run_id, {
-          text: next.body,
-          clientRequestId: requestId,
-        }));
-        this.applySteer(next.id, receipt);
-        if (receipt.status !== "delivered") return;
-      } catch (error) {
-        if (error instanceof KernelRequestError && error.code === "steer_unsupported") {
-          this.releaseSteerClaim(next.id);
-          this.markWaiting(current.run_id);
-          return;
-        }
-        this.store.transaction(() => {
-          this.store.updateBubble(next.id, { turn_state: "held", note: CHECKING_NOTE, waiting_reason: "checking" });
-          const command = this.store.commandByBubble(next.id);
-          if (command) this.store.updateCommand(command.command_id, { state: "reconciling", waiting_reason: "checking" });
-        });
-        return;
-      }
-    }
-  }
-
-  private markWaiting(runId: string): void {
-    const blocked = new Set(this.store.blockedPending().map((item) => item.id));
-    const active = this.store.run(runId);
-    for (const bubble of this.store.bubbles()) {
-      if (bubble.role !== "user" || bubble.turn_state !== "pending" || blocked.has(bubble.id)) continue;
-      if (bubble.waiting_reason === "executor_offline") continue;
-      if (active && !this.canSteerInto(bubble, active) && bubbleRoute(bubble)) {
-        if (bubble.note !== NEXT_TURN_NOTE || bubble.waiting_reason !== "next_turn") {
-          this.store.updateBubble(bubble.id, { note: NEXT_TURN_NOTE, waiting_reason: "next_turn" });
-        }
-        continue;
-      }
-      this.store.updateBubble(bubble.id, { note: NEXT_TURN_NOTE, waiting_reason: "next_turn", steer_run_id: runId });
-    }
-  }
-
-  /** A queued message may enter a running turn only when its saved executor and chain match. */
-  private canSteerInto(bubble: BubbleRecord, run: RunRecord): boolean {
-    if (!canEnterRunningTurn(bubble, run, Boolean(dailyRequest(bubble.body))) && bubbleRoute(bubble)) {
-      return false;
-    }
-    if (dailyRequest(bubble.body) || bubble.start_request) return false;
-    const route = bubbleRoute(bubble) ?? this.currentRoute();
-    return routeMatchesRun(route, run);
-  }
-
   /** Recheck a stale wait action against the current command state. */
   async checkQueued(bubbleId: string): Promise<void> {
     await this.enqueue(async () => {
@@ -1337,112 +1134,6 @@ export class PersonalAgent {
     const chainId = this.store.meta("front_chain")?.trim() ?? "";
     if (!executorId || !chainId) return null;
     return { executorId, chainId };
-  }
-
-  /** Persist the steer claim before the input call. A crash keeps the original run and request id. */
-  private claimSteer(bubble: BubbleRecord, run: RunRecord, requestId: string): boolean {
-    this.store.backfillCommands();
-    const payload = JSON.stringify({
-      text: bubble.body,
-      clientRequestId: requestId,
-      runId: run.run_id,
-    });
-    let claimed = false;
-    this.store.transaction(() => {
-      claimed = this.store.claimSteerCommand(bubble.id, payload, run.run_id, run.executor_id, run.chain_id);
-      if (!claimed) return;
-      this.store.updateBubble(bubble.id, {
-        turn_state: "held",
-        note: CHECKING_NOTE,
-        waiting_reason: "checking",
-        client_request_id: requestId,
-        steer_run_id: run.run_id,
-      });
-    });
-    return claimed;
-  }
-
-  private releaseSteerClaim(bubbleId: string): void {
-    this.store.transaction(() => {
-      const command = this.store.commandByBubble(bubbleId);
-      if (command && (command.state === "submitting" || command.state === "reconciling")) {
-        this.store.updateCommand(command.command_id, {
-          state: "queued",
-          operation: "start",
-          run_id: null,
-          waiting_reason: null,
-        });
-      }
-      this.store.updateBubble(bubbleId, {
-        turn_state: "pending",
-        note: NEXT_TURN_NOTE,
-        waiting_reason: "next_turn",
-      });
-    });
-  }
-
-  /** Recover claimed input by the original run and request id. Never turn that input into a new start. */
-  private async recoverSteerCommands(): Promise<void> {
-    this.store.backfillCommands();
-    for (const command of this.store.commands()) {
-      if (command.operation !== "steer") continue;
-      if (command.state !== "submitting" && command.state !== "reconciling" && command.state !== "accepted") continue;
-      const bubble = this.store.bubble(command.source_message_id);
-      if (!bubble || bubble.role !== "user" || bubble.turn_state === "done" || bubble.turn_state === "cancelled") continue;
-      const runId = command.run_id ?? bubble.steer_run_id;
-      const requestId = command.client_request_id || bubble.client_request_id;
-      if (!runId || !requestId) continue;
-      const receipt = await this.step(() => this.kernel.getInput(runId, requestId));
-      if (receipt) {
-        this.applySteer(bubble.id, receipt);
-        continue;
-      }
-      const run = this.store.run(runId);
-      if (!run || TERMINAL.has(run.status)) {
-        this.store.transaction(() => {
-          this.store.updateCommand(command.command_id, { state: "reconciling", waiting_reason: "checking" });
-          this.store.updateBubble(bubble.id, { turn_state: "held", note: CHECKING_NOTE, waiting_reason: "checking" });
-        });
-        continue;
-      }
-      try {
-        const replayed = await this.step(() => this.kernel.steerRun(runId, {
-          text: bubble.body,
-          clientRequestId: requestId,
-        }));
-        this.applySteer(bubble.id, replayed);
-      } catch {
-        this.store.transaction(() => {
-          this.store.updateCommand(command.command_id, { state: "reconciling", waiting_reason: "checking" });
-          this.store.updateBubble(bubble.id, { turn_state: "held", note: CHECKING_NOTE, waiting_reason: "checking" });
-        });
-      }
-    }
-    for (const bubble of this.store.bubbles()) {
-      if (bubble.turn_state !== "held" || !bubble.steer_run_id || !bubble.client_request_id) continue;
-      const command = this.store.commandByBubble(bubble.id);
-      if (command?.operation === "steer") continue;
-      const receipt = await this.step(() => this.kernel.getInput(bubble.steer_run_id!, bubble.client_request_id!));
-      if (receipt) this.applySteer(bubble.id, receipt);
-    }
-  }
-
-  private applySteer(bubbleId: string, receipt: InputReceipt): void {
-    this.store.transaction(() => {
-      const command = this.store.commandByBubble(bubbleId);
-      if (receipt.status === "delivered") {
-        this.store.updateBubble(bubbleId, { turn_state: "done", note: null, waiting_reason: null });
-        if (command) this.store.updateCommand(command.command_id, { state: "accepted", waiting_reason: null });
-        return;
-      }
-      if (receipt.status === "rejected") {
-        this.store.updateBubble(bubbleId, { turn_state: "pending", note: NEXT_TURN_NOTE, waiting_reason: "next_turn" });
-        if (command) this.store.updateCommand(command.command_id, { state: "queued", waiting_reason: "next_turn" });
-        return;
-      }
-      this.store.updateBubble(bubbleId, { turn_state: "held", note: CHECKING_NOTE, waiting_reason: "checking" });
-      if (command) this.store.updateCommand(command.command_id, { state: "reconciling", waiting_reason: "checking" });
-    });
   }
 
   /**
@@ -1947,6 +1638,14 @@ export class PersonalAgent {
     }
     if (decision === "rejected") {
       this.store.transaction(() => {
+        const attempt = command ? this.store.unresolvedAttempt(command.command_id) : null;
+        if (attempt) {
+          this.store.commitAttempt(attempt.attempt_id, attempt.version, {
+            state: "rejected",
+            waiting_reason: null,
+            next_check_at: null,
+          });
+        }
         if (command) this.store.updateCommand(command.command_id, { state: "rejected", waiting_reason: null });
         this.store.setTurn(current.id, "done");
       });
@@ -1961,6 +1660,13 @@ export class PersonalAgent {
       ? startErrorMessage(error)
       : `${START_WAIT_NOTE}：${detail}`;
     this.store.transaction(() => {
+      const attempt = command ? this.store.unresolvedAttempt(command.command_id) : null;
+      if (attempt) {
+        this.store.commitAttempt(attempt.attempt_id, attempt.version, {
+          state: "reconciling",
+          waiting_reason: "reconciling",
+        });
+      }
       if (command) {
         this.store.updateCommand(command.command_id, {
           state: "reconciling",
@@ -2516,6 +2222,15 @@ export class PersonalAgent {
       }
       this.store.transaction(() => {
         if (claimed) {
+          const attempt = this.store.unresolvedAttempt(claimed.command_id);
+          if (attempt) {
+            this.store.commitAttempt(attempt.attempt_id, attempt.version, {
+              state: "accepted",
+              returned_run_id: started.run_id,
+              waiting_reason: null,
+              next_check_at: null,
+            });
+          }
           this.store.updateCommand(claimed.command_id, { state: "accepted", run_id: started.run_id, waiting_reason: null });
         }
         if (!this.store.runs().some((item) => item.run_id === started.run_id)) {
@@ -2532,7 +2247,17 @@ export class PersonalAgent {
       });
       if (decision === "rejected") {
         this.store.transaction(() => {
-          if (claimed) this.store.updateCommand(claimed.command_id, { state: "rejected", waiting_reason: null });
+          if (claimed) {
+            const attempt = this.store.unresolvedAttempt(claimed.command_id);
+            if (attempt) {
+              this.store.commitAttempt(attempt.attempt_id, attempt.version, {
+                state: "rejected",
+                waiting_reason: null,
+                next_check_at: null,
+              });
+            }
+            this.store.updateCommand(claimed.command_id, { state: "rejected", waiting_reason: null });
+          }
           this.store.updateTask(taskId, {
             status: "failed",
             status_line: error instanceof Error && error.message ? error.message : "任务没有开始",
@@ -2543,6 +2268,13 @@ export class PersonalAgent {
       }
       if (claimed) {
         this.store.transaction(() => {
+          const attempt = this.store.unresolvedAttempt(claimed.command_id);
+          if (attempt) {
+            this.store.commitAttempt(attempt.attempt_id, attempt.version, {
+              state: "reconciling",
+              waiting_reason: "reconciling",
+            });
+          }
           this.store.updateCommand(claimed.command_id, { state: "reconciling", waiting_reason: "reconciling" });
         });
       }

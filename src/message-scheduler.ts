@@ -1,5 +1,6 @@
+import { isUnresolvedAttempt, type AttemptRecord } from "./command-attempt";
 import { bubbleRoute } from "./message-route";
-import type { BubbleRecord } from "./store";
+import type { BubbleRecord, CommandRecord } from "./store";
 
 export const EXECUTOR_WAIT_NOTE = "原来的执行器暂时不在，这条会等它回来";
 export const QUEUED_CANCEL_NOTE = "已取消";
@@ -88,4 +89,87 @@ export function planSteerMessage(
     return bubble;
   }
   return null;
+}
+
+export interface ConversationDecision {
+  kind: "start" | "steer" | "wait";
+  bubble: BubbleRecord | null;
+  reason: WaitingReason | null;
+}
+
+function commandChain(command: CommandRecord, currentChain: string | null): string | null {
+  return command.chain_id ?? currentChain;
+}
+
+function earlierSeq(left: number | null, right: number | null): boolean {
+  if (left == null || right == null) return false;
+  return left < right;
+}
+
+/** An unresolved earlier input on this chain blocks later start or steer. */
+export function priorUnresolvedOnChain(input: {
+  commands: readonly CommandRecord[];
+  attempts: readonly AttemptRecord[];
+  chainId: string | null;
+  seq: number | null;
+  currentChain: string | null;
+  sourceMessageId?: string;
+}): boolean {
+  const unresolved = new Set(
+    input.attempts.filter((attempt) => isUnresolvedAttempt(attempt.state) || attempt.state === "isolated")
+      .map((attempt) => attempt.command_id),
+  );
+  for (const command of input.commands) {
+    if (command.source_message_id === input.sourceMessageId) continue;
+    if (commandChain(command, input.currentChain) !== input.chainId) continue;
+    const held = unresolved.has(command.command_id)
+      || command.state === "submitting"
+      || command.state === "reconciling";
+    if (!held) continue;
+    if (input.seq == null || command.seq == null || earlierSeq(command.seq, input.seq) || command.seq === input.seq) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * One decision per chain: wait for an earlier unresolved input, steer into a live run, or start.
+ */
+export function planConversationTurn(input: {
+  pending: readonly BubbleRecord[];
+  commands: readonly CommandRecord[];
+  attempts: readonly AttemptRecord[];
+  currentChain: string | null;
+  liveChainIds: ReadonlySet<string>;
+  canSteer: (bubble: BubbleRecord) => boolean;
+  available: (executorId: string | null) => boolean;
+}): ConversationDecision {
+  for (const bubble of input.pending) {
+    const route = bubbleRoute(bubble);
+    const chainId = route?.chainId ?? input.currentChain;
+    const command = input.commands.find((item) => item.source_message_id === bubble.id);
+    if (priorUnresolvedOnChain({
+      commands: input.commands,
+      attempts: input.attempts,
+      chainId,
+      seq: bubble.seq ?? command?.seq ?? null,
+      currentChain: input.currentChain,
+      sourceMessageId: bubble.id,
+    })) {
+      return { kind: "wait", bubble, reason: "checking" };
+    }
+    const executorId = route?.executorId ?? null;
+    if (executorId && !input.available(executorId)) {
+      return { kind: "wait", bubble, reason: "executor_offline" };
+    }
+    if (chainId && input.liveChainIds.has(chainId) && input.canSteer(bubble) && !bubble.start_request) {
+      return { kind: "steer", bubble, reason: null };
+    }
+    if (chainId && input.liveChainIds.has(chainId)) {
+      return { kind: "wait", bubble, reason: "next_turn" };
+    }
+    return { kind: "start", bubble, reason: null };
+  }
+  return { kind: "wait", bubble: null, reason: null };
 }

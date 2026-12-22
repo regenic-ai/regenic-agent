@@ -359,6 +359,215 @@ describe("command lifecycle", () => {
     second.close();
   });
 
+  it("T08b starts a rejected steer once and never appends that text into the new run", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.switchExecutor("inst-b");
+    await agent.postMessage("A 在跑", "t08b-live");
+    const liveId = kernel.starts[0].returned.run_id;
+    kernel.rejectNextSteer = true;
+    await agent.postMessage("追加 M", "t08b-steer");
+    const rejected = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t08b-steer");
+    const steerRequestId = rejected.client_request_id;
+    assert.equal(kernel.inputs.filter((item) => item.text === "追加 M").length, 1);
+    kernel.complete(liveId, "SAY\nA 结束");
+    const beforeStart = join(dataDir, "t08b-before-start.db");
+    await snapshotAgentDb(dataDir, beforeStart);
+    agent.close();
+
+    await restoreAgentDb(dataDir, beforeStart);
+    const afterAccept = join(dataDir, "t08b-after-accept.db");
+    kernel.afterStartAccepted = () => snapshotAgentDb(dataDir, afterAccept);
+    const lost = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await lost.start();
+    lost.close();
+    kernel.afterStartAccepted = null;
+    const started = kernel.starts.filter((item) => item.task.includes("追加 M"));
+    assert.equal(started.length, 1);
+    const runB = started[0].returned.run_id;
+
+    await restoreAgentDb(dataDir, afterAccept);
+    const recovered = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await recovered.start();
+    await recovered.poll();
+    assert.equal(kernel.starts.filter((item) => item.task.includes("追加 M")).length, 1);
+    assert.equal(kernel.inputs.filter((item) => item.runId === runB && item.text === "追加 M").length, 0);
+    const steerBubbleId = recovered.snapshot().bubbles.find((bubble) => bubble.client_id === "t08b-steer").id;
+    recovered.close();
+    const { AgentStore } = require("../dist/store");
+    const store = new AgentStore(join(dataDir, "agent.db"));
+    const command = store.commands().find((item) => item.source_message_id === steerBubbleId);
+    assert.equal(command.operation === "start" || command.operation === "continue", true);
+    assert.equal(command.state, "accepted");
+    assert.equal(command.run_id, runB);
+    const attempts = store.attemptsFor(command.command_id);
+    assert.equal(attempts.some((item) => item.operation === "steer" && item.state === "rejected"), true);
+    assert.equal(attempts.filter((item) => (item.operation === "start" || item.operation === "continue") && item.state === "accepted").length, 1);
+    store.close();
+
+    await restoreAgentDb(dataDir, beforeStart);
+    const before = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await before.start();
+    assert.equal(kernel.starts.filter((item) => item.task.includes("追加 M")).length, 1);
+    assert.equal(kernel.inputs.filter((item) => item.runId === runB && item.text === "追加 M").length, 0);
+    const saved = join(dataDir, "t08b-saved.db");
+    await snapshotAgentDb(dataDir, saved);
+    before.close();
+
+    for (let i = 0; i < 2; i += 1) {
+      await restoreAgentDb(dataDir, saved);
+      const restarted = new PersonalAgent({
+        dataDir,
+        kernel,
+        now: () => new Date("2026-12-16T07:00:00.000Z"),
+      });
+      await restarted.start();
+      await restarted.poll();
+      assert.equal(kernel.starts.filter((item) => item.task.includes("追加 M")).length, 1);
+      assert.equal(kernel.inputs.filter((item) => item.clientRequestId === steerRequestId).length, 1);
+      assert.equal(kernel.inputs.filter((item) => item.runId === runB && item.text === "追加 M").length, 0);
+      restarted.close();
+    }
+  });
+
+  it("T05b lets B start while A's input receipt stays unavailable", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-cmd-"));
+    const kernel = new FakeKernel();
+    let clock = new Date("2026-12-16T07:00:00.000Z");
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => clock,
+    });
+    await agent.start();
+    await agent.switchExecutor("inst-b");
+    await agent.postMessage("A 在跑", "t05b-live");
+    kernel.loseNextSteer = true;
+    await agent.postMessage("A 追加", "t05b-steer");
+    const held = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t05b-steer");
+    assert.equal(held.turn_state, "held");
+    kernel.getInputError = new KernelRequestError(503, "unavailable", "回执暂时读不到");
+    await agent.switchExecutor("inst-a");
+    await agent.postMessage("B 开始", "t05b-b");
+    const startedB = kernel.starts.find((item) => item.task.includes("B 开始"));
+    assert.equal(Boolean(startedB), true);
+    assert.equal(startedB.executorId, "inst-a");
+    assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t05b-b").turn_state, "running");
+    await agent.poll();
+    await agent.poll();
+    assert.equal(kernel.starts.filter((item) => item.task.includes("B 开始")).length, 1);
+    assert.equal(kernel.inputs.filter((item) => item.text === "A 追加").length, 1);
+    kernel.getInputError = null;
+    clock = new Date(clock.getTime() + 60_000);
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t05b-steer").turn_state, "done");
+    agent.close();
+  });
+
+  it("T05b lets B start while A's input receipt hangs", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.switchExecutor("inst-b");
+    await agent.postMessage("A 在跑", "t05b-hang-live");
+    kernel.loseNextSteer = true;
+    await agent.postMessage("A 追加", "t05b-hang-steer");
+    let release;
+    kernel.hangGetInput = new Promise((resolve) => { release = resolve; });
+    await agent.switchExecutor("inst-a");
+    const started = agent.postMessage("B 开始", "t05b-hang-b");
+    await waitFor(() => kernel.starts.some((item) => item.task.includes("B 开始")));
+    assert.equal(kernel.starts.find((item) => item.task.includes("B 开始")).executorId, "inst-a");
+    release({ status: "delivered" });
+    kernel.hangGetInput = null;
+    await started;
+    agent.close();
+  });
+
+  it("T05c keeps a later input queued until the earlier checking input settles", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.switchExecutor("inst-b");
+    await agent.postMessage("在跑", "t05c-live");
+    const liveId = kernel.starts[0].returned.run_id;
+    kernel.steerStatus = "checking";
+    await agent.postMessage("第二条", "t05c-second");
+    const second = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t05c-second");
+    assert.equal(second.turn_state, "held");
+    await agent.postMessage("第三条", "t05c-third");
+    assert.equal(kernel.inputs.filter((item) => item.text === "第三条").length, 0);
+    assert.notEqual(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t05c-third").turn_state, "done");
+    await agent.switchExecutor("inst-a");
+    await agent.postMessage("另一条链", "t05c-other");
+    assert.equal(kernel.starts.some((item) => item.task.includes("另一条链")), true);
+    kernel.steerStatus = "delivered";
+    kernel.inputs.find((item) => item.text === "第二条").status = "delivered";
+    await agent.poll();
+    assert.equal(kernel.inputs.filter((item) => item.text === "第二条").length, 1);
+    assert.equal(kernel.inputs.filter((item) => item.text === "第三条").length, 1);
+    kernel.complete(liveId, "SAY\n收到");
+    await agent.poll();
+    agent.close();
+
+    const restarted = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await restarted.start();
+    assert.equal(kernel.inputs.filter((item) => item.text === "第三条").length, 1);
+    restarted.close();
+  });
+
+  it("T05c holds a later input after the earlier one is rejected into the next turn", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.switchExecutor("inst-b");
+    await agent.postMessage("在跑", "t05c-reject-live");
+    kernel.rejectNextSteer = true;
+    await agent.postMessage("第二条", "t05c-reject-second");
+    assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t05c-reject-second").turn_state, "pending");
+    await agent.postMessage("第三条", "t05c-reject-third");
+    assert.equal(kernel.inputs.filter((item) => item.text === "第三条").length, 0);
+    agent.close();
+  });
+
+  it("T05c keeps concurrent later input behind an unconfirmed earlier input", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.switchExecutor("inst-b");
+    await agent.postMessage("在跑", "t05c-concurrent-live");
+    kernel.steerStatus = "checking";
+    await agent.acceptMessages([
+      { text: "第二条", clientId: "t05c-concurrent-second" },
+      { text: "第三条", clientId: "t05c-concurrent-third" },
+    ]);
+    await agent.poll();
+    assert.equal(kernel.inputs.filter((item) => item.text === "第二条").length, 1);
+    assert.equal(kernel.inputs.filter((item) => item.text === "第三条").length, 0);
+    agent.close();
+  });
+
+  it("backfills attempts twice without minting a new attempt id", async () => {
+    const { agent, dataDir } = await openAgent();
+    await agent.postMessage("回填尝试", "backfill-attempt");
+    agent.close();
+    const { AgentStore } = require("../dist/store");
+    const store = new AgentStore(join(dataDir, "agent.db"));
+    store.backfillAttempts();
+    const first = store.attempts().map((item) => item.attempt_id);
+    store.backfillAttempts();
+    assert.deepEqual(store.attempts().map((item) => item.attempt_id), first);
+    assert.equal(first.length, 1);
+    store.close();
+  });
+
   it("T09 delivers reverse answers to the matching run and question once", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     await agent.postMessage("两件事", "t09-parent");
@@ -520,6 +729,7 @@ class FakeKernel {
     this.runs.set(run.run_id, run);
     this.starts.push({ ...input, returned: run });
     this.acceptedIds.push(input.clientRequestId);
+    if (this.afterStartAccepted) await this.afterStartAccepted();
     if (this.loseNextStart) {
       this.loseNextStart = false;
       throw new KernelRequestError(502, "unavailable", "连接中断");
@@ -560,17 +770,25 @@ class FakeKernel {
   async steerRun(runId, input) {
     const prior = this.inputs.find((item) => item.runId === runId && item.clientRequestId === input.clientRequestId);
     if (prior) return { status: prior.status ?? "delivered" };
-    const receipt = { runId, ...input, status: "delivered" };
+    if (this.rejectNextSteer) {
+      this.rejectNextSteer = false;
+      this.inputs.push({ runId, ...input, status: "rejected" });
+      return { status: "rejected" };
+    }
+    const status = this.steerStatus ?? "delivered";
+    const receipt = { runId, ...input, status };
     this.inputs.push(receipt);
     if (this.afterSteerAccepted) await this.afterSteerAccepted();
     if (this.loseNextSteer) {
       this.loseNextSteer = false;
       throw new KernelRequestError(502, "unavailable", "连接中断");
     }
-    return { status: "delivered" };
+    return { status };
   }
 
   async getInput(runId, clientRequestId) {
+    if (this.hangGetInput) return this.hangGetInput;
+    if (this.getInputError) throw this.getInputError;
     const found = this.inputs.find((item) => item.runId === runId && item.clientRequestId === clientRequestId);
     return found ? { status: found.status ?? "delivered" } : null;
   }
@@ -618,6 +836,53 @@ describe("command lifecycle replay", () => {
     for (let seed = 1; seed <= 20; seed += 1) {
       await runReplay(seed, 50);
     }
+  });
+
+  it("replays rejected steer, isolated receipt failure, and same-chain order", async () => {
+    const rejected = await openAgent();
+    await rejected.agent.switchExecutor("inst-b");
+    await rejected.agent.postMessage("A 在跑", "replay-t08b-live");
+    rejected.kernel.rejectNextSteer = true;
+    await rejected.agent.postMessage("追加 M", "replay-t08b-steer");
+    rejected.kernel.complete(rejected.kernel.starts[0].returned.run_id, "SAY\nA 结束");
+    const beforeStart = join(rejected.dataDir, "replay-t08b.db");
+    await snapshotAgentDb(rejected.dataDir, beforeStart);
+    rejected.agent.close();
+    await restoreAgentDb(rejected.dataDir, beforeStart);
+    const restarted = new PersonalAgent({
+      dataDir: rejected.dataDir,
+      kernel: rejected.kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await restarted.start();
+    const runB = rejected.kernel.starts.find((item) => item.task.includes("追加 M")).returned.run_id;
+    assert.equal(rejected.kernel.starts.filter((item) => item.task.includes("追加 M")).length, 1);
+    assert.equal(rejected.kernel.inputs.filter((item) => item.runId === runB && item.text === "追加 M").length, 0);
+    restarted.close();
+
+    const isolated = await openAgent();
+    await isolated.agent.switchExecutor("inst-b");
+    await isolated.agent.postMessage("A 在跑", "replay-t05b-live");
+    isolated.kernel.loseNextSteer = true;
+    await isolated.agent.postMessage("A 追加", "replay-t05b-steer");
+    isolated.kernel.getInputError = new KernelRequestError(503, "unavailable", "回执暂时读不到");
+    await isolated.agent.switchExecutor("inst-a");
+    await isolated.agent.postMessage("B 开始", "replay-t05b-b");
+    assert.equal(isolated.kernel.starts.some((item) => item.task.includes("B 开始")), true);
+    isolated.agent.close();
+
+    const ordered = await openAgent();
+    await ordered.agent.switchExecutor("inst-b");
+    await ordered.agent.postMessage("在跑", "replay-t05c-live");
+    ordered.kernel.steerStatus = "checking";
+    await ordered.agent.postMessage("第二条", "replay-t05c-second");
+    await ordered.agent.postMessage("第三条", "replay-t05c-third");
+    assert.equal(ordered.kernel.inputs.filter((item) => item.text === "第三条").length, 0);
+    ordered.kernel.steerStatus = "delivered";
+    ordered.kernel.inputs.find((item) => item.text === "第二条").status = "delivered";
+    await ordered.agent.poll();
+    assert.equal(ordered.kernel.inputs.filter((item) => item.text === "第三条").length, 1);
+    ordered.agent.close();
   });
 });
 
