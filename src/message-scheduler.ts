@@ -12,9 +12,11 @@ export interface ScheduleInput {
   holdWhenUnavailable?: (bubble: BubbleRecord) => boolean;
 }
 
+export type WaitingReason = NonNullable<BubbleRecord["waiting_reason"]>;
+
 export interface SchedulePlan {
   next: BubbleRecord | null;
-  waiting: Array<{ bubble: BubbleRecord; note: string }>;
+  waiting: Array<{ bubble: BubbleRecord; note: string; reason: WaitingReason }>;
 }
 
 function sessionKey(bubble: BubbleRecord, currentChain: string | null): string {
@@ -28,28 +30,29 @@ function sessionKey(bubble: BubbleRecord, currentChain: string | null): string {
  * A message whose executor is offline waits with its own session, and later sessions may proceed.
  */
 export function planReadyMessage(pending: readonly BubbleRecord[], input: ScheduleInput): SchedulePlan {
-  const blocked = new Map<string, string>();
-  const waiting: Array<{ bubble: BubbleRecord; note: string }> = [];
+  const blocked = new Map<string, { note: string; reason: WaitingReason }>();
+  const waiting: Array<{ bubble: BubbleRecord; note: string; reason: WaitingReason }> = [];
   for (const bubble of pending) {
     const route = bubbleRoute(bubble);
     const session = sessionKey(bubble, input.currentChain);
     const held = blocked.get(session);
     if (held) {
-      waiting.push({ bubble, note: held });
+      waiting.push({ bubble, note: held.note, reason: held.reason });
       continue;
     }
     const executorId = route?.executorId ?? null;
     const hold = input.holdWhenUnavailable?.(bubble) ?? true;
     if (hold && executorId && !input.available(executorId)) {
-      blocked.set(session, EXECUTOR_WAIT_NOTE);
-      waiting.push({ bubble, note: EXECUTOR_WAIT_NOTE });
+      const item = { note: EXECUTOR_WAIT_NOTE, reason: "executor_offline" as const };
+      blocked.set(session, item);
+      waiting.push({ bubble, ...item });
       continue;
     }
     const chainId = route?.chainId ?? input.currentChain;
     if (input.chainBusy(chainId)) {
-      const note = "等上一轮结果写完";
-      blocked.set(session, note);
-      waiting.push({ bubble, note });
+      const item = { note: "等上一轮结果写完", reason: "apply_wait" as const };
+      blocked.set(session, item);
+      waiting.push({ bubble, ...item });
       continue;
     }
     return { next: bubble, waiting };

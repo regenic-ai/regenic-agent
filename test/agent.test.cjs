@@ -673,6 +673,7 @@ describe("personal agent", () => {
       await agent.poll();
       const waiting = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "offline-a");
       assert.equal(waiting.turn_state, "pending");
+      assert.equal(waiting.waiting_reason, "executor_offline");
       assert.match(waiting.note, /原来的执行器暂时不在/);
       assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body === "还没有能对话的执行器"), false);
       await agent.postMessage("给 B", "offline-b");
@@ -769,7 +770,11 @@ describe("personal agent", () => {
       assert.equal(kernel.starts.at(-1).executorId, "inst-b");
       await agent.postMessage("B 追加", "steer-more");
       assert.equal(kernel.inputs.some((item) => item.text === "B 追加" && item.runId === kernel.starts.at(-1).returned.run_id), true);
-      assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "steer-a").turn_state, "pending");
+      const offline = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "steer-a");
+      assert.equal(offline.turn_state, "pending");
+      assert.equal(offline.waiting_reason, "executor_offline");
+      assert.match(offline.note, /原来的执行器暂时不在/);
+      assert.equal(agentPageHtml().includes('bubble.waiting_reason === "executor_offline"'), true);
     } finally {
       agent.close();
     }
@@ -4342,6 +4347,8 @@ describe("personal agent", () => {
     assert.match(page, /\/api\/tasks\//);
     assert.match(page, /data-act="retarget"/);
     assert.match(page, /data-act="cancel-queued"/);
+    assert.match(page, /waiting_reason === "executor_offline"/);
+    assert.equal(page.includes('status === "原来的执行器暂时不在，这条会等它回来"'), false);
     assert.match(page, /改到当前执行器/);
     assert.match(page, /继续等待/);
     assert.match(page, /正在发送/);
@@ -5090,7 +5097,8 @@ describe("personal agent", () => {
       await agent.postMessage("二", "c2");
       assert.equal(kernel.starts.length, 2);
       const second = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "c2");
-      assert.equal(second.turn_state, "pending");
+      assert.equal(second.turn_state, "reconciling");
+      assert.equal(second.waiting_reason, "reconciling");
       assert.match(second.note, /还没发出去，正在重试/);
       const saved = kernel.starts[1].task;
       await writeFile(join(dataDir, "rules.md"), "临时改掉的规则\n");
@@ -5102,6 +5110,56 @@ describe("personal agent", () => {
       assert.equal(kernel.starts[1].task, saved);
       assert.equal(kernel.starts[1].task.includes("临时改掉的规则"), false);
       assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "c2").turn_state, "running");
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("keeps an ordinary message reconciling after an uncertain start", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      kernel.uncertainNextStart = true;
+      await agent.postMessage("普通消息", "plain-uncertain");
+      const waiting = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "plain-uncertain");
+      assert.equal(waiting.turn_state, "reconciling");
+      assert.equal(waiting.waiting_reason, "reconciling");
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.role === "user" && bubble.turn_state === "done" && bubble.client_id === "plain-uncertain"), false);
+      await agent.poll();
+      const linked = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "plain-uncertain");
+      assert.equal(linked.turn_state, "running");
+      assert.equal(kernel.starts.length, 1);
+      assert.equal(kernel.starts[0].clientRequestId, `turn-${linked.id}`);
+      kernel.complete(kernel.starts[0].returned.run_id, "SAY\n普通回答");
+      await agent.poll();
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body === "普通回答"), true);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("does not cancel an ordinary message after a lost start receipt", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      kernel.loseNextStart = true;
+      await agent.postMessage("已经发出", "lost-plain");
+      const waiting = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "lost-plain");
+      assert.equal(waiting.turn_state, "reconciling");
+      await assert.rejects(() => agent.cancelQueued(waiting.id), /已经不在等待中|已经开始/);
+      const available = kernel.listExecutors.bind(kernel);
+      kernel.listExecutors = async () => (await available()).filter((item) => item.id !== "inst-a");
+      await agent.poll();
+      const afterOffline = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "lost-plain");
+      assert.notEqual(afterOffline.turn_state, "cancelled");
+      assert.notEqual(afterOffline.turn_state, "pending");
+      await assert.rejects(() => agent.cancelQueued(afterOffline.id), /已经不在等待中|已经开始/);
+      kernel.listExecutors = available;
+      await agent.poll();
+      const linked = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "lost-plain");
+      assert.equal(linked.turn_state, "running");
+      assert.equal(kernel.starts.length, 1);
+      kernel.complete(kernel.starts[0].returned.run_id, "SAY\n补收回来");
+      await agent.poll();
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body === "补收回来"), true);
     } finally {
       agent.close();
     }
@@ -7777,6 +7835,10 @@ class FakeKernel {
     if (this.loseNextStart) {
       this.loseNextStart = false;
       throw new KernelRequestError(502, "unavailable", "连接中断");
+    }
+    if (this.uncertainNextStart) {
+      this.uncertainNextStart = false;
+      throw new KernelRequestError(409, "execution_start_uncertain", "启动结果还不能确认");
     }
     return run;
   }
