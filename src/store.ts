@@ -2,6 +2,31 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+export type CommandState =
+  | "queued"
+  | "submitting"
+  | "accepted"
+  | "rejected"
+  | "reconciling"
+  | "cancelled";
+
+export interface CommandRecord {
+  command_id: string;
+  client_request_id: string;
+  source_message_id: string;
+  executor_id: string | null;
+  chain_id: string | null;
+  operation: "start" | "continue" | "steer" | "daily";
+  state: CommandState;
+  payload: string | null;
+  waiting_reason: string | null;
+  attempt_count: number;
+  next_check_at: string | null;
+  run_id: string | null;
+  seq: number | null;
+  created_at: string;
+}
+
 export interface BubbleRecord {
   id: string;
   role: "user" | "agent" | "system";
@@ -65,6 +90,8 @@ export interface TaskRecord {
   title: string;
   chain_id: string;
   origin_bubble_id: string | null;
+  /** Parent command that created this task. */
+  parent_command_id?: string | null;
   status: string;
   status_line: string | null;
   run_id: string | null;
@@ -106,6 +133,7 @@ export interface CardRecord {
 
 export class AgentStore {
   private readonly db: DatabaseSync;
+  private transactionDepth = 0;
 
   constructor(path: string) {
     mkdirSync(dirname(path), { recursive: true });
@@ -135,6 +163,28 @@ export class AgentStore {
       );
       CREATE UNIQUE INDEX IF NOT EXISTS bubbles_client
         ON bubbles (client_id) WHERE client_id IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS commands (
+        command_id TEXT PRIMARY KEY,
+        client_request_id TEXT NOT NULL,
+        source_message_id TEXT NOT NULL,
+        executor_id TEXT,
+        chain_id TEXT,
+        operation TEXT NOT NULL,
+        state TEXT NOT NULL,
+        payload TEXT,
+        waiting_reason TEXT,
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        next_check_at TEXT,
+        run_id TEXT,
+        seq INTEGER,
+        created_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS commands_request
+        ON commands (client_request_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS commands_source
+        ON commands (source_message_id);
+      CREATE INDEX IF NOT EXISTS commands_ready
+        ON commands (state, executor_id, chain_id, seq);
       CREATE TABLE IF NOT EXISTS runs (
         run_id TEXT PRIMARY KEY,
         chain_id TEXT NOT NULL,
@@ -160,6 +210,7 @@ export class AgentStore {
         title TEXT NOT NULL,
         chain_id TEXT NOT NULL,
         origin_bubble_id TEXT,
+        parent_command_id TEXT,
         status TEXT NOT NULL,
         status_line TEXT,
         run_id TEXT,
@@ -214,6 +265,7 @@ export class AgentStore {
     this.ensureColumn("runs", "last_item_at", "ALTER TABLE runs ADD COLUMN last_item_at TEXT");
     this.ensureColumn("runs", "result_kind", "ALTER TABLE runs ADD COLUMN result_kind TEXT");
     this.ensureColumn("tasks", "start_request", "ALTER TABLE tasks ADD COLUMN start_request TEXT");
+    this.ensureColumn("tasks", "parent_command_id", "ALTER TABLE tasks ADD COLUMN parent_command_id TEXT");
     this.ensureColumn("bubbles", "start_request", "ALTER TABLE bubbles ADD COLUMN start_request TEXT");
     this.ensureColumn("bubbles", "target_executor_id", "ALTER TABLE bubbles ADD COLUMN target_executor_id TEXT");
     this.ensureColumn("bubbles", "target_chain_id", "ALTER TABLE bubbles ADD COLUMN target_chain_id TEXT");
@@ -230,6 +282,8 @@ export class AgentStore {
     this.ensureColumn("deliveries", "result_kind", "ALTER TABLE deliveries ADD COLUMN result_kind TEXT");
     this.ensureColumn("deliveries", "feed_seq", "ALTER TABLE deliveries ADD COLUMN feed_seq INTEGER");
     this.backfillDeliveryOrder();
+    this.backfillCommands();
+    this.recoverClaimedCommands();
   }
 
   /** Rows saved before feed order existed keep their previous created_at, key order. */
@@ -248,7 +302,17 @@ export class AgentStore {
   }
 
   transaction(work: () => void): void {
+    if (this.transactionDepth > 0) {
+      this.transactionDepth += 1;
+      try {
+        work();
+      } finally {
+        this.transactionDepth -= 1;
+      }
+      return;
+    }
     this.db.exec("BEGIN");
+    this.transactionDepth = 1;
     try {
       work();
       this.db.exec("COMMIT");
@@ -259,6 +323,8 @@ export class AgentStore {
         // Keep the error raised by the work itself.
       }
       throw error;
+    } finally {
+      this.transactionDepth = 0;
     }
   }
 
@@ -347,6 +413,10 @@ export class AgentStore {
       patch.created_at ?? current.created_at,
       id,
     );
+    if (patch.waiting_reason !== undefined) {
+      const command = this.commandByBubble(id);
+      if (command) this.updateCommand(command.command_id, { waiting_reason: patch.waiting_reason });
+    }
   }
 
   /** The next user message that may run. A later sequence waits until every earlier one is stored. */
@@ -443,10 +513,10 @@ export class AgentStore {
   insertTask(row: TaskRecord): void {
     this.db.prepare(`
       INSERT INTO tasks (
-        id, title, chain_id, origin_bubble_id, status, status_line, run_id, start_request
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        id, title, chain_id, origin_bubble_id, parent_command_id, status, status_line, run_id, start_request
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      row.id, row.title, row.chain_id, row.origin_bubble_id,
+      row.id, row.title, row.chain_id, row.origin_bubble_id, row.parent_command_id ?? null,
       row.status, row.status_line, row.run_id, row.start_request,
     );
   }
@@ -562,9 +632,157 @@ export class AgentStore {
     );
   }
 
-  private one<T>(sql: string, ...params: string[]): T | null {
+  command(commandId: string): CommandRecord | null {
+    return this.one<CommandRecord>(`SELECT * FROM commands WHERE command_id = ?`, commandId);
+  }
+
+  commandByBubble(bubbleId: string): CommandRecord | null {
+    return this.one<CommandRecord>(`SELECT * FROM commands WHERE source_message_id = ?`, bubbleId);
+  }
+
+  commandByRequest(clientRequestId: string): CommandRecord | null {
+    return this.one<CommandRecord>(`SELECT * FROM commands WHERE client_request_id = ?`, clientRequestId);
+  }
+
+  commands(): CommandRecord[] {
+    return this.db.prepare(`SELECT * FROM commands ORDER BY seq IS NULL, seq, created_at, command_id`).all() as unknown as CommandRecord[];
+  }
+
+  insertCommand(row: CommandRecord): void {
+    this.db.prepare(`
+      INSERT INTO commands (
+        command_id, client_request_id, source_message_id, executor_id, chain_id, operation, state,
+        payload, waiting_reason, attempt_count, next_check_at, run_id, seq, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      row.command_id, row.client_request_id, row.source_message_id, row.executor_id, row.chain_id,
+      row.operation, row.state, row.payload, row.waiting_reason, row.attempt_count, row.next_check_at,
+      row.run_id, row.seq, row.created_at,
+    );
+  }
+
+  updateCommand(
+    commandId: string,
+    patch: Partial<Pick<CommandRecord, "executor_id" | "chain_id" | "state" | "payload" | "waiting_reason" | "attempt_count" | "next_check_at" | "run_id">>,
+  ): void {
+    const current = this.command(commandId);
+    if (!current) return;
+    this.db.prepare(`
+      UPDATE commands
+      SET executor_id = ?, chain_id = ?, state = ?, payload = ?, waiting_reason = ?, attempt_count = ?, next_check_at = ?, run_id = ?
+      WHERE command_id = ?
+    `).run(
+      patch.executor_id === undefined ? current.executor_id : patch.executor_id,
+      patch.chain_id === undefined ? current.chain_id : patch.chain_id,
+      patch.state ?? current.state,
+      patch.payload === undefined ? current.payload : patch.payload,
+      patch.waiting_reason === undefined ? current.waiting_reason : patch.waiting_reason,
+      patch.attempt_count ?? current.attempt_count,
+      patch.next_check_at === undefined ? current.next_check_at : patch.next_check_at,
+      patch.run_id === undefined ? current.run_id : patch.run_id,
+      commandId,
+    );
+  }
+
+  /** Claim a queued command before any network call. */
+  claimCommand(bubbleId: string, payload: string): boolean {
+    const result = this.db.prepare(`
+      UPDATE commands
+      SET state = 'submitting', payload = ?, attempt_count = attempt_count + 1, waiting_reason = NULL
+      WHERE source_message_id = ? AND state = 'queued'
+    `).run(payload, bubbleId);
+    return result.changes === 1;
+  }
+
+  /** Cancel only while the command is still queued. */
+  cancelCommand(bubbleId: string): boolean {
+    const result = this.db.prepare(`
+      UPDATE commands
+      SET state = 'cancelled', waiting_reason = NULL
+      WHERE source_message_id = ? AND state = 'queued'
+    `).run(bubbleId);
+    return result.changes === 1;
+  }
+
+  retryCommand(bubbleId: string): boolean {
+    const result = this.db.prepare(`
+      UPDATE commands
+      SET state = 'queued', waiting_reason = NULL, next_check_at = NULL
+      WHERE source_message_id = ? AND state = 'rejected'
+    `).run(bubbleId);
+    return result.changes === 1;
+  }
+
+  /** Import existing bubbles once. A second run leaves the first command identities. */
+  backfillCommands(): void {
+    const bubbles = this.bubbles().filter((row) => row.role === "user");
+    for (const bubble of bubbles) {
+      if (this.commandByBubble(bubble.id)) continue;
+      const run = this.runByBubble(bubble.id);
+      const saved = bubble.start_request;
+      let requestId = bubble.client_request_id;
+      if (!requestId && saved) {
+        try {
+          const parsed = JSON.parse(saved) as { clientRequestId?: string };
+          requestId = parsed.clientRequestId ?? null;
+        } catch {
+          requestId = null;
+        }
+      }
+      if (!requestId) requestId = bubble.client_id?.startsWith("continue-") ? bubble.client_id : `turn-${bubble.id}`;
+      if (this.commandByRequest(requestId)) continue;
+      const operation = bubble.client_id?.startsWith("continue-") || requestId.startsWith("continue-")
+        ? "continue"
+        : "start";
+      this.insertCommand({
+        command_id: `cmd-${bubble.id}`,
+        client_request_id: requestId,
+        source_message_id: bubble.id,
+        executor_id: bubble.target_executor_id ?? null,
+        chain_id: bubble.target_chain_id ?? null,
+        operation,
+        state: commandStateFromBubble(bubble, Boolean(run)),
+        payload: saved,
+        waiting_reason: bubble.waiting_reason ?? null,
+        attempt_count: saved ? 1 : 0,
+        next_check_at: null,
+        run_id: run?.run_id ?? null,
+        seq: bubble.seq,
+        created_at: bubble.created_at,
+      });
+      if (!bubble.client_request_id) {
+        this.updateBubble(bubble.id, { client_request_id: requestId });
+      }
+    }
+  }
+
+  recoverClaimedCommands(): void {
+    const claimed = this.commands().filter((row) => row.state === "submitting");
+    if (claimed.length === 0) return;
+    this.transaction(() => {
+      for (const command of claimed) {
+        this.updateCommand(command.command_id, { state: "reconciling", waiting_reason: "reconciling" });
+        const bubble = this.bubble(command.source_message_id);
+        if (bubble && bubble.turn_state !== "cancelled") {
+          this.updateBubble(bubble.id, { turn_state: "reconciling", waiting_reason: "reconciling" });
+        }
+      }
+    });
+  }
+
+  private one<T>(sql: string, ...params: Array<string | number | null>): T | null {
     return (this.db.prepare(sql).get(...params) as T | undefined) ?? null;
   }
+}
+
+function commandStateFromBubble(bubble: BubbleRecord, hasRun: boolean): CommandState {
+  if (bubble.turn_state === "cancelled") return "cancelled";
+  if (hasRun) return "accepted";
+  if (bubble.turn_state === "running" && bubble.start_request) return "reconciling";
+  if (bubble.turn_state === "reconciling") return "reconciling";
+  if (bubble.turn_state === "done" && bubble.start_request && !hasRun) return "rejected";
+  if (bubble.turn_state === "done") return "accepted";
+  return "queued";
 }
 
 function comparePending(left: BubbleRecord, right: BubbleRecord): number {

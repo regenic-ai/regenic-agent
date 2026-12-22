@@ -1,0 +1,1154 @@
+const assert = require("node:assert/strict");
+const { mkdtemp, readFile, writeFile } = require("node:fs/promises");
+const { DatabaseSync } = require("node:sqlite");
+const { tmpdir } = require("node:os");
+const { join } = require("node:path");
+const { describe, it } = require("node:test");
+const { PersonalAgent } = require("../dist/agent");
+const { KernelRequestError } = require("../dist/kernel");
+
+describe("command lifecycle", () => {
+  it("T01 recovers the same ordinary start after 409, a later message, and a restart", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    kernel.uncertainNextStart = true;
+    await agent.postMessage("普通消息", "t01-plain");
+    const first = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t01-plain");
+    const requestId = startRequestId(first);
+    assert.equal(first.turn_state, "reconciling");
+    await agent.postMessage("下一句", "t01-next");
+    const recovering = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t01-plain");
+    await assert.rejects(() => agent.cancelQueued(recovering.id), /已经不在等待中|已经开始|不能取消/);
+    assert.equal(startRequestId(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t01-plain")), requestId);
+    agent.close();
+
+    const restarted = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await restarted.start();
+    const linked = restarted.snapshot().bubbles.find((bubble) => bubble.client_id === "t01-plain");
+    assert.equal(startRequestId(linked), requestId);
+    assert.equal(uniqueStarts(kernel, requestId).length, 1);
+    assert.equal(kernel.acceptedIds.filter((id) => id === requestId).length, 1);
+    kernel.complete(uniqueStarts(kernel, requestId)[0].returned.run_id, "SAY\n普通回答");
+    await restarted.poll();
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body === "普通回答").length, 1);
+    const next = restarted.snapshot().bubbles.find((bubble) => bubble.client_id === "t01-next");
+    assert.notEqual(next.turn_state, "cancelled");
+    restarted.close();
+  });
+
+  it("T02 refuses local cancel after a lost receipt and replays the original run while offline", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    kernel.loseNextStart = true;
+    await agent.postMessage("已经发出", "t02-lost");
+    const waiting = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t02-lost");
+    const requestId = startRequestId(waiting);
+    assert.equal(waiting.turn_state, "reconciling");
+    await assert.rejects(() => agent.cancelQueued(waiting.id), /已经不在等待中|已经开始|不能取消/);
+    kernel.offline.add("inst-a");
+    await agent.poll();
+    const afterOffline = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t02-lost");
+    assert.notEqual(afterOffline.turn_state, "cancelled");
+    assert.notEqual(afterOffline.turn_state, "pending");
+    await assert.rejects(() => agent.cancelQueued(afterOffline.id), /已经不在等待中|已经开始|不能取消/);
+    assert.equal(startRequestId(afterOffline), requestId);
+    assert.equal(kernel.acceptedIds.filter((id) => id === requestId).length, 1);
+    const linked = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t02-lost");
+    assert.equal(linked.turn_state, "running");
+    kernel.offline.delete("inst-a");
+    agent.close();
+
+    const restarted = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await restarted.start();
+    assert.equal(startRequestId(restarted.snapshot().bubbles.find((bubble) => bubble.client_id === "t02-lost")), requestId);
+    assert.equal(uniqueStarts(kernel, requestId).length, 1);
+    kernel.complete(uniqueStarts(kernel, requestId)[0].returned.run_id, "SAY\n补收回来");
+    await restarted.poll();
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body === "补收回来").length, 1);
+    restarted.close();
+  });
+
+  it("T03 lets cancel and claim produce one winner and keeps cancelled text out of later context", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    let release;
+    kernel.holdStart = new Promise((resolve) => { release = resolve; });
+    const posted = agent.postMessage("不要带上的正文", "t03-race");
+    await waitFor(() => kernel.holdStarted || agent.snapshot().bubbles.some((bubble) => bubble.client_id === "t03-race"));
+    const queued = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t03-race");
+    const cancel = queued ? agent.cancelQueued(queued.id).then(() => "cancelled", () => "refused") : Promise.resolve("missing");
+    release();
+    const outcome = await cancel;
+    await posted;
+    const bubble = agent.snapshot().bubbles.find((item) => item.client_id === "t03-race");
+    const started = kernel.starts.filter((item) => String(item.task).includes("不要带上的正文"));
+    if (outcome === "cancelled") {
+      assert.equal(bubble.turn_state, "cancelled");
+      assert.equal(started.length, 0);
+    } else {
+      assert.notEqual(bubble.turn_state, "cancelled");
+      assert.equal(started.length, 1);
+    }
+    agent.close();
+
+    const restarted = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await restarted.start();
+    await restarted.switchExecutor("inst-b");
+    if (outcome === "cancelled") {
+      await restarted.postMessage("给 B", "t03-next");
+      const next = kernel.starts.at(-1);
+      assert.equal(next.executorId, "inst-b");
+      assert.equal(String(next.task).includes("不要带上的正文"), false);
+      assert.equal(JSON.stringify(next.context ?? null).includes("不要带上的正文"), false);
+      const memory = await readMemory(dataDir);
+      assert.equal(memory.includes("不要带上的正文"), false);
+    } else {
+      kernel.complete(started[0].returned.run_id, "SAY\n已开始");
+      await restarted.poll();
+    }
+    restarted.close();
+  });
+
+  it("T03 cancel wins when the executor stays offline before any claim", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    kernel.offline.add("inst-a");
+    await agent.acceptMessage("离线后取消", "t03-offline");
+    await agent.poll();
+    const waiting = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t03-offline");
+    assert.equal(waiting.turn_state, "pending");
+    await agent.cancelQueued(waiting.id);
+    assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t03-offline").turn_state, "cancelled");
+    kernel.offline.delete("inst-a");
+    agent.close();
+
+    const restarted = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await restarted.start();
+    await restarted.switchExecutor("inst-b");
+    await restarted.postMessage("给 B", "t03-offline-next");
+    assert.equal(kernel.starts.some((item) => String(item.task).includes("离线后取消")), false);
+    const next = kernel.starts.at(-1);
+    assert.equal(String(next.task).includes("离线后取消"), false);
+    assert.equal(JSON.stringify(next.context ?? null).includes("离线后取消"), false);
+    const memory = await readMemory(dataDir);
+    assert.equal(memory.includes("离线后取消"), false);
+    restarted.close();
+  });
+
+  it("T04 retries a proven rejection once and refuses a changed payload under the same key", async () => {
+    const { agent, kernel } = await openAgent();
+    kernel.rejectNextStart = new KernelRequestError(409, "executor_unavailable", "原来的执行器暂时不能开始");
+    await agent.postMessage("先被拒绝", "t04-reject");
+    const rejected = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t04-reject");
+    const requestId = startRequestId(rejected) ?? `turn-${rejected.id}`;
+    assert.equal(kernel.acceptedIds.length, 0);
+    assert.equal(typeof agent.retryQueued, "function");
+    await agent.retryQueued(rejected.id);
+    await agent.retryQueued(rejected.id);
+    assert.equal(kernel.acceptedIds.filter((id) => id === requestId).length, 1);
+    assert.equal(uniqueStarts(kernel, requestId).length, 1);
+    const saved = uniqueStarts(kernel, requestId)[0];
+    await assert.rejects(
+      () => kernel.startRun({ ...saved, task: `${saved.task}\n改正文` }),
+      (error) => error instanceof KernelRequestError && error.code === "request_conflict",
+    );
+    assert.equal(kernel.acceptedIds.filter((id) => id === requestId).length, 1);
+    kernel.complete(saved.returned.run_id, "SAY\n重试成功");
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body === "重试成功").length, 1);
+    agent.close();
+  });
+
+  it("backfills commands twice without minting a new request id", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.postMessage("回填", "backfill-1");
+    const bubble = agent.snapshot().bubbles.find((item) => item.client_id === "backfill-1");
+    const requestId = startRequestId(bubble);
+    agent.close();
+    const { AgentStore } = require("../dist/store");
+    const store = new AgentStore(join(dataDir, "agent.db"));
+    store.backfillCommands();
+    store.backfillCommands();
+    const commands = store.commands().filter((item) => item.source_message_id === bubble.id);
+    assert.equal(commands.length, 1);
+    assert.equal(commands[0].client_request_id, requestId);
+    store.close();
+    assert.equal(kernel.acceptedIds.filter((id) => id === requestId).length, 1);
+  });
+
+  it("T05 steers B once and keeps A's offline actions after refresh", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.switchExecutor("inst-b");
+    await agent.postMessage("B 在跑", "t05-live");
+    const liveId = kernel.starts[0].returned.run_id;
+    await agent.switchExecutor("inst-a");
+    await agent.acceptMessage("给 A", "t05-a");
+    await agent.poll();
+    kernel.offline.add("inst-a");
+    kernel.complete(liveId, "SAY\n收到");
+    await agent.poll();
+    await agent.postMessage("B 开始", "t05-b");
+    await agent.postMessage("B 追加", "t05-more");
+    assert.equal(kernel.inputs.filter((item) => item.text === "B 追加").length, 1);
+    assert.equal(kernel.inputs.find((item) => item.text === "B 追加").runId, kernel.starts.at(-1).returned.run_id);
+    await agent.poll();
+    const offline = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t05-a");
+    assert.equal(offline.turn_state, "pending");
+    assert.equal(offline.waiting_reason, "executor_offline");
+    assert.deepEqual(offline.allowed_actions, ["wait", "retarget", "cancel"]);
+    const queued = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t05-more");
+    if (queued?.turn_state === "pending") assert.deepEqual(queued.allowed_actions, ["cancel"]);
+    agent.close();
+  });
+
+  it("T06 opens a new chain on handover and keeps a queued daily task on the original executor", async () => {
+    const { agent, kernel } = await openAgent();
+    const flows = [];
+    kernel.ensureDailyFlow = async (flow) => {
+      flows.push(flow);
+      return { outcome: "confirmed", id: "flow-t06", schedule: "每天 09:00" };
+    };
+    await agent.switchExecutor("inst-b");
+    await agent.postMessage("B 先跑", "t06-live");
+    const firstChain = kernel.starts[0].chainId;
+    const liveId = kernel.starts[0].returned.run_id;
+    await agent.switchExecutor("inst-a");
+    await agent.acceptMessage("每天 09:00 调研 路由绑定", "t06-daily");
+    await agent.poll();
+    const queued = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t06-daily");
+    assert.equal(queued.target_executor_id, "inst-a");
+    await agent.switchExecutor("inst-b");
+    kernel.complete(liveId, "SAY\n收到");
+    await agent.poll();
+    assert.equal(flows.length, 1);
+    assert.equal(flows[0].config.handler.executor_type, "inst-a");
+    kernel.offline.add("inst-b");
+    await agent.poll();
+    await agent.postMessage("自动切到 A", "t06-auto");
+    const latest = kernel.starts.at(-1);
+    assert.equal(latest.executorId, "inst-a");
+    assert.notEqual(latest.chainId, firstChain);
+    agent.close();
+  });
+
+  it("T07 continues yesterday's truncated turn on the original chain while B is running", async () => {
+    let clock = new Date("2026-12-16T07:00:00.000Z");
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-cmd-"));
+    const kernel = new FakeKernel();
+    const agent = new PersonalAgent({ dataDir, kernel, now: () => clock });
+    await agent.start();
+    await agent.switchExecutor("inst-b");
+    await agent.postMessage("看截断", "t07-cut");
+    const cut = kernel.starts.at(-1);
+    kernel.complete(cut.returned.run_id, "半句");
+    kernel.runs.get(cut.returned.run_id).result_kind = "truncated";
+    await agent.poll();
+    clock = new Date("2026-12-17T07:00:00.000Z");
+    await agent.postMessage("第二天", "t07-next");
+    const live = kernel.starts.at(-1);
+    assert.notEqual(live.chainId, cut.chainId);
+    const card = agent.snapshot().cards.find((item) => item.id === `card-${cut.returned.run_id}-continue`);
+    const before = kernel.starts.length;
+    await agent.continueTruncated(card.id);
+    assert.equal(kernel.inputs.some((item) => String(item.text).includes("继续刚才被截断的回答")), false);
+    assert.equal(kernel.starts.length, before);
+    agent.close();
+
+    const restarted = new PersonalAgent({ dataDir, kernel, now: () => clock });
+    await restarted.start();
+    assert.equal(kernel.inputs.some((item) => String(item.text).includes("继续刚才被截断的回答")), false);
+    kernel.complete(live.returned.run_id, "SAY\n第二天收到");
+    await restarted.poll();
+    const continued = kernel.starts.filter((item) => item.continue === true && item.chainId === cut.chainId);
+    assert.equal(continued.length, 1);
+    assert.equal(continued[0].executorId, "inst-b");
+    restarted.close();
+  });
+
+  it("T08 recovers a lost steer receipt by input id and does not start another run", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.switchExecutor("inst-b");
+    await agent.postMessage("B 在跑", "t08-live");
+    const liveId = kernel.starts[0].returned.run_id;
+    kernel.loseNextSteer = true;
+    await agent.postMessage("追加一句", "t08-steer");
+    const held = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t08-steer");
+    assert.equal(held.turn_state, "held");
+    assert.deepEqual(held.allowed_actions, ["check"]);
+    const requestId = held.client_request_id;
+    await agent.poll();
+    await agent.poll();
+    assert.equal(kernel.starts.length, 1);
+    assert.equal(kernel.inputs.filter((item) => item.clientRequestId === requestId).length, 1);
+    const recovered = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t08-steer");
+    assert.equal(recovered.turn_state, "done");
+    kernel.complete(liveId, "SAY\n收到追加");
+    await agent.poll();
+    assert.equal(kernel.starts.length, 1);
+    agent.close();
+  });
+
+  it("T09 delivers reverse answers to the matching run and question once", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.postMessage("两件事", "t09-parent");
+    const parent = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t09-parent");
+    kernel.complete(kernel.starts[0].returned.run_id, "TASK 报销\n汇总发票\nTASK 订房\n选酒店");
+    await agent.poll();
+    const invoice = kernel.starts.find((item) => item.task.includes("汇总发票"));
+    const room = kernel.starts.find((item) => item.task.includes("选酒店"));
+    kernel.runs.get(invoice.returned.run_id).status = "waiting_human";
+    kernel.runs.get(invoice.returned.run_id).questions = [{
+      question_id: "q-invoice",
+      prompt: "确认发票？",
+      options: ["确认"],
+      items: [{ id: "q", prompt: "确认发票？", options: ["确认"], multi: false, custom: false }],
+    }];
+    kernel.runs.get(room.returned.run_id).status = "waiting_human";
+    kernel.runs.get(room.returned.run_id).questions = [{
+      question_id: "q-room",
+      prompt: "选房型？",
+      options: ["大床"],
+      items: [{ id: "q", prompt: "选房型？", options: ["大床"], multi: false, custom: false }],
+    }];
+    await agent.poll();
+    const invoiceCard = agent.snapshot().cards.find((card) => card.question_id === "q-invoice");
+    const roomCard = agent.snapshot().cards.find((card) => card.question_id === "q-room");
+    await agent.answer(roomCard.id, [{ id: "q", selected: ["大床"] }]);
+    await agent.answer(invoiceCard.id, [{ id: "q", selected: ["确认"] }]);
+    await agent.answer(roomCard.id, [{ id: "q", selected: ["大床"] }]);
+    assert.equal(kernel.answers.length, 2);
+    assert.equal(kernel.answers[0].runId, room.returned.run_id);
+    assert.equal(kernel.answers[0].input.questionId, "q-room");
+    assert.equal(kernel.answers[1].runId, invoice.returned.run_id);
+    assert.equal(kernel.answers[1].input.questionId, "q-invoice");
+    const { AgentStore } = require("../dist/store");
+    const store = new AgentStore(join(dataDir, "agent.db"));
+    const tasks = store.tasks();
+    assert.equal(tasks.every((task) => task.parent_command_id === `cmd-${parent.id}`), true);
+    store.close();
+    agent.close();
+  });
+});
+
+async function openAgent() {
+  const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-cmd-"));
+  const kernel = new FakeKernel();
+  const agent = new PersonalAgent({
+    dataDir,
+    kernel,
+    now: () => new Date("2026-12-16T07:00:00.000Z"),
+  });
+  await agent.start();
+  return { agent, kernel, dataDir };
+}
+
+function startRequestId(bubble) {
+  if (!bubble) return null;
+  if (bubble.client_request_id) return bubble.client_request_id;
+  if (!bubble.start_request) return bubble.id ? `turn-${bubble.id}` : null;
+  try {
+    return JSON.parse(bubble.start_request).clientRequestId ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function uniqueStarts(kernel, requestId) {
+  const seen = new Map();
+  for (const item of kernel.starts) {
+    if (item.clientRequestId === requestId && !seen.has(item.clientRequestId)) seen.set(item.clientRequestId, item);
+  }
+  return [...seen.values()];
+}
+
+async function waitFor(check) {
+  for (let i = 0; i < 50; i += 1) {
+    if (check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error("timed out");
+}
+
+async function readMemory(dataDir) {
+  const files = ["about.md", "rules.md"];
+  const parts = [];
+  for (const name of files) {
+    try {
+      parts.push(await readFile(join(dataDir, name), "utf8"));
+    } catch {
+      parts.push("");
+    }
+  }
+  return parts.join("\n");
+}
+
+class FakeKernel {
+  constructor() {
+    this.starts = [];
+    this.acceptedIds = [];
+    this.answers = [];
+    this.runs = new Map();
+    this.sequence = 0;
+    this.offline = new Set();
+    this.inputs = [];
+  }
+
+  async listExecutors() {
+    return [
+      { id: "inst-a", label: "DSH", interactive: true, steer: false, continue: false, cancel: false, prompts: true },
+      { id: "inst-b", label: "Cursor", interactive: true, steer: true, continue: true, cancel: true, prompts: true },
+    ].filter((item) => !this.offline.has(item.id));
+  }
+
+  async startRun(input) {
+    if (this.holdStart) {
+      this.holdStarted = true;
+      await this.holdStart;
+      this.holdStart = null;
+    }
+    const prior = this.starts.find((item) => item.clientRequestId === input.clientRequestId);
+    if (prior) {
+      if (prior.task !== input.task || prior.chainId !== input.chainId || prior.executorId !== input.executorId
+        || JSON.stringify(prior.context ?? null) !== JSON.stringify(input.context ?? null)) {
+        throw new KernelRequestError(409, "request_conflict", "conflict");
+      }
+      return prior.returned;
+    }
+    if (this.rejectNextStart) {
+      const rejected = this.rejectNextStart;
+      this.rejectNextStart = null;
+      throw rejected;
+    }
+    if (this.offline.has(input.executorId)) {
+      throw new KernelRequestError(409, "executor_unavailable", "原来的执行器暂时不能开始");
+    }
+    const run = {
+      run_id: `run-${++this.sequence}`,
+      chain_id: input.chainId,
+      executor_id: input.executorId,
+      status: "running",
+      questions: [],
+    };
+    this.runs.set(run.run_id, run);
+    this.starts.push({ ...input, returned: run });
+    this.acceptedIds.push(input.clientRequestId);
+    if (this.loseNextStart) {
+      this.loseNextStart = false;
+      throw new KernelRequestError(502, "unavailable", "连接中断");
+    }
+    if (this.uncertainNextStart) {
+      this.uncertainNextStart = false;
+      throw new KernelRequestError(409, "execution_start_uncertain", "启动结果还不能确认");
+    }
+    return run;
+  }
+
+  async listItems() {
+    return { items: [], cursor: 0 };
+  }
+
+  async itemMoves() {
+    return [];
+  }
+
+  async getRun(runId) {
+    const run = this.runs.get(runId);
+    if (!run) {
+      const error = new Error("missing");
+      error.httpStatus = 404;
+      error.code = "not_found";
+      throw error;
+    }
+    return run;
+  }
+
+  async stopRun(runId) {
+    const run = await this.getRun(runId);
+    run.status = "cancelled";
+    return run;
+  }
+
+  async steerRun(runId, input) {
+    const prior = this.inputs.find((item) => item.runId === runId && item.clientRequestId === input.clientRequestId);
+    if (prior) return { status: prior.status ?? "delivered" };
+    const receipt = { runId, ...input, status: "delivered" };
+    this.inputs.push(receipt);
+    if (this.loseNextSteer) {
+      this.loseNextSteer = false;
+      throw new KernelRequestError(502, "unavailable", "连接中断");
+    }
+    return { status: "delivered" };
+  }
+
+  async getInput(runId, clientRequestId) {
+    const found = this.inputs.find((item) => item.runId === runId && item.clientRequestId === clientRequestId);
+    return found ? { status: found.status ?? "delivered" } : null;
+  }
+
+  async ensureDailyFlow(flow) {
+    return { outcome: "confirmed", id: "flow-daily", schedule: "每天 09:00" };
+  }
+
+  async answerRun(runId, input) {
+    this.answers = this.answers ?? [];
+    this.answers.push({ runId, input });
+    return { status: "accepted" };
+  }
+
+  async getAnswer() {
+    return null;
+  }
+
+  async sendReply() {
+    return { accepted: true };
+  }
+
+  async listRecentThreads() {
+    return [];
+  }
+
+  async listThreadActivities() {
+    return { facts: [], messages: [], cursor: null };
+  }
+
+  async listScheduleDeliveries(after) {
+    return { cursor: after ?? "0", deliveries: [] };
+  }
+
+  complete(runId, summary) {
+    const run = this.runs.get(runId);
+    run.status = "completed";
+    run.summary = summary;
+    run.questions = [];
+  }
+}
+
+describe("command lifecycle replay", () => {
+  it("replays 20 seeds of 50 steps against an independent model", async () => {
+    for (let seed = 1; seed <= 20; seed += 1) {
+      await runReplay(seed, 50);
+    }
+  });
+});
+
+async function runReplay(seed, steps) {
+  const rng = mulberry32(seed);
+  const trace = [];
+  const kernel = new ReplayKernel();
+  const clock = { ms: Date.parse("2026-12-16T07:00:00.000Z") };
+  const dataDir = await mkdtemp(join(tmpdir(), `regenic-agent-replay-${seed}-`));
+  const ids = { n: 0 };
+  const createId = () => `r${seed}-${++ids.n}`;
+  const model = new CommandReplayModel();
+  let agent = await openReplayAgent({ dataDir, kernel, clock, createId });
+  model.boot();
+  try {
+    const ops = buildReplayOps(rng, steps);
+    for (const op of ops) {
+      trace.push(op);
+      clock.ms += 1_000;
+      await applyReplayOp({ agentRef: () => agent, setAgent: (next) => { agent = next; }, kernel, dataDir, clock, createId, model, op });
+      compareReplay({ agent, kernel, dataDir, model, seed, trace });
+    }
+    await drainReplay({ agent, kernel, model });
+    compareReplay({ agent, kernel, dataDir, model, seed, trace });
+    const kept = model.commands.filter((row) => row.state !== "cancelled" && row.state !== "rejected").map((row) => row.text);
+    const clean = await faultFreeProjection(seed, kept, ops.filter((op) => op.type === "switch"));
+    const drained = visibleAnswers(agent);
+    assert.equal(drained.length, kept.length + drained.filter((body) => body.startsWith("迟到")).length, `seed ${seed} drained answer count`);
+    assert.equal(clean.length, kept.length, `seed ${seed} fault-free answer count`);
+    assert.equal(new Set(drained.filter((body) => body.startsWith("答"))).size, kept.length);
+    agent.close();
+  } catch (error) {
+    const report = { seed, trace, error: error instanceof Error ? error.stack : String(error) };
+    await writeFile(join(tmpdir(), `command-replay-fail-${seed}.json`), JSON.stringify(report, null, 2));
+    try { agent.close(); } catch {}
+    throw error;
+  }
+}
+
+function buildReplayOps(rng, steps) {
+  const cover = [
+    { type: "enqueue", text: "封面一" },
+    { type: "lose" },
+    { type: "enqueue", text: "封面二" },
+    { type: "restart" },
+    { type: "complete" },
+    { type: "switch", executor: "inst-b" },
+    { type: "enqueue", text: "封面三" },
+    { type: "offline", executor: "inst-a" },
+    { type: "cancel" },
+    { type: "online", executor: "inst-a" },
+    { type: "late" },
+    { type: "replay" },
+  ];
+  const ops = cover.slice(0, Math.min(cover.length, steps));
+  while (ops.length < steps) ops.push(randomReplayOp(rng, ops.length));
+  return ops;
+}
+
+function randomReplayOp(rng, index) {
+  const roll = rng();
+  if (roll < 0.22) return { type: "enqueue", text: `消息${index}` };
+  if (roll < 0.32) return { type: "lose" };
+  if (roll < 0.42) return { type: "switch", executor: rng() < 0.5 ? "inst-a" : "inst-b" };
+  if (roll < 0.50) return { type: "offline", executor: rng() < 0.5 ? "inst-a" : "inst-b" };
+  if (roll < 0.58) return { type: "online", executor: rng() < 0.5 ? "inst-a" : "inst-b" };
+  if (roll < 0.68) return { type: "cancel" };
+  if (roll < 0.76) return { type: "restart" };
+  if (roll < 0.86) return { type: "complete" };
+  if (roll < 0.93) return { type: "late" };
+  return { type: "replay" };
+}
+
+async function applyReplayOp(ctx) {
+  const { kernel, dataDir, clock, createId, model, op } = ctx;
+  let agent = ctx.agentRef();
+  if (op.type === "enqueue") {
+    model.enqueue(op.text, `c-${model.commands.length + 1}`);
+    await agent.postMessage(op.text, model.commands.at(-1).clientId);
+    model.settle(kernel);
+    return;
+  }
+  if (op.type === "lose") {
+    kernel.loseNextStart = true;
+    model.loseNext = true;
+    return;
+  }
+  if (op.type === "switch") {
+    if (!kernel.offline.has(op.executor)) {
+      model.switchTo(op.executor);
+      await agent.switchExecutor(op.executor);
+    }
+    await agent.poll();
+    model.settle(kernel);
+    return;
+  }
+  if (op.type === "offline") {
+    kernel.offline.add(op.executor);
+    model.offline.add(op.executor);
+    await agent.poll();
+    model.settle(kernel);
+    return;
+  }
+  if (op.type === "online") {
+    kernel.offline.delete(op.executor);
+    model.offline.delete(op.executor);
+    await agent.poll();
+    model.settle(kernel);
+    return;
+  }
+  if (op.type === "cancel") {
+    const target = [...model.commands].reverse().find((row) => row.state === "queued");
+    model.cancel(target?.clientId ?? null);
+    const snap = agent.snapshot().bubbles.find((bubble) => bubble.client_id === target?.clientId);
+    if (snap) {
+      try { await agent.cancelQueued(snap.id); } catch {}
+    }
+    model.settle(kernel);
+    return;
+  }
+  if (op.type === "restart") {
+    agent.close();
+    model.restart();
+    agent = await openReplayAgent({ dataDir, kernel, clock, createId });
+    ctx.setAgent(agent);
+    model.settle(kernel);
+    return;
+  }
+  if (op.type === "complete") {
+    const run = [...kernel.runs.values()].find((row) => row.status === "running");
+    if (run) {
+      const answer = `答${run.run_id}`;
+      kernel.complete(run.run_id, `SAY\n${answer}`);
+      model.complete(run.run_id, answer);
+    }
+    await agent.poll();
+    model.settle(kernel);
+    return;
+  }
+  if (op.type === "late") {
+    const run = [...kernel.runs.values()].find((row) => row.status === "completed");
+    if (run && !run.late) {
+      run.late = true;
+      const answer = `迟到${run.run_id}`;
+      kernel.pushItem(run.run_id, {
+        seq: (kernel.itemLog.get(run.run_id) ?? []).length + 1,
+        kind: "result",
+        body: { summary: `SAY\n${answer}`, revision: 2 },
+      });
+      model.late(run.run_id, answer);
+    }
+    await agent.poll();
+    model.settle(kernel);
+    return;
+  }
+  await agent.poll();
+  model.settle(kernel);
+}
+
+async function drainReplay({ agent, kernel, model }) {
+  kernel.offline.clear();
+  model.offline.clear();
+  kernel.loseNextStart = false;
+  model.loseNext = false;
+  for (let i = 0; i < 20; i += 1) {
+    for (const run of kernel.runs.values()) {
+      if (run.status === "running") {
+        const answer = `答${run.run_id}`;
+        kernel.complete(run.run_id, `SAY\n${answer}`);
+        model.complete(run.run_id, answer);
+      }
+    }
+    await agent.poll();
+    model.settle(kernel);
+    const open = model.commands.some((row) => row.state === "queued" || row.state === "submitting" || row.state === "reconciling");
+    const running = [...kernel.runs.values()].some((row) => row.status === "running");
+    if (!open && !running) break;
+  }
+}
+
+async function faultFreeProjection(seed, texts, switches) {
+  const kernel = new ReplayKernel();
+  const clock = { ms: Date.parse("2026-12-16T07:00:00.000Z") };
+  const dataDir = await mkdtemp(join(tmpdir(), `regenic-agent-clean-${seed}-`));
+  const ids = { n: 0 };
+  const createId = () => `c${seed}-${++ids.n}`;
+  const agent = await openReplayAgent({ dataDir, kernel, clock, createId });
+  try {
+    let switchAt = 0;
+    for (let i = 0; i < texts.length; i += 1) {
+      clock.ms += 1_000;
+      if (switchAt < switches.length && i === Math.floor((i + 1) * switches.length / Math.max(texts.length, 1))) {
+        try { await agent.switchExecutor(switches[switchAt].executor); } catch {}
+        await agent.poll();
+        switchAt += 1;
+      }
+      await agent.postMessage(texts[i], `clean-${i + 1}`);
+      const run = [...kernel.runs.values()].find((row) => row.status === "running");
+      if (run) kernel.complete(run.run_id, `SAY\n答${run.run_id}`);
+      await agent.poll();
+    }
+    for (let i = 0; i < 20; i += 1) {
+      for (const run of kernel.runs.values()) {
+        if (run.status === "running") kernel.complete(run.run_id, `SAY\n答${run.run_id}`);
+      }
+      await agent.poll();
+      const pending = agent.snapshot().bubbles.some((bubble) => bubble.role === "user" && (bubble.turn_state === "pending" || bubble.turn_state === "reconciling" || bubble.turn_state === "running"));
+      const running = [...kernel.runs.values()].some((row) => row.status === "running");
+      if (!pending && !running) break;
+    }
+    return visibleAnswers(agent);
+  } finally {
+    agent.close();
+  }
+}
+
+function compareReplay({ agent, kernel, dataDir, model, seed, trace }) {
+  const db = readAgentDb(dataDir);
+  const modelToAgentChain = new Map();
+  const agentToModelChain = new Map();
+  for (const expected of model.commands) {
+    const bubble = db.bubbles.find((row) => row.client_id === expected.clientId);
+    assert.ok(bubble, `seed ${seed} missing bubble ${expected.clientId} after ${trace.at(-1)?.type}`);
+    const command = db.commands.find((row) => row.source_message_id === bubble.id);
+    assert.ok(command, `seed ${seed} missing command ${expected.clientId}`);
+    assert.equal(command.state, expected.state, `seed ${seed} state ${expected.clientId} ${command.state} != ${expected.state} op=${trace.at(-1)?.type}`);
+    assert.equal(command.executor_id, expected.executor, `seed ${seed} executor ${expected.clientId}`);
+    if (modelToAgentChain.has(expected.chain)) {
+      assert.equal(command.chain_id, modelToAgentChain.get(expected.chain), `seed ${seed} chain ${expected.clientId}`);
+    } else {
+      assert.equal(agentToModelChain.has(command.chain_id), false, `seed ${seed} reused chain ${expected.clientId}`);
+      modelToAgentChain.set(expected.chain, command.chain_id);
+      agentToModelChain.set(command.chain_id, expected.chain);
+    }
+    const starts = kernel.startCalls.filter((id) => id === command.client_request_id);
+    assert.equal(starts.length, expected.calls, `seed ${seed} calls ${expected.clientId}`);
+    if (expected.state === "cancelled") {
+      assert.equal(starts.length, 0, `seed ${seed} cancelled ${expected.clientId} dispatched`);
+      assert.equal(kernel.acceptedIds.includes(command.client_request_id), false);
+    }
+    assert.equal(kernel.acceptedIds.filter((id) => id === command.client_request_id).length <= 1, true);
+  }
+  const answers = visibleAnswers(agent);
+  assert.deepEqual(answerCounts(answers), answerCounts(model.visibleAnswers()), `seed ${seed} visible answers op=${trace.at(-1)?.type}`);
+  for (const [body, count] of Object.entries(answerCounts(answers))) {
+    assert.equal(count, 1, `seed ${seed} duplicate answer ${body}`);
+  }
+  for (const run of db.runs) {
+    const facts = kernel.itemLog.get(run.run_id) ?? [];
+    const maxSeq = facts.reduce((max, item) => Math.max(max, item.seq), 0);
+    assert.equal(run.items_cursor <= maxSeq, true, `seed ${seed} cursor ${run.run_id} ${run.items_cursor} > ${maxSeq}`);
+  }
+  const shown = new Map();
+  for (const bubble of agent.snapshot().bubbles) {
+    if (bubble.role !== "agent" || !bubble.body) continue;
+    const key = bubble.id;
+    shown.set(key, (shown.get(key) ?? 0) + 1);
+    assert.equal(shown.get(key), 1);
+  }
+}
+
+function visibleAnswers(agent) {
+  return agent.snapshot().bubbles
+    .filter((bubble) => bubble.role === "agent" && bubble.kind === "text" && /^(答|迟到)/.test(bubble.body ?? ""))
+    .map((bubble) => bubble.body);
+}
+
+function answerCounts(answers) {
+  const counts = {};
+  for (const body of answers) counts[body] = (counts[body] ?? 0) + 1;
+  return counts;
+}
+
+function readAgentDb(dataDir) {
+  const db = new DatabaseSync(join(dataDir, "agent.db"));
+  try {
+    return {
+      commands: db.prepare("SELECT * FROM commands").all(),
+      bubbles: db.prepare("SELECT * FROM bubbles").all(),
+      runs: db.prepare("SELECT * FROM runs").all(),
+    };
+  } finally {
+    db.close();
+  }
+}
+
+async function openReplayAgent({ dataDir, kernel, clock, createId }) {
+  const agent = new PersonalAgent({
+    dataDir,
+    kernel,
+    now: () => new Date(clock.ms),
+    createId,
+  });
+  await agent.start();
+  return agent;
+}
+
+class CommandReplayModel {
+  constructor() {
+    this.commands = [];
+    this.executor = "inst-a";
+    this.chain = 0;
+    this.offline = new Set();
+    this.loseNext = false;
+    this.ledger = new Map();
+    this.runs = new Map();
+    this.answers = [];
+    this.sequence = 0;
+  }
+
+  boot() {}
+
+  enqueue(text, clientId) {
+    this.commands.push({
+      clientId,
+      text,
+      executor: this.executor,
+      chain: this.chain,
+      state: "queued",
+      requestId: null,
+      runId: null,
+      calls: 0,
+    });
+  }
+
+  switchTo(executor) {
+    if (executor === this.executor) return;
+    this.executor = executor;
+    this.chain += 1;
+  }
+
+  cancel(clientId) {
+    const command = this.commands.find((row) => row.clientId === clientId);
+    if (command && command.state === "queued") command.state = "cancelled";
+  }
+
+  restart() {
+    for (const command of this.commands) {
+      if (command.state === "submitting") command.state = "reconciling";
+    }
+  }
+
+  complete(runId, answer) {
+    const run = this.runs.get(runId);
+    if (!run) return;
+    run.status = "completed";
+    run.answer = answer;
+    run.revision = 1;
+  }
+
+  late(runId, answer) {
+    const run = this.runs.get(runId);
+    if (!run) return;
+    run.late = answer;
+    run.revision = 2;
+  }
+
+  settle(kernel) {
+    this.adopt();
+    this.recover();
+    this.reconcile(kernel);
+    this.applyAnswers();
+    this.claim(kernel);
+    this.applyAnswers();
+  }
+
+  adopt() {
+    if (!this.offline.has(this.executor)) return;
+    const fallback = ["inst-a", "inst-b"].find((id) => !this.offline.has(id));
+    if (!fallback || fallback === this.executor) return;
+    this.executor = fallback;
+    this.chain += 1;
+  }
+
+  recover() {
+    for (const command of this.commands) {
+      if (command.state === "submitting") command.state = "reconciling";
+    }
+  }
+
+  reconcile(kernel) {
+    for (const command of this.commands) {
+      if (command.state !== "reconciling" && command.state !== "accepted") continue;
+      if (command.runId) continue;
+      this.dispatch(command, kernel, true);
+    }
+  }
+
+  claim(kernel) {
+    if (this.unconfirmed()) return;
+    if ([...this.runs.values()].some((run) => run.status === "running")) return;
+    const next = this.nextReady();
+    if (!next) return;
+    next.state = "submitting";
+    this.dispatch(next, kernel, false);
+  }
+
+  dispatch(command, kernel, replay) {
+    command.calls += 1;
+    const prior = this.ledger.get(command.requestId ?? command.clientId);
+    if (prior) {
+      command.state = "accepted";
+      command.runId = prior.runId;
+      command.requestId = prior.requestId;
+      if (!this.runs.has(prior.runId)) this.runs.set(prior.runId, { ...prior, status: "running" });
+      return;
+    }
+    if (this.offline.has(command.executor)) {
+      command.state = replay ? "reconciling" : "rejected";
+      return;
+    }
+    const requestId = command.requestId ?? `turn-${command.clientId}`;
+    command.requestId = requestId;
+    const runId = `run-${++this.sequence}`;
+    const accepted = { requestId, runId, executor: command.executor, chain: command.chain, status: "running" };
+    this.ledger.set(requestId, accepted);
+    this.ledger.set(command.clientId, accepted);
+    this.runs.set(runId, accepted);
+    if (this.loseNext) {
+      this.loseNext = false;
+      command.state = "reconciling";
+      return;
+    }
+    command.state = "accepted";
+    command.runId = runId;
+  }
+
+  applyAnswers() {
+    for (const run of this.runs.values()) {
+      if (run.status === "completed" && run.answer && !run.shown) {
+        run.shown = true;
+        this.answers.push(run.answer);
+      }
+      if (run.late && !run.lateShown) {
+        run.lateShown = true;
+        this.answers.push(run.late);
+      }
+    }
+    for (const command of this.commands) {
+      if (command.runId && this.runs.get(command.runId)?.status === "completed") {
+        command.state = "accepted";
+      }
+    }
+  }
+
+  nextReady() {
+    const blocked = new Set();
+    for (const command of this.commands) {
+      if (command.state !== "queued") continue;
+      const session = `${command.executor}\0${command.chain}`;
+      if (blocked.has(session)) continue;
+      if (this.offline.has(command.executor)) {
+        blocked.add(session);
+        continue;
+      }
+      if (this.chainBusy(command.chain)) {
+        blocked.add(session);
+        continue;
+      }
+      return command;
+    }
+    return null;
+  }
+
+  chainBusy(chain) {
+    return [...this.runs.values()].some((run) => run.chain === chain && run.status === "completed" && !run.shown);
+  }
+
+  unconfirmed() {
+    return this.commands.some((row) => (row.state === "reconciling" || row.state === "submitting") && !row.runId);
+  }
+
+  visibleAnswers() {
+    return this.answers.slice();
+  }
+}
+
+class ReplayKernel {
+  constructor() {
+    this.starts = [];
+    this.startCalls = [];
+    this.acceptedIds = [];
+    this.runs = new Map();
+    this.sequence = 0;
+    this.offline = new Set();
+    this.itemLog = new Map();
+    this.loseNextStart = false;
+  }
+
+  async listExecutors() {
+    return [
+      { id: "inst-a", label: "DSH", interactive: true, steer: false, continue: false, cancel: false, prompts: true },
+      { id: "inst-b", label: "Cursor", interactive: true, steer: false, continue: false, cancel: false, prompts: true },
+    ].filter((item) => !this.offline.has(item.id));
+  }
+
+  async startRun(input) {
+    this.startCalls.push(input.clientRequestId);
+    const prior = this.starts.find((item) => item.clientRequestId === input.clientRequestId);
+    if (prior) return prior.returned;
+    if (this.offline.has(input.executorId)) {
+      throw new KernelRequestError(409, "executor_unavailable", "原来的执行器暂时不能开始");
+    }
+    const run = {
+      run_id: `run-${++this.sequence}`,
+      chain_id: input.chainId,
+      executor_id: input.executorId,
+      status: "running",
+      questions: [],
+    };
+    this.runs.set(run.run_id, run);
+    this.starts.push({ ...input, returned: run });
+    this.acceptedIds.push(input.clientRequestId);
+    if (this.loseNextStart) {
+      this.loseNextStart = false;
+      throw new KernelRequestError(502, "unavailable", "连接中断");
+    }
+    return run;
+  }
+
+  async listItems(runId, after) {
+    const items = (this.itemLog.get(runId) ?? []).filter((item) => item.seq > after).slice(0, 100);
+    const cursor = items.length > 0 ? items[items.length - 1].seq : after;
+    return { items, cursor };
+  }
+
+  async itemMoves(cursors) {
+    return cursors.flatMap((cursor) => {
+      const items = this.itemLog.get(cursor.runId) ?? [];
+      return items.some((item) => item.seq > cursor.after) ? [cursor.runId] : [];
+    });
+  }
+
+  pushItem(runId, item) {
+    const items = this.itemLog.get(runId) ?? [];
+    items.push(item);
+    this.itemLog.set(runId, items);
+  }
+
+  async getRun(runId) {
+    const run = this.runs.get(runId);
+    if (!run) {
+      const error = new Error("missing");
+      error.httpStatus = 404;
+      error.code = "not_found";
+      throw error;
+    }
+    return run;
+  }
+
+  async stopRun(runId) {
+    const run = await this.getRun(runId);
+    run.status = "cancelled";
+    return run;
+  }
+
+  async steerRun() {
+    return { status: "delivered" };
+  }
+
+  async getInput() {
+    return null;
+  }
+
+  async ensureDailyFlow() {
+    return { outcome: "confirmed", id: "flow-daily", schedule: "每天 09:00" };
+  }
+
+  async answerRun() {
+    return { status: "accepted" };
+  }
+
+  async getAnswer() {
+    return null;
+  }
+
+  async sendReply() {
+    return { accepted: true };
+  }
+
+  async listRecentThreads() {
+    return [];
+  }
+
+  async listThreadActivities() {
+    return { facts: [], messages: [], cursor: null };
+  }
+
+  async listScheduleDeliveries(after) {
+    return { cursor: after ?? "0", deliveries: [] };
+  }
+
+  complete(runId, summary) {
+    const run = this.runs.get(runId);
+    run.status = "completed";
+    run.summary = summary;
+    run.result_kind = "message";
+    run.questions = [];
+    const seq = (this.itemLog.get(runId) ?? []).length + 1;
+    this.pushItem(runId, { seq, kind: "result", body: { summary, revision: 1 } });
+  }
+}
+
+function mulberry32(seed) {
+  let t = seed >>> 0;
+  return () => {
+    t += 0x6D2B79F5;
+    let r = Math.imul(t ^ (t >>> 15), 1 | t);
+    r ^= r + Math.imul(r ^ (r >>> 7), 61 | r);
+    return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+  };
+}

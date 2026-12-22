@@ -34,3 +34,20 @@ export function mayExecute(outcome: RunOutcome): boolean {
 export function statusOnly(outcome: RunOutcome): boolean {
   return outcome === "quiet" || outcome === "empty" || outcome === "error" || outcome === "truncated";
 }
+
+/**
+ * A later verified answer may replace an empty or close notice.
+ * Status text on an empty, quiet, failed, or truncated run is not that answer.
+ */
+export function arrivedAnswer(input: {
+  outcome: RunOutcome;
+  usesResultList: boolean;
+  face: "visible" | "silent" | "missing";
+}): boolean {
+  if (input.outcome === "quiet" || input.outcome === "error" || input.outcome === "truncated" || input.outcome === "open") {
+    return false;
+  }
+  if (input.usesResultList) return input.face === "visible";
+  if (input.outcome === "empty") return false;
+  return input.face === "visible";
+}

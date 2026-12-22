@@ -1,6 +1,15 @@
 import type { StartRunInput } from "./kernel";
 import { parseRecentConversationContext } from "./protocol";
 
+export function startRequestId(bubbleId: string, clientId: string | null): string {
+  if (clientId?.startsWith("continue-")) return clientId;
+  return `turn-${bubbleId}`;
+}
+
+export function serializeStartRequest(request: StartRunInput): string {
+  return JSON.stringify(request);
+}
+
 export function parseStartRequest(raw: string): StartRunInput | null {
   let parsed: Partial<StartRunInput>;
   try {

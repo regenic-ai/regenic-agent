@@ -107,7 +107,7 @@ async function handle(
       send(response, 200, agent.snapshot());
       return;
     }
-    const queued = url.pathname.match(/^\/api\/messages\/([^/]+)\/(retarget|cancel)$/);
+    const queued = url.pathname.match(/^\/api\/messages\/([^/]+)\/(retarget|cancel|retry|check)$/);
     if (request.method === "POST" && queued?.[2] === "retarget") {
       await agent.retargetQueued(decodeURIComponent(queued[1] ?? ""));
       send(response, 200, agent.snapshot());
@@ -115,6 +115,16 @@ async function handle(
     }
     if (request.method === "POST" && queued?.[2] === "cancel") {
       await agent.cancelQueued(decodeURIComponent(queued[1] ?? ""));
+      send(response, 200, agent.snapshot());
+      return;
+    }
+    if (request.method === "POST" && queued?.[2] === "retry") {
+      await agent.retryQueued(decodeURIComponent(queued[1] ?? ""));
+      send(response, 200, agent.snapshot());
+      return;
+    }
+    if (request.method === "POST" && queued?.[2] === "check") {
+      await agent.checkQueued(decodeURIComponent(queued[1] ?? ""));
       send(response, 200, agent.snapshot());
       return;
     }

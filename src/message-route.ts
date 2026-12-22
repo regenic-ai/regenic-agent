@@ -35,3 +35,29 @@ export function routeExecutorId(bubble: {
 }): string | null {
   return bubbleRoute(bubble)?.executorId ?? bubble.target_executor_id?.trim() ?? null;
 }
+
+export function messageOperation(bubble: {
+  body: string;
+  client_id?: string | null;
+  start_request?: string | null;
+}): "daily" | "continue" | "start" {
+  if (bubble.client_id?.startsWith("continue-") || bubble.start_request?.includes("\"continue\":true")) {
+    return "continue";
+  }
+  return "start";
+}
+
+/** A queued continue or saved start stays on its original chain. */
+export function canEnterRunningTurn(
+  bubble: {
+    body: string;
+    start_request?: string | null;
+    target_executor_id?: string | null;
+    target_chain_id?: string | null;
+  },
+  run: { executor_id: string; chain_id: string },
+  daily: boolean,
+): boolean {
+  if (daily || bubble.start_request) return false;
+  return routeMatchesRun(bubbleRoute(bubble), run);
+}

@@ -21,6 +21,10 @@ export class DeliverySync {
 
   /** Record one fact. Display waits until the feed is caught up. */
   ingest(delivery: ScheduleDelivery): void {
+    this.store.transaction(() => this.ingestOne(delivery));
+  }
+
+  private ingestOne(delivery: ScheduleDelivery): void {
     const key = delivery.key.trim();
     const scheduleId = delivery.schedule_id.trim();
     const runId = delivery.run_id.trim();
@@ -75,26 +79,24 @@ export class DeliverySync {
       });
       return;
     }
-    this.store.transaction(() => {
-      if (this.store.delivery(key)) return;
-      this.store.insertDelivery({
-        key,
-        schedule_id: scheduleId,
-        run_id: runId,
-        destination_id: destinationId,
-        app_id: delivery.app_id?.trim() || null,
-        request_id: delivery.request_id?.trim() || null,
-        message_id: delivery.message_id?.trim() || null,
-        occurrence_id: delivery.occurrence_id?.trim() || null,
-        scope: delivery.scope ?? null,
-        revision,
-        body: body || null,
-        disposition,
-        result_kind: delivery.result_kind ?? null,
-        feed_seq: this.feedSeq(delivery.seq),
-        shown: 0,
-        created_at: this.stamp(),
-      });
+    if (this.store.delivery(key)) return;
+    this.store.insertDelivery({
+      key,
+      schedule_id: scheduleId,
+      run_id: runId,
+      destination_id: destinationId,
+      app_id: delivery.app_id?.trim() || null,
+      request_id: delivery.request_id?.trim() || null,
+      message_id: delivery.message_id?.trim() || null,
+      occurrence_id: delivery.occurrence_id?.trim() || null,
+      scope: delivery.scope ?? null,
+      revision,
+      body: body || null,
+      disposition,
+      result_kind: delivery.result_kind ?? null,
+      feed_seq: this.feedSeq(delivery.seq),
+      shown: 0,
+      created_at: this.stamp(),
     });
   }
 

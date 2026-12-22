@@ -774,7 +774,7 @@ describe("personal agent", () => {
       assert.equal(offline.turn_state, "pending");
       assert.equal(offline.waiting_reason, "executor_offline");
       assert.match(offline.note, /原来的执行器暂时不在/);
-      assert.equal(agentPageHtml().includes('bubble.waiting_reason === "executor_offline"'), true);
+      assert.equal(agentPageHtml().includes('actions.indexOf("retarget")'), true);
     } finally {
       agent.close();
     }
@@ -4347,7 +4347,8 @@ describe("personal agent", () => {
     assert.match(page, /\/api\/tasks\//);
     assert.match(page, /data-act="retarget"/);
     assert.match(page, /data-act="cancel-queued"/);
-    assert.match(page, /waiting_reason === "executor_offline"/);
+    assert.match(page, /allowed_actions/);
+    assert.match(page, /data-act="check-queued"/);
     assert.equal(page.includes('status === "原来的执行器暂时不在，这条会等它回来"'), false);
     assert.match(page, /改到当前执行器/);
     assert.match(page, /继续等待/);

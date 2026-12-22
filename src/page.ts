@@ -738,9 +738,12 @@ export function agentPageHtml(): string {
       if (button.dataset.act === "wait-queued") {
         return;
       }
-      if (button.dataset.act === "retarget" || button.dataset.act === "cancel-queued") {
+      if (button.dataset.act === "retarget" || button.dataset.act === "cancel-queued" || button.dataset.act === "retry-queued" || button.dataset.act === "check-queued") {
         button.disabled = true;
-        const action = button.dataset.act === "retarget" ? "retarget" : "cancel";
+        const action = button.dataset.act === "retarget" ? "retarget"
+          : button.dataset.act === "cancel-queued" ? "cancel"
+            : button.dataset.act === "retry-queued" ? "retry"
+              : "check";
         await fetch("/api/messages/" + encodeURIComponent(button.dataset.bubble || "") + "/" + action, { method: "POST" });
         await refresh();
         return;
@@ -1017,9 +1020,16 @@ export function agentPageHtml(): string {
           ? '<div class="bubble agent"><div class="activity ' + state + '" role="status"><span class="activity-dot" aria-hidden="true"></span>' + label
             + (meta ? '<span class="activity-meta">' + escapeText(meta) + "</span>" : "") + '</div></div>'
           : "";
-        const waitActions = bubble.role === "user" && bubble.turn_state === "pending" && bubble.waiting_reason === "executor_offline"
+        const actions = Array.isArray(bubble.allowed_actions) ? bubble.allowed_actions : [];
+        const waitActions = actions.indexOf("retarget") >= 0
           ? '<div class="card-actions"><button class="quiet" data-act="wait-queued" data-bubble="' + escapeAttr(bubble.id) + '" type="button">继续等待</button> <button data-act="retarget" data-bubble="' + escapeAttr(bubble.id) + '" type="button">改到当前执行器</button> <button class="quiet" data-act="cancel-queued" data-bubble="' + escapeAttr(bubble.id) + '" type="button">取消</button></div>'
-          : "";
+          : actions.indexOf("cancel") >= 0
+            ? '<div class="card-actions"><button class="quiet" data-act="cancel-queued" data-bubble="' + escapeAttr(bubble.id) + '" type="button">取消</button></div>'
+            : actions.indexOf("check") >= 0
+              ? '<div class="card-actions"><button class="quiet" data-act="check-queued" data-bubble="' + escapeAttr(bubble.id) + '" type="button">查看状态</button></div>'
+              : actions.indexOf("retry") >= 0
+                ? '<div class="card-actions"><button data-act="retry-queued" data-bubble="' + escapeAttr(bubble.id) + '" type="button">重试</button></div>'
+                : "";
         return '<div class="bubble ' + klass + '"' + client + ">" + escapeText(body) + note + waitActions + "</div>" + indicator;
       }
       const thread = card.payload && card.payload.thread_id
