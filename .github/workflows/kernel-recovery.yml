@@ -96,8 +96,7 @@ jobs:
       - name: Run the cross-repository recovery test
         run: |
           npx tsc -p tsconfig.json
-          node --experimental-sqlite --test --test-concurrency=1 --test-timeout=120000 --test-name-pattern "projects sealed replies|keeps two cited|keeps the same request id|keeps each shared request|reads a result appended after quiet|parses a protocol reply|keeps NOTE in the record|revises a cited message|replaces every paragraph|keeps fenced protocol|reads late results through the http|keeps a late answer when the event stream|continues past a full item page|hides a cited message|keeps a task result with its request|does not run a nested fence|bounds sealed item reads|scheduled delivery|setup reply as a delivered|stays quiet when a scheduled|cancelled schedule without|indented code|late background answer|sealed cursor once|mixed indent|unresolved delivery|late quiet|cancelled delivery|shared thread|after quiet when|older round|known schedule|schedule page|restarted feed|malformed schedule" test/agent.test.cjs
-          node --experimental-sqlite --test --test-concurrency=1 --test-timeout=120000 test/protocol.test.cjs test/task-state.test.cjs test/delivery-state.test.cjs
+          node --experimental-sqlite --test --test-concurrency=1 --test-timeout=120000 test/*.test.cjs
           node --experimental-sqlite --test --test-concurrency=1 --test-timeout=120000 test/kernel-recovery.integration.cjs
         env:
           REGENIC_REPO: ${{ github.workspace }}/regenic

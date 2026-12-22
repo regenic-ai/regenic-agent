@@ -242,6 +242,8 @@ export interface ScheduleDelivery {
   body: string | null;
   disposition: "notify" | "quiet" | "cancelled" | "failed";
   result_kind?: "message" | "quiet" | "empty" | "error" | "truncated";
+  /** Feed position when the kernel reports one. Absent pages stay in arrival order. */
+  seq?: number;
 }
 
 export interface KernelPort {
@@ -530,6 +532,7 @@ function readOneScheduleDelivery(row: unknown): ScheduleDelivery | null {
     ...(item.result_kind === "message" || item.result_kind === "quiet" || item.result_kind === "empty" || item.result_kind === "error" || item.result_kind === "truncated"
       ? { result_kind: item.result_kind }
       : {}),
+    ...(typeof item.seq === "number" && Number.isInteger(item.seq) && item.seq > 0 ? { seq: item.seq } : {}),
   };
 }
 

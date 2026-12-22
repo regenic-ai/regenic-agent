@@ -9,6 +9,7 @@ import { KernelRequestError, sourceClaim, sourceOutputUnresolved, sourceRequestI
 import type { EntryProjection } from "./projection";
 import { MessageProjector, collectResults } from "./message-projector";
 import { nextTaskFace } from "./task-state";
+import { mayExecute, resolveOutcome } from "./outcome";
 import { parseStartRequest } from "./start-request";
 import { MemoryFiles } from "./memory";
 import { dropStoredOutgoing, readOutgoing, rememberOutgoing } from "./outbox";
@@ -474,7 +475,7 @@ export class PersonalAgent {
       } catch (error) {
         const current = this.store.runs().find((item) => item.run_id === run.run_id) ?? run;
         if (error instanceof KernelRequestError && error.httpStatus === 404 && !current.applied) {
-          if (current.summary && !statusOnlyResult(current.result_kind)) await this.applyText(current, current.summary);
+          if (current.summary && mayExecute(resolveOutcome(current))) await this.applyText(current, current.summary);
           this.finishRun(current);
           this.store.updateRun(current.run_id, { status: "failed", applied: 1 });
         } else if (TERMINAL.has(current.status) && !current.applied) {
@@ -1101,6 +1102,7 @@ export class PersonalAgent {
     if (!latest || latest.status !== "completed" || !latest.applied) return;
     const face = this.messages.resultFace(latest);
     if (latest.role === "front" && face === "missing") {
+      if (latest.result_kind === "truncated" || latest.result_kind === "quiet" || latest.result_kind === "error") return;
       const notice = this.store.bubble(`b-${latest.run_id}-empty`);
       if (!notice || latest.source_thread_id !== priorThread) this.showEmptyResult(latest);
       return;
@@ -1108,6 +1110,14 @@ export class PersonalAgent {
     if (latest.role !== "task" || !latest.task_id) return;
     const task = this.store.task(latest.task_id);
     if (!task) return;
+    if (latest.result_kind === "truncated") {
+      const partial = displayReply(latest.summary ?? "").body.trim();
+      this.store.updateTask(task.id, {
+        status: "done",
+        status_line: partial ? `${partial}\n回答已截断` : "回答已截断",
+      });
+      return;
+    }
     const next = nextTaskFace({
       taskRunId: task.run_id,
       runId: latest.run_id,
@@ -1156,7 +1166,8 @@ export class PersonalAgent {
         }
         if (!action.show && !action.advance) return;
         if (action.advance) {
-          for (const delivery of page.deliveries) this.deliveries.ingest(delivery);
+          const ordered = [...page.deliveries].sort((left, right) => (left.seq ?? 0) - (right.seq ?? 0));
+          for (const delivery of ordered) this.deliveries.ingest(delivery);
           if (!page.cursor || page.cursor === after) {
             this.noteDeliveryRetry();
             return;
@@ -1208,7 +1219,7 @@ export class PersonalAgent {
   /** Saved result messages, or the summary when no result list exists. Display only. */
   private projectSealedReplies(run: RunRecord, summary: string): void {
     // Quiet, empty, failure, and truncation are status. Their summary is not a reply to parse.
-    if (!statusOnlyResult(run.result_kind) && !this.messages.usesResultList(run)) {
+    if (mayExecute(resolveOutcome(run)) && !this.messages.usesResultList(run)) {
       const actions = run.parser_version === 1 ? parseLegacyAgentText(summary) : parseAgentText(summary);
       actions.forEach((action, index) => {
         if (action.type === "say") this.messages.showPrimary(run, index, action.text, run.task_id);
@@ -1281,6 +1292,7 @@ export class PersonalAgent {
   }
 
   private pendingEmptyRun(run: RunRecord): boolean {
+    if (run.result_kind === "truncated" || run.result_kind === "quiet" || run.result_kind === "error") return false;
     return run.role === "front" && run.status === "completed" && run.applied === 1 && !run.summary?.trim() && !!run.bubble_id;
   }
 
@@ -1319,6 +1331,11 @@ export class PersonalAgent {
     if (partial && partial !== "QUIET") {
       this.messages.showPrimary(run, 0, `${partial}\n回答已截断`, null);
     }
+    if (run.role === "task" && run.task_id) {
+      const visible = partial ? `${partial}\n回答已截断` : "回答已截断";
+      this.store.updateTask(run.task_id, { status_line: visible });
+      return;
+    }
     const thread = run.source_thread_id?.trim() || "";
     const cardId = `card-${run.run_id}-continue`;
     if (this.store.card(cardId)) return;
@@ -1331,17 +1348,95 @@ export class PersonalAgent {
       run_id: run.run_id,
       question_id: null,
       client_request_id: null,
-      payload: JSON.stringify({ output: "truncated", thread_id: thread || null, run_id: run.run_id }),
+      payload: JSON.stringify({
+        output: "truncated",
+        thread_id: thread || null,
+        run_id: run.run_id,
+        chain_id: run.chain_id,
+        executor_id: run.executor_id,
+      }),
     });
   }
 
   async continueTruncated(cardId: string): Promise<void> {
-    const card = this.store.card(cardId);
-    if (!card || card.status !== "open") return;
-    const payload = JSON.parse(card.payload) as { output?: string; run_id?: string };
-    if (payload.output !== "truncated") return;
-    this.store.updateCard(card.id, { status: "done" });
-    await this.postMessage("继续刚才被截断的回答", `continue-${card.id}`);
+    await this.enqueue(async () => {
+      const card = this.store.card(cardId);
+      if (!card || card.status !== "open") return;
+      const payload = JSON.parse(card.payload) as { output?: string; run_id?: string; notice?: string | null };
+      if (payload.output !== "truncated") return;
+      const runId = payload.run_id?.trim() || card.run_id || "";
+      const run = this.store.runs().find((item) => item.run_id === runId);
+      const clientId = `continue-${card.id}`;
+      if (this.store.bubbleByClient(clientId)) {
+        this.store.updateCard(card.id, { status: "done" });
+        return;
+      }
+      const blocked = this.continueBlock(run);
+      if (blocked) {
+        this.savePayload(card.id, { notice: blocked });
+        const bubble = this.store.bubble(card.bubble_id);
+        if (bubble && bubble.body !== blocked) this.store.updateBubble(bubble.id, { body: blocked });
+        return;
+      }
+      if (!run) return;
+      const request: StartRunInput = {
+        chainId: run.chain_id,
+        executorId: run.executor_id,
+        task: "继续刚才被截断的回答",
+        clientRequestId: clientId,
+        continue: true,
+      };
+      this.store.transaction(() => {
+        const bubble = this.userBubble(request.task, clientId, this.nextUserSeq());
+        bubble.start_request = JSON.stringify(request);
+        this.store.insertBubble(bubble);
+        this.store.updateCard(card.id, { status: "done", client_request_id: clientId });
+        this.followUp = true;
+      });
+    });
+    await this.poll();
+  }
+
+  /** Why this truncated turn cannot be continued automatically. Null means the original run can resume. */
+  private continueBlock(run: RunRecord | undefined): string | null {
+    if (!run || !run.chain_id.trim() || !run.executor_id.trim()) {
+      return "找不到原来的运行，请打开原会话后手动继续。";
+    }
+    const executor = this.executors.find((item) => item.id === run.executor_id);
+    if (!executor?.continue) {
+      return "原来的执行器不能续上这一轮。请打开原会话后手动继续。";
+    }
+    if (this.laterTurnOnChain(run)) {
+      return "这一轮之后已有新的对话，不能自动续上。请打开原会话后手动继续。";
+    }
+    return null;
+  }
+
+  /** A later front turn, or a later queued message on the same chain, means continue would resume the wrong context. */
+  private laterTurnOnChain(run: RunRecord): boolean {
+    const origin = run.bubble_id ? this.store.bubble(run.bubble_id) : null;
+    if (!origin) return false;
+    for (const item of this.store.runs()) {
+      if (item.run_id === run.run_id || item.chain_id !== run.chain_id || item.role !== "front") continue;
+      const bubble = item.bubble_id ? this.store.bubble(item.bubble_id) : null;
+      if (bubble && this.bubbleAfter(origin, bubble)) return true;
+    }
+    const frontChain = this.store.meta("front_chain");
+    for (const bubble of this.store.bubbles()) {
+      if (bubble.role !== "user" || bubble.id === origin.id) continue;
+      if (bubble.client_id?.startsWith("continue-")) continue;
+      const saved = bubble.start_request ? parseStartRequest(bubble.start_request) : null;
+      const chainId = saved?.chainId ?? (bubble.turn_state === "pending" ? frontChain : null);
+      if (chainId !== run.chain_id) continue;
+      if (this.bubbleAfter(origin, bubble)) return true;
+    }
+    return false;
+  }
+
+  private bubbleAfter(origin: BubbleRecord, other: BubbleRecord): boolean {
+    if (origin.seq != null && other.seq != null) return other.seq > origin.seq;
+    if (other.created_at !== origin.created_at) return other.created_at > origin.created_at;
+    return other.id > origin.id;
   }
 
   private showCloseReason(run: RunRecord, reason: string): void {
@@ -1495,7 +1590,12 @@ export class PersonalAgent {
     }
     const latest = this.store.runs().find((run) => run.run_id === local.run_id) ?? local;
     const summary = snapshot.summary?.trim() ? snapshot.summary : latest.summary ?? "";
-    if (!stopped && snapshot.status === "completed" && !summary.trim() && local.role === "front") {
+    const outcome = resolveOutcome({
+      status: snapshot.status,
+      summary,
+      result_kind: snapshot.result_kind ?? latest.result_kind,
+    });
+    if (!stopped && outcome === "empty" && !snapshot.result_kind && !summary.trim() && snapshot.status === "completed" && local.role === "front") {
       const current = this.store.runs().find((run) => run.run_id === local.run_id) ?? local;
       this.rememberSource(local.run_id, snapshot.source_thread_id);
       this.showEmptyResult(this.store.runs().find((run) => run.run_id === local.run_id) ?? current);
@@ -1505,17 +1605,25 @@ export class PersonalAgent {
     const awaitingTaskResult = !stopped
       && local.role === "task"
       && snapshot.status === "completed"
-      && !summary.trim()
+      && outcome === "empty"
+      && !snapshot.result_kind
       && !this.messages.usesResultList(fresh);
-    const closeReason = closeReasonOf(snapshot);
-    if (!stopped && snapshot.result_kind === "quiet" && local.role === "front") {
+    const closeReason = closeReasonOf({ ...snapshot, result_kind: snapshot.result_kind ?? outcome });
+    if (!stopped && outcome === "quiet") {
       this.clearUnresolved(fresh.run_id);
-    } else if (!stopped && snapshot.result_kind === "truncated" && local.role === "front") {
+      if (fresh.role === "task" && fresh.task_id) this.store.updateTask(fresh.task_id, { status_line: "无新内容" });
+    } else if (!stopped && outcome === "truncated") {
       this.showTruncatedContinue(fresh, summary);
       this.clearUnresolved(fresh.run_id);
-    } else if (!stopped && closeReason && local.role === "front") {
-      this.showCloseReason(fresh, closeReason);
-    } else if (!stopped && !awaitingTaskResult) {
+    } else if (!stopped && (outcome === "empty" || outcome === "error") && fresh.role === "front") {
+      const settled = this.store.runs().find((item) => item.run_id === fresh.run_id) ?? fresh;
+      const alreadyNamed = (settled.output_state === "unresolved" || settled.output_state === "closed") && !summary.trim();
+      if (!alreadyNamed) {
+        this.showCloseReason(fresh, closeReason || (outcome === "empty" ? "这一轮没有新的回答" : "failed"));
+      }
+    } else if (!stopped && (outcome === "empty" || outcome === "error") && fresh.role === "task" && fresh.task_id) {
+      this.store.updateTask(fresh.task_id, { status_line: closeReason || (outcome === "empty" ? "这一轮没有新的回答" : "failed") });
+    } else if (!stopped && !awaitingTaskResult && mayExecute(outcome)) {
       await this.applyText(fresh, summary, { skipSay: this.messages.usesResultList(fresh) });
     }
     if (parseAgentText(summary).some((action) =>
@@ -1641,6 +1749,8 @@ export class PersonalAgent {
   }
 
   private async applyText(run: RunRecord, summary: string, options?: { skipSay?: boolean }): Promise<void> {
+    const current = this.store.runs().find((item) => item.run_id === run.run_id) ?? run;
+    if (!mayExecute(resolveOutcome(current))) return;
     const actions = run.parser_version === 1 ? parseLegacyAgentText(summary) : parseAgentText(summary);
     for (let index = 0; index < actions.length; index += 1) {
       const current = this.store.runs().find((item) => item.run_id === run.run_id);
@@ -2412,11 +2522,6 @@ function remoteStopLine(value: string | undefined): string {
   if (value === "unsupported") return "本地已停止，远端可能还在收尾";
   if (value === "not_running") return "没有在跑";
   return "已停止";
-}
-
-/** Quiet, empty, failure, and truncation are status. Their text is not an instruction. */
-function statusOnlyResult(kind: string | null | undefined): boolean {
-  return kind === "quiet" || kind === "empty" || kind === "error" || kind === "truncated";
 }
 
 /** A verified end without an answer. The kind decides this, not the wording. */

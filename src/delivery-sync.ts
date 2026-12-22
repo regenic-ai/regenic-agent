@@ -91,6 +91,7 @@ export class DeliverySync {
         body: body || null,
         disposition,
         result_kind: delivery.result_kind ?? null,
+        feed_seq: this.feedSeq(delivery.seq),
         shown: 0,
         created_at: this.stamp(),
       });
@@ -143,11 +144,7 @@ export class DeliverySync {
     if (!target.known) return;
     const title = this.store.meta(dailyTitleKey(row.schedule_id))?.trim() || "定时任务";
     const reason = row.body?.trim() || "failed";
-    const earlier = this.store.deliveries().some((item) =>
-      item.key !== row.key
-      && item.schedule_id === row.schedule_id
-      && item.disposition === "failed"
-      && item.shown === 1);
+    const earlier = this.failureStreak(row) > 0;
     const body = earlier
       ? `${title} 连续失败：${reason}。不会重新执行。`
       : `${title} 失败：${reason}。已记在任务里，不会重新执行。`;
@@ -158,6 +155,42 @@ export class DeliverySync {
       if (earlier) this.show(body, `b-del-${row.key}`);
       else if (target.bubble) this.store.updateBubble(target.bubble.id, { note: body });
     });
+  }
+
+  /** Failures since the last success on this schedule and destination, counted by run. */
+  private failureStreak(row: { key: string; schedule_id: string; destination_id: string }): number {
+    let streak = 0;
+    const seen = new Set<string>();
+    for (const item of this.store.deliveries()) {
+      if (item.schedule_id !== row.schedule_id || item.destination_id !== row.destination_id) continue;
+      if (item.key === row.key) break;
+      if (item.disposition === "notify" || item.disposition === "quiet") {
+        streak = 0;
+        seen.clear();
+        continue;
+      }
+      if (item.disposition !== "failed" || seen.has(item.run_id)) continue;
+      seen.add(item.run_id);
+      streak += 1;
+    }
+    return streak;
+  }
+
+  private feedSeq(seq: number | undefined): number {
+    if (seq != null && Number.isInteger(seq) && seq > 0) {
+      const meta = Number(this.store.meta("delivery_feed_seq") ?? "0");
+      if (seq > meta) this.store.setMeta("delivery_feed_seq", String(seq));
+      return seq;
+    }
+    return this.nextFeedSeq();
+  }
+
+  private nextFeedSeq(): number {
+    const saved = this.store.deliveries().reduce((max, row) => Math.max(max, row.feed_seq ?? 0), 0);
+    const meta = Number(this.store.meta("delivery_feed_seq") ?? "0");
+    const next = Math.max(saved, Number.isFinite(meta) ? meta : 0) + 1;
+    this.store.setMeta("delivery_feed_seq", String(next));
+    return next;
   }
 
   private held(row: { app_id?: string | null; destination_id: string; schedule_id: string; occurrence_id?: string | null }): boolean {

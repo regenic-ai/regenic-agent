@@ -81,6 +81,8 @@ export interface DeliveryRecord {
   body: string | null;
   disposition: "notify" | "quiet" | "cancelled" | "failed";
   result_kind?: "message" | "quiet" | "empty" | "error" | "truncated" | null;
+  /** Feed order. Null on a row saved before the order was recorded. */
+  feed_seq?: number | null;
   shown: number;
   created_at: string;
 }
@@ -212,6 +214,23 @@ export class AgentStore {
     this.ensureColumn("deliveries", "occurrence_id", "ALTER TABLE deliveries ADD COLUMN occurrence_id TEXT");
     this.ensureColumn("deliveries", "scope", "ALTER TABLE deliveries ADD COLUMN scope TEXT");
     this.ensureColumn("deliveries", "result_kind", "ALTER TABLE deliveries ADD COLUMN result_kind TEXT");
+    this.ensureColumn("deliveries", "feed_seq", "ALTER TABLE deliveries ADD COLUMN feed_seq INTEGER");
+    this.backfillDeliveryOrder();
+  }
+
+  /** Rows saved before feed order existed keep their previous created_at, key order. */
+  private backfillDeliveryOrder(): void {
+    const missing = this.db.prepare(
+      `SELECT key FROM deliveries WHERE feed_seq IS NULL ORDER BY created_at, key`,
+    ).all() as Array<{ key: string }>;
+    if (missing.length === 0) return;
+    const current = this.db.prepare(`SELECT MAX(feed_seq) AS seq FROM deliveries`).get() as { seq: number | null };
+    let next = current.seq ?? 0;
+    const update = this.db.prepare(`UPDATE deliveries SET feed_seq = ? WHERE key = ?`);
+    for (const row of missing) {
+      next += 1;
+      update.run(next, row.key);
+    }
   }
 
   transaction(work: () => void): void {
@@ -408,7 +427,7 @@ export class AgentStore {
   }
 
   deliveries(): DeliveryRecord[] {
-    return this.db.prepare(`SELECT * FROM deliveries ORDER BY created_at, key`).all() as unknown as DeliveryRecord[];
+    return this.db.prepare(`SELECT * FROM deliveries ORDER BY feed_seq IS NULL, feed_seq, created_at, key`).all() as unknown as DeliveryRecord[];
   }
 
   updateDelivery(
@@ -434,13 +453,13 @@ export class AgentStore {
     this.db.prepare(`
       INSERT INTO deliveries (
         key, schedule_id, run_id, destination_id, app_id, request_id, message_id, revision,
-        occurrence_id, scope, body, disposition, result_kind, shown, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        occurrence_id, scope, body, disposition, result_kind, feed_seq, shown, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       row.key, row.schedule_id, row.run_id, row.destination_id,
       row.app_id ?? null, row.request_id ?? null, row.message_id ?? null, row.revision ?? null,
       row.occurrence_id ?? null, row.scope ?? null,
-      row.body, row.disposition, row.result_kind ?? null, row.shown, row.created_at,
+      row.body, row.disposition, row.result_kind ?? null, row.feed_seq ?? null, row.shown, row.created_at,
     );
   }
 

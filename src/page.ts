@@ -1045,7 +1045,13 @@ export function agentPageHtml(): string {
       }
       if (card.type === "source") {
         if (card.payload && card.payload.output === "truncated" && card.status === "open") {
-          return '<div class="card-actions"><button data-act="continue" type="button">继续这一轮</button></div>';
+          const thread = card.payload.thread_id
+            ? '<button class="quiet" data-act="thread" type="button">打开原会话</button>'
+            : "";
+          const notice = card.payload.notice
+            ? '<div class="note">' + escapeText(card.payload.notice) + "</div>"
+            : "";
+          return '<div class="card-actions"><button data-act="continue" type="button">继续这一轮</button>' + thread + "</div>" + notice;
         }
         const open = card.payload && card.payload.output === "unresolved" && card.status === "open";
         const waiting = open && Boolean(card.payload.requested);

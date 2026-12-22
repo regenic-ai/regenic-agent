@@ -700,7 +700,7 @@ describe("personal agent", () => {
   });
 
   it("keeps quiet empty and a normal answer with the same words apart", async () => {
-    const { agent, kernel } = await openAgent();
+    const { agent, kernel, dataDir } = await openAgent();
     await agent.postMessage("看静默", "quiet-kind");
     const quietId = kernel.starts[0].returned.run_id;
     kernel.runs.get(quietId).status = "completed";
@@ -724,8 +724,9 @@ describe("personal agent", () => {
     await agent.poll();
     assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.id === `b-${messageId}-0`).body, "这一轮没有新的回答");
     assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.id === `b-${messageId}-close`), false);
+    await agent.switchExecutor("inst-b");
     await agent.postMessage("看截断", "cut");
-    const cutId = kernel.starts[3].returned.run_id;
+    const cutId = kernel.starts[kernel.starts.length - 1].returned.run_id;
     kernel.runs.get(cutId).status = "completed";
     kernel.runs.get(cutId).summary = "SAY\n半句\nTASK 别执行\n不要做";
     kernel.runs.get(cutId).result_kind = "truncated";
@@ -733,20 +734,26 @@ describe("personal agent", () => {
     await agent.poll();
     assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("半句")), true);
     assert.equal(agent.snapshot().tasks.some((task) => task.title?.includes("别执行") || task.status_line?.includes("别执行")), false);
-    assert.equal(kernel.starts.length, 4);
+    const started = kernel.starts.length;
     const card = agent.snapshot().cards.find((item) => item.id === `card-${cutId}-continue`);
     assert.equal(card.payload.output, "truncated");
+    assert.equal(agent.snapshot().cards.some((item) => item.id === `card-${cutId}-empty`), false);
     agent.close();
     const restarted = new PersonalAgent({ dataDir, kernel });
     await restarted.start();
     assert.equal(restarted.snapshot().bubbles.some((bubble) => bubble.id === `b-${emptyId}-0`), false);
     assert.equal(restarted.snapshot().tasks.some((task) => task.title?.includes("别执行") || task.status_line?.includes("别执行")), false);
-    assert.equal(kernel.starts.length, 4);
+    assert.equal(kernel.starts.length, started);
     const again = restarted.snapshot().cards.find((item) => item.id === `card-${cutId}-continue`);
     assert.equal(again.status, "open");
+    const cutRun = kernel.runs.get(cutId);
     await restarted.continueTruncated(again.id);
-    assert.equal(kernel.starts.length, 5);
-    assert.match(kernel.starts[4].task, /继续刚才被截断的回答/);
+    await restarted.continueTruncated(again.id);
+    assert.equal(kernel.starts.length, started + 1);
+    assert.equal(kernel.starts[started].chainId, cutRun.chain_id);
+    assert.equal(kernel.starts[started].executorId, cutRun.executor_id);
+    assert.equal(kernel.starts[started].continue, true);
+    assert.match(kernel.starts[started].task, /继续刚才被截断的回答/);
     restarted.close();
   });
 
@@ -808,6 +815,163 @@ describe("personal agent", () => {
     assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body.includes("连续失败")).length, 1);
     assert.equal(kernel.starts.length, 1);
     restarted.close();
+  });
+
+  it("does not execute a truncated background answer and keeps one continue card", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.postMessage("汇总一下", "cut-task");
+    kernel.complete(kernel.starts[0].returned.run_id, "TASK 汇总发票\n读报销\nSAY\n我去汇总");
+    await agent.poll();
+    const taskRun = kernel.starts[1].returned.run_id;
+    kernel.runs.get(taskRun).status = "completed";
+    kernel.runs.get(taskRun).summary = "SAY\n半句\nREMEMBER rule\n不该保存";
+    kernel.runs.get(taskRun).result_kind = "truncated";
+    kernel.runs.get(taskRun).result_reason = "max-tokens";
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("不该保存")), false);
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("半句") && bubble.body.includes("回答已截断")), true);
+    assert.equal(agent.snapshot().tasks.some((task) => (task.status_line ?? "").includes("半句") && (task.status_line ?? "").includes("回答已截断")), true);
+    const rules = existsSync(join(dataDir, "rules.md")) ? readFileSync(join(dataDir, "rules.md"), "utf8") : "";
+    assert.equal(rules.includes("不该保存"), false);
+    const starts = kernel.starts.length;
+    agent.close();
+    const restarted = new PersonalAgent({ dataDir, kernel });
+    await restarted.start();
+    assert.equal(restarted.snapshot().bubbles.some((bubble) => bubble.body.includes("不该保存")), false);
+    assert.equal(kernel.starts.length, starts);
+    restarted.close();
+
+    const empty = await openAgent();
+    await empty.agent.switchExecutor("inst-b");
+    await empty.agent.postMessage("看空截断", "cut-empty");
+    const cutId = empty.kernel.starts[empty.kernel.starts.length - 1].returned.run_id;
+    empty.kernel.runs.get(cutId).status = "completed";
+    empty.kernel.runs.get(cutId).summary = "";
+    empty.kernel.runs.get(cutId).result_kind = "truncated";
+    await empty.agent.poll();
+    assert.equal(empty.agent.snapshot().cards.filter((card) => card.id === `card-${cutId}-continue`).length, 1);
+    assert.equal(empty.agent.snapshot().cards.some((card) => card.id === `card-${cutId}-empty`), false);
+    empty.agent.close();
+    const again = new PersonalAgent({ dataDir: empty.dataDir, kernel: empty.kernel });
+    await again.start();
+    assert.equal(again.snapshot().cards.filter((card) => card.id === `card-${cutId}-continue`).length, 1);
+    assert.equal(again.snapshot().cards.some((card) => card.id === `card-${cutId}-empty`), false);
+    again.close();
+  });
+
+  it("continues the original truncated turn once", async () => {
+    let clock = new Date("2026-12-16T07:00:00.000Z");
+    const priorDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const priorKernel = new FakeKernel();
+    const prior = new PersonalAgent({ dataDir: priorDir, kernel: priorKernel, now: () => clock });
+    await prior.start();
+    await prior.switchExecutor("inst-b");
+    await prior.postMessage("先说一句", "cut-prior");
+    priorKernel.complete(priorKernel.starts[priorKernel.starts.length - 1].returned.run_id, "收到");
+    await prior.poll();
+    await prior.postMessage("看截断", "cut-second");
+    const priorCut = priorKernel.starts[priorKernel.starts.length - 1].returned.run_id;
+    const priorRun = priorKernel.runs.get(priorCut);
+    priorKernel.runs.get(priorCut).status = "completed";
+    priorKernel.runs.get(priorCut).summary = "半句";
+    priorKernel.runs.get(priorCut).result_kind = "truncated";
+    await prior.poll();
+    const priorCard = prior.snapshot().cards.find((item) => item.id === `card-${priorCut}-continue`);
+    const priorBefore = priorKernel.starts.length;
+    await prior.continueTruncated(priorCard.id);
+    assert.equal(priorKernel.starts.length, priorBefore + 1);
+    assert.equal(priorKernel.starts[priorBefore].chainId, priorRun.chain_id);
+    assert.equal(priorKernel.starts[priorBefore].executorId, "inst-b");
+    assert.equal(priorKernel.starts[priorBefore].continue, true);
+    prior.close();
+
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    const agent = new PersonalAgent({ dataDir, kernel, now: () => clock });
+    await agent.start();
+    await agent.switchExecutor("inst-b");
+    await agent.postMessage("看截断", "cut-bind");
+    const cutId = kernel.starts[kernel.starts.length - 1].returned.run_id;
+    const cutRun = kernel.runs.get(cutId);
+    kernel.runs.get(cutId).status = "completed";
+    kernel.runs.get(cutId).summary = "半句";
+    kernel.runs.get(cutId).result_kind = "truncated";
+    await agent.poll();
+    await agent.postMessage("另一句", "later-turn");
+    kernel.complete(kernel.starts[kernel.starts.length - 1].returned.run_id, "收到");
+    await agent.poll();
+    const card = agent.snapshot().cards.find((item) => item.id === `card-${cutId}-continue`);
+    const before = kernel.starts.length;
+    await agent.continueTruncated(card.id);
+    assert.equal(kernel.starts.length, before);
+    assert.equal(agent.snapshot().cards.find((item) => item.id === card.id).status, "open");
+    assert.match(agent.snapshot().cards.find((item) => item.id === card.id).payload.notice, /手动继续/);
+    agent.close();
+
+    const nextDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const nextKernel = new FakeKernel();
+    clock = new Date("2026-12-16T07:00:00.000Z");
+    const next = new PersonalAgent({ dataDir: nextDir, kernel: nextKernel, now: () => clock });
+    await next.start();
+    await next.switchExecutor("inst-b");
+    await next.postMessage("看截断", "cut-day");
+    const dayId = nextKernel.starts[nextKernel.starts.length - 1].returned.run_id;
+    const dayRun = nextKernel.runs.get(dayId);
+    nextKernel.runs.get(dayId).status = "completed";
+    nextKernel.runs.get(dayId).summary = "半句";
+    nextKernel.runs.get(dayId).result_kind = "truncated";
+    await next.poll();
+    clock = new Date("2026-12-17T07:00:00.000Z");
+    await next.postMessage("第二天", "next-day");
+    nextKernel.complete(nextKernel.starts[nextKernel.starts.length - 1].returned.run_id, "收到");
+    await next.poll();
+    await next.switchExecutor("inst-a");
+    const dayCard = next.snapshot().cards.find((item) => item.id === `card-${dayId}-continue`);
+    nextKernel.failNextStart = true;
+    const dayBefore = nextKernel.starts.length;
+    await next.continueTruncated(dayCard.id);
+    assert.equal(next.snapshot().cards.find((item) => item.id === dayCard.id).status, "done");
+    await next.poll();
+    assert.equal(nextKernel.starts.length, dayBefore + 1);
+    assert.equal(nextKernel.starts[dayBefore].chainId, dayRun.chain_id);
+    assert.equal(nextKernel.starts[dayBefore].executorId, "inst-b");
+    assert.equal(nextKernel.starts[dayBefore].continue, true);
+    await next.continueTruncated(dayCard.id);
+    assert.equal(nextKernel.starts.length, dayBefore + 1);
+    next.close();
+  });
+
+  it("resets a failure streak after a later success", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.postMessage("看连续失败", "streak-dest");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.runs.get(runId).status = "completed";
+    kernel.runs.get(runId).summary = "收到";
+    kernel.runs.get(runId).result_kind = "message";
+    await agent.poll();
+    const destination = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "streak-dest").id;
+    const fact = (seq, key, run, disposition, body) => ({
+      seq, key, schedule_id: "daily", run_id: run, destination_id: destination, request_id: destination,
+      app_id: "regenic.agent", body, disposition,
+    });
+    kernel.pushDelivery(fact(1, "daily/fail-1", "run-fail-1", "failed", "failed"));
+    kernel.pushDelivery(fact(2, "daily/ok", "run-ok", "notify", "今日结论"));
+    kernel.pushDelivery(fact(3, "daily/fail-2", "run-fail-2", "failed", "failed"));
+    kernel.deliveryLog.reverse();
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("连续失败：")), false);
+    kernel.pushDelivery(fact(4, "daily/fail-3", "run-fail-3", "failed", "failed"));
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body.includes("连续失败：")).length, 1);
+    kernel.deliveryLog.reverse();
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body.includes("连续失败：")).length, 1);
+    kernel.pushDelivery(fact(5, "daily/quiet", "run-quiet", "quiet", "QUIET"));
+    kernel.pushDelivery(fact(6, "daily/fail-4", "run-fail-4", "failed", "failed"));
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body.includes("连续失败：")).length, 1);
+    assert.match(agent.snapshot().bubbles.find((bubble) => bubble.id === destination).note, /定时任务 失败：failed/);
+    agent.close();
   });
 
   it("reads an executor failure claim without starting another run", async () => {
@@ -7171,7 +7335,7 @@ class FakeKernel {
     const cursor = page.length > 0 ? String(page[page.length - 1].seq) : (after ?? "0");
     return {
       cursor,
-      deliveries: page.map(({ seq: _seq, ...delivery }) => delivery),
+      deliveries: page.map((delivery) => delivery),
     };
   }
 
