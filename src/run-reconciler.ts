@@ -95,6 +95,7 @@ export function allowedActions(input: {
   waitingReason?: string | null;
   startRequest?: string | null;
   commandState?: CommandState | null;
+  commandWaitingReason?: string | null;
 }): AllowedAction[] {
   if (input.role !== "user") return [];
   const state = input.commandState
@@ -110,6 +111,8 @@ export function allowedActions(input: {
   if (state === "reconciling" || input.turnState === "held" || input.waitingReason === "checking") {
     return ["check"];
   }
-  if (state === "rejected") return ["retry"];
+  if (state === "rejected") {
+    return input.commandWaitingReason === "conflict" ? [] : ["retry"];
+  }
   return [];
 }

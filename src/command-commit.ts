@@ -311,7 +311,7 @@ export class CommandCommitter {
     });
   }
 
-  /** A conflicted confirmation is finished. The next step is the new card, not a retry of the stale address. */
+  /** A conflicted retarget did not save config. The next step is the new card, not a retry of the stale address. */
   closeDailyConflict(bubbleId: string, attempt: AttemptRecord): void {
     this.store.transaction(() => {
       const command = this.store.commandByBubble(bubbleId);
@@ -323,10 +323,10 @@ export class CommandCommitter {
           next_check_at: null,
         });
       }
-      if (command && command.state !== "cancelled") {
-        this.store.updateCommand(command.command_id, { state: "accepted", waiting_reason: null });
-      }
       this.store.setTurn(bubbleId, "done");
+      if (command && command.state !== "cancelled") {
+        this.store.updateCommand(command.command_id, { state: "rejected", waiting_reason: "conflict" });
+      }
     });
   }
 

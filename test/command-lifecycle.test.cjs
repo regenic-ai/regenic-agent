@@ -1669,7 +1669,7 @@ describe("command lifecycle", () => {
   });
 
   it("reopens the daily confirmation after a third-party retarget conflict", async () => {
-    const { agent, kernel } = await openAgent();
+    const { agent, kernel, dataDir } = await openAgent();
     let retargets = 0;
     kernel.ensureDailyFlow = async (_flow, options) => {
       if (!options?.create) {
@@ -1709,11 +1709,19 @@ describe("command lifecycle", () => {
     assert.equal(String(openCards[0].payload.prompt).includes("已被其他操作改过"), true);
     assert.equal(String(openCards[0].payload.notice ?? "").includes("重新确认"), false);
     assert.deepEqual(bubble.allowed_actions ?? [], []);
+    await assert.rejects(() => agent.retryQueued(bubble.id), /不能重试/);
     kernel.tryDailyFlow = async () => ({ report_to: null });
     await agent.answer(openCards[0].id, [{ id: "choice", selected: ["改投到这里"] }]);
     await agent.poll();
     assert.equal(retargets, 2);
     agent.close();
+    const { AgentStore } = require("../dist/store");
+    const store = new AgentStore(join(dataDir, "agent.db"));
+    const command = store.commandByBubble(bubble.id);
+    assert.equal(command.state, "rejected");
+    assert.equal(command.waiting_reason, "conflict");
+    assert.equal(store.latestAttempt(command.command_id).state, "rejected");
+    store.close();
   });
 
   it("keeps the first daily confirmation card usable after a second card on the same session", async () => {

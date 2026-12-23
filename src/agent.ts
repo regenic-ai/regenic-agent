@@ -549,6 +549,9 @@ export class PersonalAgent {
       if (!bubble || bubble.role !== "user") throw new AgentError("这条消息已经不在等待中");
       this.store.backfillCommands();
       const command = this.store.commandByBubble(bubble.id);
+      if (command?.waiting_reason === "conflict") {
+        throw new AgentError("这条现在不能重试");
+      }
       if (command && command.state !== "rejected") {
         if (command.state === "queued" || command.state === "submitting" || command.state === "reconciling" || command.state === "accepted") {
           this.markFollowUp();
@@ -676,6 +679,7 @@ export class PersonalAgent {
           waitingReason: bubble.waiting_reason,
           startRequest: bubble.start_request,
           commandState: command?.state,
+          commandWaitingReason: command?.waiting_reason,
         });
         return {
           ...bubble,
@@ -1030,8 +1034,9 @@ export class PersonalAgent {
     await this.commitWork(() => {
       const again = this.store.attempt(attempt.attempt_id) ?? latest;
       if (again.state !== "submitting" && again.state !== "reconciling") return;
-      this.committer.closeDailyConflict(bubbleId, again);
-      if (choice) {
+      this.store.transaction(() => {
+        this.committer.closeDailyConflict(bubbleId, again);
+        if (!choice) return;
         this.commands.clearChoice(choice.choice_id);
         if (choice.card_id) this.store.updateCard(choice.card_id, { status: "expired" });
         const operation = {
@@ -1063,7 +1068,7 @@ export class PersonalAgent {
           }),
           enabled: currentEnabled,
         });
-      }
+      });
     });
   }
 
