@@ -3,6 +3,7 @@ import { dailyChoiceOptions, type DailyChoice } from "./daily-choice";
 import type { DailyAttemptPayload } from "./command-dispatcher";
 import { CommandCommitter } from "./command-commit";
 import { CommandService } from "./command-service";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
@@ -92,10 +93,13 @@ export class PersonalAgent {
   private gateSeq = 0;
   private currentGate = 0;
   private readonly liveGates = new Set<number>();
+  private readonly gateContext = new AsyncLocalStorage<number>();
   private readonly runtime = new ExecutionRuntime();
   private readonly commands: CommandService;
   private readonly committer: CommandCommitter;
   private scheduled: Promise<void> | null = null;
+  private dispatching: Promise<void> | null = null;
+  private observeBlocked = 0;
   private followUp = false;
   private followSeq = 0;
   private waitedFollow = 0;
@@ -156,6 +160,7 @@ export class PersonalAgent {
       commitDaily: (bubbleId, operation, result, attempt) => this.loop.commitDaily(bubbleId, operation, result, attempt),
       commitDailyTry: (bubbleId, payload, result, attempt) => this.loop.commitDailyTry(bubbleId, payload, result, attempt),
       holdDaily: (bubbleId, attempt, error) => this.loop.holdDaily(bubbleId, attempt, error),
+      conflictDaily: (bubbleId, attempt) => this.conflictDaily(bubbleId, attempt),
       dailyOperationFor: (bubbleId) => this.commands.dailyOperationFromBubble(bubbleId),
     });
     const agent = this;
@@ -169,11 +174,14 @@ export class PersonalAgent {
       observe: (run) => this.observe(run),
       consumeDailyChoice: (bubble) => this.consumeDailyChoice(bubble),
       dailyOperationFor: (daily, bubbleId, executorId) => this.commands.dailyOperationFor(daily, bubbleId, executorId),
+      dailyOperationFromBubble: (bubbleId) => this.commands.dailyOperationFromBubble(bubbleId),
       finishDailyOperation: (operation, result) => this.finishDailyOperation(operation, result as never),
       finishDailyChoice: (bubbleId, operation, result) => this.finishDailyChoice(bubbleId, operation, result),
+      conflictDaily: (bubbleId, attempt) => this.conflictDaily(bubbleId, attempt),
       finishDailyTry: (bubbleId, payload, result) => this.finishDailyTry(bubbleId, payload, result),
       queueDailyTry: (bubbleId, operation, flowId) => this.queueDailyTry(bubbleId, operation, flowId),
       releaseWait: (work) => this.step(work),
+      detach: (work) => this.gateContext.exit(work),
       waitForFollowUp: () => this.waitForFollowUp(),
       frontStart: (bubble) => this.frontStart(bubble),
       continueStillBound: (bubble, request) => this.continueStillBound(bubble, request),
@@ -290,7 +298,8 @@ export class PersonalAgent {
 
   async poll(): Promise<void> {
     this.kick();
-    if (this.scheduled) await this.scheduled;
+    if (this.dispatching) await this.dispatching;
+    if (this.scheduled && this.observeBlocked === 0) await this.scheduled;
   }
 
   async answer(cardId: string, answers: QuestionAnswer[]): Promise<void> {
@@ -436,7 +445,7 @@ export class PersonalAgent {
           waiting_reason: null,
         });
         if (command) {
-          this.store.updateCommand(command.command_id, {
+          this.committer.freezeQueued(command.command_id, {
             executor_id: executorId,
             chain_id: chainId,
             waiting_reason: null,
@@ -682,8 +691,7 @@ export class PersonalAgent {
     }
     this.store.backfillCommands();
     this.store.backfillAttempts();
-    this.store.recoverClaimedCommands();
-    this.store.recoverClaimedAttempts();
+    this.recoverIdleClaims();
     this.store.reopenAcceptedStartsWithoutRun();
     const pendingReceipts = new Set(
       this.store.attempts()
@@ -829,16 +837,17 @@ export class PersonalAgent {
     }
   }
 
-  private async finishDailyOperation(
+  private finishDailyOperation(
     operation: DailyOperation,
     result: DailyFlowResult | void,
-  ): Promise<string> {
+  ): string {
     const zone = operation.flow.config.trigger.timezone;
     if (result && result.outcome === "period") {
       this.saveDailyChoice(operation, {
         similarId: result.id,
         kind: "period",
         schedule: result.schedule,
+        originalReportTo: result.report_to,
       });
       return `已有${result.schedule}（${zone}）的调研，这和每天 ${operation.time} 不是同一周期，没有改成每天。回复「保留原任务」或「另建一条」。`;
     }
@@ -847,6 +856,7 @@ export class PersonalAgent {
         similarId: result.id,
         kind: "similar",
         schedule: result.schedule ?? `每天 ${operation.time}`,
+        originalReportTo: result.report_to,
       });
       return `已有${result.schedule ?? `每天 ${operation.time}`}（${zone}）的调研，报告仍发回原来的会话。回复「保留原任务」「改投到这里」或「另建一条」。`;
     }
@@ -856,7 +866,7 @@ export class PersonalAgent {
       ...(result && result.outcome === "confirmed" && result.id ? { flowId: result.id } : {}),
     };
     this.store.setMeta(dailyOperationKey(operation), JSON.stringify(confirmed));
-    this.clearDailyChoice(operation.chainId ?? this.store.bubble(operation.id)?.target_chain_id ?? null);
+    this.clearDailyChoices(operation.chainId ?? this.store.bubble(operation.id)?.target_chain_id ?? null);
     if (confirmed.flowId) this.rememberDailyTitle(confirmed.flowId, operation);
     const schedule = result && result.outcome === "confirmed" && result.schedule
       ? result.schedule
@@ -864,15 +874,44 @@ export class PersonalAgent {
     return `已设置${schedule}（${zone}）调研，配置已保存。可在自动化中管理。`;
   }
 
-  private rememberDaily(operation: DailyOperation, flowId?: string): void {
+  private rememberDaily(operation: DailyOperation, flowId?: string, bubbleId?: string): void {
     const savedId = flowId ?? operation.flowId;
     this.store.setMeta(dailyOperationKey(operation), JSON.stringify({
       ...operation,
       status: "confirmed",
       ...(savedId ? { flowId: savedId } : {}),
     }));
-    this.clearDailyChoice(operation.chainId ?? this.store.bubble(operation.id)?.target_chain_id ?? null);
+    this.clearDailyChoice(this.choiceForConfirmation(bubbleId ?? operation.id));
     this.rememberDailyTitle(savedId, operation);
+  }
+
+  private choiceForConfirmation(bubbleId: string): DailyChoice | null {
+    const command = this.store.commandByBubble(bubbleId);
+    const attempt = command ? this.store.latestAttempt(command.command_id) : null;
+    if (attempt?.payload) {
+      try {
+        const payload = JSON.parse(attempt.payload) as { choiceId?: string };
+        if (payload.choiceId) return this.commands.choiceForCard(payload.choiceId, command?.chain_id);
+      } catch {
+        // Fall through to the confirmation bubble.
+      }
+    }
+    const bubble = this.store.bubble(bubbleId);
+    return bubble ? this.commands.choiceForBubble(bubble) : null;
+  }
+
+  private conflictDaily(bubbleId: string, attempt: AttemptRecord): void {
+    const command = this.store.commandByBubble(bubbleId);
+    if (!command || command.state === "cancelled") return;
+    const latest = this.store.attempt(attempt.attempt_id) ?? attempt;
+    if (latest.state !== "submitting" && latest.state !== "reconciling") return;
+    this.committer.rejectDaily(bubbleId, latest);
+    const choice = this.choiceForConfirmation(bubbleId);
+    if (choice?.card_id) {
+      this.store.updateCard(choice.card_id, { status: "open" });
+      this.saveQuestion(choice.card_id, { notice: "原来的定时任务已被其他操作改过，请重新确认。" });
+    }
+    this.system("text", "原来的定时任务已被其他操作改过，没有改投。请重新确认。", null, "daily-conflict-" + attempt.attempt_id);
   }
 
   private rememberDailyTitle(flowId: string | undefined, operation: DailyOperation): void {
@@ -883,7 +922,7 @@ export class PersonalAgent {
 
   private saveDailyChoice(
     operation: DailyOperation,
-    input: { similarId: string; kind: "similar" | "period"; schedule?: string },
+    input: { similarId: string; kind: "similar" | "period"; schedule?: string; originalReportTo?: DailyOperation["flow"]["config"]["report_to"] },
   ): void {
     const origin = this.store.bubble(operation.id);
     const command = this.store.commandByBubble(operation.id);
@@ -901,6 +940,7 @@ export class PersonalAgent {
       kind: input.kind,
       ...(input.schedule ? { schedule: input.schedule } : {}),
       flow: operation.flow,
+      ...(input.originalReportTo ? { original_report_to: input.originalReportTo } : {}),
     };
     const prompt = input.kind === "period"
       ? `已有${input.schedule}的调研，这和每天 ${operation.time} 不是同一周期。`
@@ -936,9 +976,18 @@ export class PersonalAgent {
     this.commands.saveChoice(choice);
   }
 
-  private clearDailyChoice(chainId: string | null): void {
-    const choice = this.commands.clearChoice(chainId);
-    if (choice?.card_id) {
+  private clearDailyChoice(choice: DailyChoice | null): void {
+    if (!choice) return;
+    this.commands.clearChoice(choice.choice_id);
+    if (choice.card_id) {
+      const card = this.store.card(choice.card_id);
+      if (card && card.status === "open") this.store.updateCard(card.id, { status: "done" });
+    }
+  }
+
+  private clearDailyChoices(chainId: string | null): void {
+    for (const choice of this.commands.clearChainChoices(chainId)) {
+      if (!choice.card_id) continue;
       const card = this.store.card(choice.card_id);
       if (card && card.status === "open") this.store.updateCard(card.id, { status: "done" });
     }
@@ -959,13 +1008,17 @@ export class PersonalAgent {
     }
     this.store.updateCard(card.id, { status: "done" });
     const clientId = `daily-choice-${card.id}`;
-    if (!this.store.bubbleByClient(clientId)) {
+    const existing = this.store.bubbleByClient(clientId);
+    if (!existing) {
       const bubble = this.userBubble(selected, clientId, this.nextUserSeq());
       bubble.target_executor_id = choice.executor_id;
       bubble.target_chain_id = choice.chain_id;
       this.insertUserTurn(bubble);
+    } else {
+      this.committer.requeueDaily(existing.id, selected);
     }
     this.markFollowUp();
+    this.kick();
   }
 
   /** A similar task is a question, not a receipt. Only the bound choice can change it. */
@@ -981,9 +1034,9 @@ export class PersonalAgent {
       const reply = phrase === "保留原任务"
         ? "原来的定时调研保持不变，报告仍发回原来的会话。"
         : `这个任务是${choice.schedule ?? "另一个周期"}，和每天 ${choice.time} 不是同一周期，没有改投。`;
-      if (phrase === "保留原任务") this.clearDailyChoice(choice.chain_id);
+      if (phrase === "保留原任务") this.clearDailyChoice(choice);
       this.store.transaction(() => {
-        this.store.setTurn(bubble.id, "done");
+        this.committer.finishTurn(bubble.id);
         this.acceptLocalCommand(bubble.id);
         this.system("text", reply, null, "daily-choice-" + bubble.id);
       });
@@ -998,13 +1051,15 @@ export class PersonalAgent {
       flow,
       create: phrase === "另建一条",
       similarId: choice.similar_id,
+      originalReportTo: choice.original_report_to,
+      choiceId: choice.choice_id,
     });
     if (!attempt) return true;
     this.loop.launchDaily(bubble.id, { ...operation, flow, executorId: choice.executor_id, chainId: choice.chain_id }, attempt);
     return true;
   }
 
-  private async finishDailyChoice(bubbleId: string, operation: DailyOperation, result: unknown): Promise<string> {
+  private finishDailyChoice(bubbleId: string, operation: DailyOperation, result: unknown): string {
     const bubble = this.store.bubble(bubbleId);
     const phrase = bubble?.body.trim();
     const saved = result as { outcome?: string; id?: string; schedule?: string } | undefined;
@@ -1015,7 +1070,7 @@ export class PersonalAgent {
         ...operation,
         status: "confirmed",
         flowId: saved.id,
-      }, saved.id);
+      }, saved.id, bubbleId);
       return `配置已保存。已另建${schedule}（${operation.flow.config.trigger.timezone}）调研。`;
     }
     const command = this.store.commandByBubble(bubbleId);
@@ -1028,7 +1083,7 @@ export class PersonalAgent {
       ...operation,
       status: "confirmed",
       flowId,
-    }, flowId);
+    }, flowId, bubbleId);
     return `配置已保存。${schedule} 的任务已改投到这里。`;
   }
 
@@ -1128,7 +1183,7 @@ export class PersonalAgent {
       });
       const command = this.store.commandByBubble(bubble.id);
       if (command && command.state === "queued") {
-        this.store.updateCommand(command.command_id, {
+        this.committer.freezeQueued(command.command_id, {
           payload,
           executor_id: executor.id,
           chain_id: turn.chainId,
@@ -1489,7 +1544,7 @@ export class PersonalAgent {
     const payload = JSON.parse(card.payload) as { requested?: unknown };
     if (payload.requested !== "released" && payload.requested !== "left") return false;
     this.store.updateRun(runId, { status, output_state: payload.requested });
-    if (run.bubble_id) this.store.setTurn(run.bubble_id, "done");
+    if (run.bubble_id) this.committer.finishTurn(run.bubble_id);
     this.showUnresolved({ ...run, status, output_state: payload.requested });
     return true;
   }
@@ -1624,8 +1679,7 @@ export class PersonalAgent {
           this.store.backfillCommands();
           const command = this.store.commandByBubble(existing.id);
           if (command) {
-            this.store.updateCommand(command.command_id, {
-              state: "queued",
+            this.committer.reopenContinue(command.command_id, {
               payload: serializeStartRequest(request),
               executor_id: request.executorId,
               chain_id: request.chainId,
@@ -2433,7 +2487,7 @@ export class PersonalAgent {
   }
 
   private finishRun(run: RunRecord): void {
-    if (run.bubble_id) this.store.setTurn(run.bubble_id, "done");
+    if (run.bubble_id) this.committer.finishTurn(run.bubble_id);
     if (!run.task_id) return;
     const task = this.store.tasks().find((item) => item.id === run.task_id);
     if (!task || (task.status !== "running" && task.status !== "stopping")) return;
@@ -2778,10 +2832,7 @@ export class PersonalAgent {
   }
 
   private acceptLocalCommand(bubbleId: string): void {
-    const command = this.store.commandByBubble(bubbleId);
-    if (command && command.state !== "cancelled") {
-      this.store.updateCommand(command.command_id, { state: "accepted", waiting_reason: null });
-    }
+    this.committer.acceptLocal(bubbleId);
   }
 
   private insertUserTurn(bubble: BubbleRecord, operation: CommandRecord["operation"] = "start"): void {
@@ -2848,6 +2899,7 @@ export class PersonalAgent {
   }
 
   private kick(): void {
+    if (this.observeBlocked > 0) this.kickDispatch();
     if (this.scheduled) return;
     this.scheduled = this.enqueue(async () => {
       try {
@@ -2861,6 +2913,19 @@ export class PersonalAgent {
       }
     }).catch((error: unknown) => {
       console.error("agent poll failed", error);
+    });
+  }
+
+  private kickDispatch(): void {
+    if (this.dispatching) return;
+    const seq = this.followSeq;
+    this.dispatching = this.enqueue(async () => {
+      await this.pump();
+    }).catch((error: unknown) => {
+      console.error("agent dispatch failed", error);
+    }).finally(() => {
+      this.dispatching = null;
+      if (this.observeBlocked > 0 && this.followSeq !== seq) this.kickDispatch();
     });
   }
 
@@ -2882,13 +2947,33 @@ export class PersonalAgent {
     }));
   }
 
+  private recoverIdleClaims(): void {
+    this.store.recoverClaimedCommands((command) => {
+      const attempt = this.store.unresolvedAttempt(command.command_id);
+      return !attempt || !this.attemptInFlight(attempt.attempt_id);
+    });
+    this.store.recoverClaimedAttempts((attempt) => !this.attemptInFlight(attempt.attempt_id));
+  }
+
+  private attemptInFlight(attemptId: string): boolean {
+    return this.runtime.busy(`start:${attemptId}`)
+      || this.runtime.busy(`steer:${attemptId}`)
+      || this.runtime.busy(`daily:${attemptId}`)
+      || this.runtime.busy(`daily-try:${attemptId}`)
+      || this.runtime.busy(`getInput:${attemptId}`);
+  }
+
   private io<T>(
     key: string,
     work: () => Promise<T>,
     lane: RuntimeLane = "read",
     executorId?: string,
   ): Promise<T> {
-    return this.step(() => this.runtime.invoke(key, () => work(), lane, executorId));
+    const observe = lane === "read" && key !== "listExecutors";
+    if (observe) this.observeBlocked += 1;
+    return this.step(() => this.runtime.invoke(key, () => work(), lane, executorId)).finally(() => {
+      if (observe) this.observeBlocked -= 1;
+    });
   }
 
   private commitWork(work: () => void | Promise<void>): Promise<void> {
@@ -2907,7 +2992,7 @@ export class PersonalAgent {
     this.liveGates.add(owner);
     this.releaseCurrent = release;
     try {
-      return await work();
+      return await this.gateContext.run(owner, work);
     } finally {
       const unlock = this.releaseCurrent ?? release;
       this.releaseCurrent = null;
@@ -2921,7 +3006,7 @@ export class PersonalAgent {
   private async step<T>(work: () => Promise<T>): Promise<T> {
     const owner = this.currentGate;
     const unlock = this.releaseCurrent;
-    if (!unlock) return work();
+    if (!unlock || this.gateContext.getStore() !== owner) return work();
     this.releaseCurrent = null;
     unlock();
     try {
@@ -2932,6 +3017,7 @@ export class PersonalAgent {
         let release!: () => void;
         this.gate = new Promise((resolve) => { release = resolve; });
         await previous;
+        this.currentGate = owner;
         this.releaseCurrent = release;
       }
     }

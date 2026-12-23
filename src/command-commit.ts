@@ -108,7 +108,7 @@ export class CommandCommitter {
     });
   }
 
-  acceptDaily(bubbleId: string, attempt: AttemptRecord, keepOpen: boolean): boolean {
+  acceptDaily(bubbleId: string, attempt: AttemptRecord, keepOpen: boolean, flowId?: string): boolean {
     let accepted = false;
     this.store.transaction(() => {
       const current = this.store.commandByBubble(bubbleId);
@@ -121,7 +121,15 @@ export class CommandCommitter {
         next_check_at: null,
       });
       if (!committed) return;
-      this.store.updateCommand(current.command_id, { state: "accepted", waiting_reason: null });
+      let payload = current.payload;
+      if (flowId) {
+        try {
+          payload = JSON.stringify({ ...(current.payload ? JSON.parse(current.payload) as Record<string, unknown> : {}), flowId });
+        } catch {
+          payload = JSON.stringify({ flowId });
+        }
+      }
+      this.store.updateCommand(current.command_id, { state: "accepted", waiting_reason: null, payload });
       if (keepOpen) {
         this.store.updateBubble(bubbleId, { turn_state: "reconciling", note: "配置已保存", waiting_reason: "reconciling" });
       } else {
@@ -258,6 +266,62 @@ export class CommandCommitter {
         });
       }
       this.store.updateCommand(command.command_id, { state: "reconciling", waiting_reason: "reconciling" });
+    });
+  }
+
+  finishTurn(bubbleId: string): void {
+    this.store.setTurn(bubbleId, "done");
+  }
+
+  acceptLocal(bubbleId: string): void {
+    const command = this.store.commandByBubble(bubbleId);
+    if (command && command.state !== "cancelled") {
+      this.store.updateCommand(command.command_id, { state: "accepted", waiting_reason: null });
+    }
+  }
+
+  freezeQueued(commandId: string, patch: { payload?: string | null; executor_id?: string | null; chain_id?: string | null; waiting_reason?: string | null }): void {
+    this.store.updateCommand(commandId, patch);
+  }
+
+  reopenContinue(commandId: string, patch: { payload: string; executor_id: string; chain_id: string }): void {
+    this.store.updateCommand(commandId, {
+      state: "queued",
+      payload: patch.payload,
+      executor_id: patch.executor_id,
+      chain_id: patch.chain_id,
+    });
+  }
+
+  rejectDaily(bubbleId: string, attempt: AttemptRecord): void {
+    this.store.transaction(() => {
+      const command = this.store.commandByBubble(bubbleId);
+      const current = this.store.attempt(attempt.attempt_id) ?? attempt;
+      if (current.state === "submitting" || current.state === "reconciling") {
+        this.store.commitAttempt(current.attempt_id, current.version, {
+          state: "rejected",
+          waiting_reason: null,
+          next_check_at: null,
+        });
+      }
+      if (command && command.state !== "cancelled") {
+        this.store.updateCommand(command.command_id, { state: "rejected", waiting_reason: null });
+      }
+      this.store.setTurn(bubbleId, "done");
+    });
+  }
+
+  requeueDaily(bubbleId: string, phrase: string): void {
+    this.store.transaction(() => {
+      const command = this.store.commandByBubble(bubbleId);
+      if (!command || command.state !== "rejected") return;
+      this.store.updateBubble(bubbleId, {
+        body: phrase,
+        turn_state: "pending",
+        note: null,
+        waiting_reason: null,
+      });
+      this.store.updateCommand(command.command_id, { state: "queued", waiting_reason: null });
     });
   }
 

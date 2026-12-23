@@ -1,7 +1,9 @@
 import { dailyFlow, dailyOperationKey, dailyRequest, type DailyOperation } from "./daily";
 import {
   dailyChoiceCardKey,
+  dailyChoiceChainKey,
   dailyChoiceKey,
+  dailyChoiceLegacyKey,
   parseDailyChoice,
   type DailyChoice,
 } from "./daily-choice";
@@ -54,51 +56,111 @@ export class CommandService {
     const attempt = command ? this.store.latestAttempt(command.command_id) : null;
     if (!attempt?.payload) return null;
     try {
-      const payload = JSON.parse(attempt.payload) as { time?: string; topic?: string; executorId?: string; flow?: DailyOperation["flow"] };
+      const payload = JSON.parse(attempt.payload) as { time?: string; topic?: string; executorId?: string; flow?: DailyOperation["flow"]; flowId?: string };
       if (!payload.time || !payload.topic || !payload.executorId || !payload.flow) return null;
+      const chainId = bubble.target_chain_id ?? command?.chain_id ?? null;
+      const saved = this.savedDaily(payload.time, payload.topic, chainId);
       return {
         id: bubble.id,
         time: payload.time,
         topic: payload.topic,
         executorId: payload.executorId,
+        chainId,
         flow: payload.flow,
-        status: "pending",
+        status: saved?.status ?? "pending",
+        ...(saved?.flowId || payload.flowId ? { flowId: saved?.flowId ?? payload.flowId } : {}),
       };
     } catch {
       return null;
     }
   }
 
+  savedDaily(time: string, topic: string, chainId: string | null): DailyOperation | null {
+    const raw = this.store.meta(dailyOperationKey({ time, topic, chainId })) ?? this.store.meta(dailyOperationKey({ time, topic }));
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as DailyOperation;
+    } catch {
+      return null;
+    }
+  }
+
   saveChoice(choice: DailyChoice): void {
-    this.store.setMeta(dailyChoiceKey(choice.chain_id), JSON.stringify(choice));
-    this.store.setMeta(dailyChoiceCardKey(choice.choice_id), choice.chain_id);
+    this.store.setMeta(dailyChoiceKey(choice.choice_id), JSON.stringify(choice));
+    this.store.setMeta(dailyChoiceCardKey(choice.choice_id), choice.choice_id);
+    const ids = this.choiceIds(choice.chain_id).filter((id) => id !== choice.choice_id);
+    ids.push(choice.choice_id);
+    this.store.setMeta(dailyChoiceChainKey(choice.chain_id), JSON.stringify(ids));
     this.store.setMeta("daily-choice", "");
   }
 
-  clearChoice(chainId: string | null): DailyChoice | null {
-    if (!chainId) return null;
-    const choice = parseDailyChoice(this.store.meta(dailyChoiceKey(chainId)));
-    this.store.setMeta(dailyChoiceKey(chainId), "");
+  clearChoice(choiceId: string | null): DailyChoice | null {
+    if (!choiceId) return null;
+    const choice = parseDailyChoice(this.store.meta(dailyChoiceKey(choiceId)))
+      ?? this.legacyChoice(choiceId);
+    if (!choice) return null;
+    this.store.setMeta(dailyChoiceKey(choice.choice_id), "");
+    this.store.setMeta(dailyChoiceLegacyKey(choice.chain_id), "");
+    const ids = this.choiceIds(choice.chain_id).filter((id) => id !== choice.choice_id);
+    this.store.setMeta(dailyChoiceChainKey(choice.chain_id), ids.length ? JSON.stringify(ids) : "");
     return choice;
   }
 
+  clearChainChoices(chainId: string | null): DailyChoice[] {
+    if (!chainId) return [];
+    const cleared: DailyChoice[] = [];
+    for (const id of this.choiceIds(chainId)) {
+      const choice = this.clearChoice(id);
+      if (choice) cleared.push(choice);
+    }
+    const legacy = parseDailyChoice(this.store.meta(dailyChoiceLegacyKey(chainId)));
+    if (legacy) {
+      this.store.setMeta(dailyChoiceLegacyKey(chainId), "");
+      cleared.push(legacy);
+    }
+    this.store.setMeta(dailyChoiceChainKey(chainId), "");
+    return cleared;
+  }
+
   choiceForBubble(bubble: BubbleRecord): DailyChoice | null {
+    const clientId = bubble.client_id ?? "";
+    if (clientId.startsWith("daily-choice-")) {
+      const card = this.store.card(clientId.slice("daily-choice-".length));
+      if (!card) return null;
+      try {
+        const payload = JSON.parse(card.payload) as { choice_id?: string; chain_id?: string };
+        return this.choiceForCard(payload.choice_id, payload.chain_id);
+      } catch {
+        return null;
+      }
+    }
     const chainId = bubble.target_chain_id ?? this.store.commandByBubble(bubble.id)?.chain_id ?? null;
     if (chainId) {
-      const current = parseDailyChoice(this.store.meta(dailyChoiceKey(chainId)));
+      const current = this.latestChoice(chainId);
       if (current) return current;
     }
     const executorId = bubble.target_executor_id ?? this.store.commandByBubble(bubble.id)?.executor_id ?? null;
     if (!executorId) return null;
-    const pending = this.store.metaWithPrefix("daily-choice:")
+    const pending = this.store.metaWithPrefix("daily-choice-id:")
       .map((row) => parseDailyChoice(row.value))
       .filter((choice): choice is DailyChoice => Boolean(choice && choice.executor_id === executorId));
     return pending.at(-1) ?? null;
   }
 
   choiceForCard(choiceId: string | null | undefined, chainId: string | null | undefined): DailyChoice | null {
-    const boundChain = (choiceId ? this.store.meta(dailyChoiceCardKey(choiceId)) : null) ?? chainId ?? null;
-    return boundChain ? parseDailyChoice(this.store.meta(dailyChoiceKey(boundChain))) : null;
+    if (choiceId) {
+      const current = parseDailyChoice(this.store.meta(dailyChoiceKey(choiceId)));
+      if (current) return current;
+    }
+    const boundChoice = choiceId ? this.store.meta(dailyChoiceCardKey(choiceId)) : null;
+    if (boundChoice && boundChoice !== choiceId) {
+      const current = parseDailyChoice(this.store.meta(dailyChoiceKey(boundChoice)));
+      if (current) return current;
+    }
+    if (!chainId) return null;
+    const legacy = parseDailyChoice(this.store.meta(dailyChoiceLegacyKey(chainId)));
+    if (legacy && (!choiceId || legacy.choice_id === choiceId)) return legacy;
+    return choiceId ? null : this.latestChoice(chainId);
   }
 
   dailyCommandId(flowId: string, bubbleId: string): string {
@@ -106,7 +168,7 @@ export class CommandService {
   }
 
   queueDailyTry(bubbleId: string, operation: DailyOperation, flowId: string, commandId = this.dailyCommandId(flowId, bubbleId)): void {
-    if (this.store.commandByRequest(commandId)) return;
+    if (this.store.commandByRequest(commandId) || this.store.commandByBubble(`try:${bubbleId}`)) return;
     const bubble = this.store.bubble(bubbleId);
     const payload: DailyAttemptPayload = {
       kind: "try",
@@ -136,5 +198,33 @@ export class CommandService {
       seq: bubble?.seq ?? null,
       created_at: this.stamp(),
     });
+  }
+
+  private latestChoice(chainId: string): DailyChoice | null {
+    const ids = this.choiceIds(chainId);
+    for (let index = ids.length - 1; index >= 0; index -= 1) {
+      const choice = parseDailyChoice(this.store.meta(dailyChoiceKey(ids[index]!)));
+      if (choice) return choice;
+    }
+    return parseDailyChoice(this.store.meta(dailyChoiceLegacyKey(chainId)));
+  }
+
+  private choiceIds(chainId: string): string[] {
+    const raw = this.store.meta(dailyChoiceChainKey(chainId));
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string" && item.length > 0) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private legacyChoice(choiceId: string): DailyChoice | null {
+    for (const row of this.store.metaWithPrefix("daily-choice:")) {
+      const choice = parseDailyChoice(row.value);
+      if (choice?.choice_id === choiceId) return choice;
+    }
+    return null;
   }
 }

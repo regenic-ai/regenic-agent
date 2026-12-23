@@ -32,9 +32,18 @@ describe("architecture boundaries", () => {
   it("does not keep a process-wide daily confirmation slot", () => {
     const agent = source("agent.ts");
     const commands = source("command-service.ts");
+    const choices = source("daily-choice.ts");
     assert.equal(agent.includes('meta("daily-choice")'), false);
     assert.equal(commands.includes("dailyChoiceKey"), true);
+    assert.equal(choices.includes("daily-choice-id:${choiceId}"), true);
     assert.equal(agent.includes("CommandService"), true);
+  });
+
+  it("keeps a claimed try-run operation immutable", () => {
+    const dispatcher = source("command-dispatcher.ts");
+    const claim = dispatcher.slice(dispatcher.indexOf("export function claimDaily"), dispatcher.indexOf("export function claimSteer"));
+    assert.equal(claim.includes('operation: "daily"'), false);
+    assert.equal(claim.includes("daily-try"), true);
   });
 
   it("lets the scheduler resume dispatch while launched work is still running", () => {
@@ -48,6 +57,8 @@ describe("architecture boundaries", () => {
     for (const name of ["agent.ts", "conversation-loop.ts", "receipt-reconciler.ts", "command-dispatcher.ts"]) {
       assert.equal(source(name).includes("commitAttempt("), false, name);
     }
+    assert.equal(source("agent.ts").includes("setTurn("), false);
+    assert.equal(source("agent.ts").includes("updateCommand("), false);
     assert.equal(source("command-commit.ts").includes("commitAttempt("), true);
   });
 

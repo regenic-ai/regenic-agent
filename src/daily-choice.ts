@@ -12,10 +12,19 @@ export interface DailyChoice {
   kind: "similar" | "period";
   schedule?: string;
   flow: DailyOperation["flow"];
+  original_report_to?: DailyOperation["flow"]["config"]["report_to"];
   card_id?: string;
 }
 
-export function dailyChoiceKey(chainId: string): string {
+export function dailyChoiceKey(choiceId: string): string {
+  return `daily-choice-id:${choiceId}`;
+}
+
+export function dailyChoiceChainKey(chainId: string): string {
+  return `daily-choice-chain:${chainId}`;
+}
+
+export function dailyChoiceLegacyKey(chainId: string): string {
   return `daily-choice:${chainId}`;
 }
 
@@ -43,6 +52,7 @@ export function parseDailyChoice(raw: string | null): DailyChoice | null {
       kind: parsed.kind === "period" ? "period" : "similar",
       ...(parsed.schedule ? { schedule: parsed.schedule } : {}),
       flow: parsed.flow,
+      ...(parsed.original_report_to ? { original_report_to: parsed.original_report_to } : {}),
       ...(parsed.card_id ? { card_id: parsed.card_id } : {}),
     };
   } catch {

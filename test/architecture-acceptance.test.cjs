@@ -9,24 +9,26 @@ const { createHttpKernel } = require("../dist/kernel");
 const { ExecutionRuntime } = require("../dist/execution-runtime");
 
 describe("architecture acceptance", () => {
-  it("starts 100 independent sessions without one session blocking the others", async () => {
-    const sessions = [];
+  it("starts 100 sessions on one assistant without one session blocking the others", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-fair-"));
+    const kernel = new FakeKernel();
+    kernel.extraExecutors = Array.from({ length: 98 }, (_, index) => `inst-${index + 2}`);
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await agent.start();
     for (let i = 0; i < 100; i += 1) {
-      const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-fair-"));
-      const kernel = new FakeKernel();
-      const agent = new PersonalAgent({
-        dataDir,
-        kernel,
-        now: () => new Date("2026-12-16T07:00:00.000Z"),
-      });
-      sessions.push({ agent, kernel, dataDir });
+      const executorId = i === 0 ? "inst-a" : i === 1 ? "inst-b" : `inst-${i}`;
+      await agent.switchExecutor(executorId);
+      await agent.postMessage(`会话 ${i}`, `fair-${i}`);
     }
-    await Promise.all(sessions.map(({ agent }, index) => agent.start().then(() => agent.postMessage(`会话 ${index}`, `fair-${index}`))));
-    for (const [index, session] of sessions.entries()) {
-      assert.equal(session.kernel.starts.length, 1, `session ${index}`);
-      assert.equal(session.agent.snapshot().bubbles.some((bubble) => bubble.client_id === `fair-${index}` && bubble.turn_state === "running"), true);
-      session.agent.close();
+    assert.equal(kernel.starts.length, 100);
+    for (let i = 0; i < 100; i += 1) {
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.client_id === `fair-${i}` && bubble.turn_state === "running"), true, `session ${i}`);
     }
+    agent.close();
   });
 
   it("recovers the original start after a crash between claim and receipt", async () => {
@@ -185,11 +187,16 @@ class FakeKernel {
     this.starts = [];
     this.runs = new Map();
     this.sequence = 0;
+    this.extraExecutors = [];
   }
 
   async listExecutors() {
     return [
       { id: "inst-a", label: "DSH", interactive: true, steer: false, continue: false, cancel: false, prompts: true },
+      { id: "inst-b", label: "Cursor", interactive: true, steer: true, continue: true, cancel: true, prompts: true },
+      ...this.extraExecutors.map((id) => (
+        { id, label: id, interactive: true, steer: true, continue: true, cancel: true, prompts: true }
+      )),
     ];
   }
 

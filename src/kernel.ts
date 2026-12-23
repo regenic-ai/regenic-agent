@@ -27,7 +27,7 @@ import type {
   ThreadActivityPage,
   ThreadSourceMessage,
 } from "./kernel-port";
-import { KernelRequestError, threadIdOf } from "./kernel-port";
+import { isDailyAddressConflict, KernelRequestError, threadIdOf } from "./kernel-port";
 export * from "./kernel-port";
 
 const APP_ID = "regenic.agent";
@@ -282,32 +282,53 @@ export function createHttpKernel(options: {
         throw new Error("定时任务已变化，请检查自动化设置");
       }
       const similar = choice?.create ? undefined : existing.find(row => similarDailyTask(row, flow));
-      if (similar) return { outcome: "similar", id: flowRowId(similar), schedule: scheduleOf(similar) };
+      if (similar) return { outcome: "similar", id: flowRowId(similar), schedule: scheduleOf(similar), report_to: reportAddressOf(similar) };
       const period = choice?.create ? undefined : existing.find(row => differentDailyPeriod(row, flow));
-      if (period) return { outcome: "period", id: flowRowId(period), schedule: scheduleOf(period) };
+      if (period) return { outcome: "period", id: flowRowId(period), schedule: scheduleOf(period), report_to: reportAddressOf(period) };
       const saved = await call(request, origin, options.personalKey, "POST", "/v1/me/flows", flow);
       if (!sameDailyReceipt(saved, flow)) throw new Error("核心未确认报告投递地址，请检查自动化设置");
       return { outcome: "confirmed", id: flowRowId(saved), schedule: scheduleOf(saved) };
     },
-    retargetDailyFlow: async (id, flow) => {
+    retargetDailyFlow: async (id, flow, original) => {
       if (!id) throw new Error("原来的定时任务没有编号，没有改投");
-      const existing = await call(request, origin, options.personalKey, "GET", "/v1/me/flows");
-      if (!Array.isArray(existing)) throw new Error("无法读取自动化列表");
-      const current = existing.find(row => flowRowId(row) === id);
-      if (!current) throw new Error("原来的定时任务已变化，没有改投");
-      if (sameDailyReceipt(current, flow)) return { schedule: scheduleOf(current) };
-      if (!similarDailyTask(current, flow) || !sameDailyShape(current, flow, true)) {
-        throw new Error("原来的定时任务已变化，没有改投");
-      }
+      const readCurrent = async () => {
+        const existing = await call(request, origin, options.personalKey, "GET", "/v1/me/flows");
+        if (!Array.isArray(existing)) throw new Error("无法读取自动化列表");
+        const current = existing.find(row => flowRowId(row) === id);
+        if (!current) throw new Error("原来的定时任务已变化，没有改投");
+        return current;
+      };
+      const assertRetargetable = (current: unknown) => {
+        if (sameDailyReceipt(current, flow)) return "done" as const;
+        if (original && !sameReportAddress(current, original) && !sameDailyAddress(current, flow)) {
+          throw dailyAddressConflict();
+        }
+        if (!similarDailyTask(current, flow) || !sameDailyShape(current, flow, true)) {
+          throw new Error("原来的定时任务已变化，没有改投");
+        }
+        return "post" as const;
+      };
+      let current = await readCurrent();
+      if (assertRetargetable(current) === "done") return { schedule: scheduleOf(current) };
+      current = await readCurrent();
+      if (assertRetargetable(current) === "done") return { schedule: scheduleOf(current) };
       const config = asRecord(asRecord(current).config);
-      const saved = await call(request, origin, options.personalKey, "POST", `/v1/me/flows/${encodeURIComponent(id)}`, {
-        name: stringField(asRecord(current).name) || flow.name,
-        config: { ...config, report_to: flow.config.report_to },
-      });
-      if (!sameDailyAddress(saved, flow) || !sameDailyShape(saved, flow, true)) {
-        throw new Error("核心未确认改投后的地址");
+      try {
+        const saved = await call(request, origin, options.personalKey, "POST", `/v1/me/flows/${encodeURIComponent(id)}`, {
+          name: stringField(asRecord(current).name) || flow.name,
+          config: { ...config, report_to: flow.config.report_to },
+          ...(original ? { expected_report_to: original } : {}),
+        });
+        if (!sameDailyAddress(saved, flow) || !sameDailyShape(saved, flow, true)) {
+          throw new Error("核心未确认改投后的地址");
+        }
+        return { schedule: scheduleOf(saved) };
+      } catch (error) {
+        if (isDailyAddressConflict(error) || (error instanceof KernelRequestError && error.httpStatus === 409 && /改过|conflict/i.test(error.message))) {
+          throw dailyAddressConflict();
+        }
+        throw error;
       }
-      return { schedule: scheduleOf(saved) };
     },
     tryDailyFlow: async (id, input) => {
       if (!id) throw new Error("定时任务没有编号");
@@ -846,12 +867,28 @@ function flowRowId(row: unknown): string {
   return stringField(asRecord(row).id);
 }
 
+function dailyAddressConflict(): KernelRequestError {
+  return new KernelRequestError(409, "daily_address_conflict", "原来的定时任务已被其他操作改过，没有改投");
+}
+
 function sameDailyAddress(row: unknown, flow: { config: { report_to: { app_id: string; session_id: string; request_id: string } } }): boolean {
+  return sameReportAddress(row, flow.config.report_to);
+}
+
+function sameReportAddress(row: unknown, address: { app_id: string; session_id: string; request_id?: string }): boolean {
   const target = asRecord(asRecord(asRecord(row).config).report_to);
-  const address = flow.config.report_to;
   return target.app_id === address.app_id
     && target.session_id === address.session_id
-    && target.request_id === address.request_id;
+    && (!address.request_id || target.request_id === address.request_id);
+}
+
+function reportAddressOf(row: unknown): { app_id: string; session_id: string; request_id: string } | undefined {
+  const target = asRecord(asRecord(asRecord(row).config).report_to);
+  const appId = stringField(target.app_id);
+  const sessionId = stringField(target.session_id);
+  const requestId = stringField(target.request_id);
+  if (!appId || !sessionId) return undefined;
+  return { app_id: appId, session_id: sessionId, request_id: requestId };
 }
 
 function integerList(value: unknown): number[] {

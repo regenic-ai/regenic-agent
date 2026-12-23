@@ -53,6 +53,8 @@ export interface DailyAttemptPayload {
   flowId?: string;
   commandId?: string;
   reportTo?: DailyOperation["flow"]["config"]["report_to"];
+  originalReportTo?: DailyOperation["flow"]["config"]["report_to"];
+  choiceId?: string;
 }
 
 /** Persist the daily-create claim and frozen flow before the kernel call. */
@@ -75,16 +77,21 @@ export function claimDaily(
     flowId: extra.flowId,
     commandId: extra.commandId,
     reportTo: extra.reportTo,
+    originalReportTo: extra.originalReportTo,
+    choiceId: extra.choiceId,
   } satisfies DailyAttemptPayload);
+  const existing = store.commandByBubble(bubble.id);
+  const operationName = existing?.operation === "daily-try" || extra.kind === "try" ? "daily-try" : "daily";
   let claimed = false;
   store.transaction(() => {
     claimed = store.claimStartAttempt(bubble.id, payload, {
-      operation: "daily",
+      operation: operationName,
       executorId: operation.executorId,
-      chainId: bubble.target_chain_id ?? null,
+      chainId: bubble.target_chain_id ?? existing?.chain_id ?? null,
       clientRequestId: bubble.client_request_id ?? `turn-${bubble.id}`,
     });
     if (!claimed) return;
+    if (operationName === "daily-try") return;
     store.updateBubble(bubble.id, {
       turn_state: "reconciling",
       note: "正在创建",
@@ -155,7 +162,7 @@ export function dispatchDaily(host: DispatchHost, attempt: AttemptRecord, lane: 
   if (payload.kind === "retarget") {
     if (!host.kernel.retargetDailyFlow) throw new Error("核心不支持改投");
     if (!payload.similarId) throw new Error("原来的定时任务没有编号，没有改投");
-    return host.runtime.invoke(`daily:${attempt.attempt_id}`, () => host.kernel.retargetDailyFlow!(payload.similarId!, payload.flow), lane, payload.executorId);
+    return host.runtime.invoke(`daily:${attempt.attempt_id}`, () => host.kernel.retargetDailyFlow!(payload.similarId!, payload.flow, payload.originalReportTo), lane, payload.executorId);
   }
   if (payload.kind === "try") {
     if (!host.kernel.tryDailyFlow) throw new Error("核心不支持试跑");

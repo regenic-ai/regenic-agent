@@ -78,7 +78,7 @@ describe("personal agent", () => {
     await assert.rejects(kernel.ensureDailyFlow(flow), /lost response/);
     assert.deepEqual(await kernel.ensureDailyFlow(flow), { outcome: "confirmed", id: "", schedule: "每天 09:00" });
     const resent = dailyFlow(dailyRequest("每天 09:00 调研项目"), "b2", "dsh");
-    assert.deepEqual(await kernel.ensureDailyFlow(resent), { outcome: "similar", id: "", schedule: "每天 09:00" });
+    assert.deepEqual(await kernel.ensureDailyFlow(resent), { outcome: "similar", id: "", schedule: "每天 09:00", report_to: flow.config.report_to });
     assert.equal(saved.length, 1);
   });
 
@@ -114,12 +114,12 @@ describe("personal agent", () => {
       ["month", monthday, "每月15日 09:00"],
     ]) {
       rows = [{ id, ...row }];
-      assert.deepEqual(await kernel.ensureDailyFlow(requested), { outcome: "period", id, schedule });
+      assert.deepEqual(await kernel.ensureDailyFlow(requested), { outcome: "period", id, schedule, report_to: row.config.report_to });
     }
     assert.equal(posts.length, 0);
     const elsewhere = dailyFlow(dailyRequest("每天 09:00 调研项目"), "other", "dsh");
     rows = [{ id: "daily", ...elsewhere }];
-    assert.deepEqual(await kernel.ensureDailyFlow(requested), { outcome: "similar", id: "daily", schedule: "每天 09:00" });
+    assert.deepEqual(await kernel.ensureDailyFlow(requested), { outcome: "similar", id: "daily", schedule: "每天 09:00", report_to: elsewhere.config.report_to });
   });
 
   it("reuses the pending daily operation after a restart", async () => {

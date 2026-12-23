@@ -841,7 +841,7 @@ export class AgentStore {
         attempt_id: `att-${command.command_id}-${String(this.attemptsFor(command.command_id).length + 1).padStart(4, "0")}`,
         command_id: command.command_id,
         predecessor_attempt_id: prior?.attempt_id ?? null,
-        operation: meta.operation,
+        operation: command.operation === "daily-try" ? "daily-try" : meta.operation,
         executor_id: meta.executorId,
         chain_id: meta.chainId,
         target_run_id: null,
@@ -858,12 +858,13 @@ export class AgentStore {
     } catch {
       return false;
     }
+    const operation = command.operation === "daily-try" ? "daily-try" : meta.operation;
     const result = this.db.prepare(`
       UPDATE commands
       SET state = 'submitting', operation = ?, payload = ?, client_request_id = ?, executor_id = ?, chain_id = ?,
           run_id = NULL, attempt_count = attempt_count + 1, waiting_reason = NULL, next_check_at = NULL
       WHERE command_id = ? AND state = 'queued'
-    `).run(meta.operation, frozen, requestId, meta.executorId, meta.chainId, command.command_id);
+    `).run(operation, frozen, requestId, meta.executorId, meta.chainId, command.command_id);
     return result.changes === 1;
   }
 
@@ -1007,8 +1008,8 @@ export class AgentStore {
     }
   }
 
-  recoverClaimedCommands(): void {
-    const claimed = this.commands().filter((row) => row.state === "submitting");
+  recoverClaimedCommands(ready: (command: CommandRecord) => boolean = () => true): void {
+    const claimed = this.commands().filter((row) => row.state === "submitting" && ready(row));
     if (claimed.length === 0) return;
     this.transaction(() => {
       for (const command of claimed) {
@@ -1047,8 +1048,8 @@ export class AgentStore {
     }
   }
 
-  recoverClaimedAttempts(): void {
-    const claimed = this.attempts().filter((row) => row.state === "submitting");
+  recoverClaimedAttempts(ready: (attempt: AttemptRecord) => boolean = () => true): void {
+    const claimed = this.attempts().filter((row) => row.state === "submitting" && ready(row));
     if (claimed.length === 0) return;
     this.transaction(() => {
       for (const attempt of claimed) {

@@ -1,4 +1,5 @@
 const assert = require("node:assert/strict");
+const { copyFileSync } = require("node:fs");
 const { copyFile, mkdtemp, readFile, rm, writeFile } = require("node:fs/promises");
 const { DatabaseSync } = require("node:sqlite");
 const { tmpdir } = require("node:os");
@@ -1018,7 +1019,395 @@ describe("command lifecycle", () => {
     assert.equal(creates, 1);
     await restarted.poll();
     assert.equal(creates, 1);
+    const recovered = readCommands(dataDir);
+    assert.equal(recovered.some((row) => row.operation === "daily-try"), true);
+    assert.equal(tries >= 2, true);
     restarted.close();
+  });
+
+  it("keeps a claimed try-run as daily-try across restart", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-cmd-"));
+    const kernel = new FakeKernel();
+    let creates = 0;
+    let tries = 0;
+    let releaseTry;
+    kernel.ensureDailyFlow = async (_flow, options) => {
+      if (!options?.create) return { outcome: "similar", id: "flow-similar", schedule: "每天 09:00" };
+      creates += 1;
+      return { outcome: "confirmed", id: "flow-new", schedule: "每天 09:00" };
+    };
+    kernel.tryDailyFlow = async () => {
+      tries += 1;
+      if (tries === 1) await new Promise((resolve) => { releaseTry = resolve; });
+      return { report_to: null };
+    };
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await agent.start();
+    await agent.postMessage("每天 09:00 调研 试跑身份", "daily-try-id");
+    const moving = agent.postMessage("另建一条", "daily-try-id-create");
+    await waitFor(() => tries === 1 && creates === 1);
+    const claimed = readCommands(dataDir).find((row) => String(row.source_message_id).startsWith("try:"));
+    assert.equal(claimed?.operation, "daily-try");
+    const snapshot = join(dataDir, "try-claimed.db");
+    await snapshotAgentDb(dataDir, snapshot);
+    releaseTry();
+    await moving.catch(() => undefined);
+    agent.close();
+    await restoreAgentDb(dataDir, snapshot);
+    const restarted = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await restarted.start();
+    await restarted.poll();
+    assert.equal(creates, 1);
+    assert.equal(tries >= 2, true);
+    const after = readCommands(dataDir);
+    assert.equal(after.find((row) => String(row.source_message_id).startsWith("try:"))?.operation, "daily-try");
+    assert.equal(after.find((row) => String(row.source_message_id).startsWith("try:"))?.state, "accepted");
+    restarted.close();
+  });
+
+  it("recovers a try-run after config save crashes before the try command is queued", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-cmd-"));
+    const kernel = new FakeKernel();
+    let creates = 0;
+    let tries = 0;
+    kernel.ensureDailyFlow = async (_flow, options) => {
+      if (!options?.create) return { outcome: "similar", id: "flow-similar", schedule: "每天 09:00" };
+      if (creates === 0) creates += 1;
+      return { outcome: "confirmed", id: "flow-new", schedule: "每天 09:00" };
+    };
+    kernel.tryDailyFlow = async () => {
+      tries += 1;
+      return { report_to: null };
+    };
+    const { AgentStore } = require("../dist/store");
+    const originalInsert = AgentStore.prototype.insertCommand;
+    const snapshot = join(dataDir, "try-outbox.db");
+    let captured = false;
+    AgentStore.prototype.insertCommand = function insertCommand(row) {
+      if (!captured && row.operation === "daily-try") {
+        captured = true;
+        snapshotAgentDbSync(dataDir, snapshot);
+      }
+      return originalInsert.call(this, row);
+    };
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    try {
+      await agent.start();
+      await agent.postMessage("每天 09:00 调研 试跑窗口", "daily-try-window");
+      await agent.postMessage("另建一条", "daily-try-window-create");
+    } finally {
+      AgentStore.prototype.insertCommand = originalInsert;
+      agent.close();
+    }
+    assert.equal(captured, true);
+    assert.equal(creates, 1);
+    await restoreAgentDb(dataDir, snapshot);
+    const restarted = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await restarted.start();
+    await restarted.poll();
+    assert.equal(creates, 1);
+    assert.equal(tries >= 1, true);
+    const origin = restarted.snapshot().bubbles.find((bubble) => bubble.client_id === "daily-try-window-create");
+    assert.equal(origin.turn_state, "done");
+    restarted.close();
+  });
+
+  it("starts another session while a run read is still hanging", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.switchExecutor("inst-b");
+    await agent.postMessage("A 正在执行", "hang-read-a");
+    const runId = kernel.starts.find((item) => item.task.includes("A 正在执行")).returned.run_id;
+    let release;
+    kernel.holdGetRun = new Promise((resolve) => { release = resolve; });
+    kernel.holdGetRunId = runId;
+    const observing = agent.poll();
+    await waitFor(() => kernel.getRunHeld);
+    await agent.switchExecutor("inst-a");
+    await agent.acceptMessage("B 随后启动", "hang-read-b");
+    const pumping = agent.poll();
+    await waitFor(() => kernel.starts.some((item) => item.task.includes("B 随后启动")), 225);
+    assert.equal(kernel.starts.some((item) => item.task.includes("B 随后启动")), true);
+    release();
+    kernel.holdGetRun = null;
+    kernel.holdGetRunId = null;
+    await observing;
+    await pumping;
+    agent.close();
+  });
+
+  it("starts another session while an item read is still hanging", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.switchExecutor("inst-b");
+    await agent.postMessage("A 正在执行", "hang-list-a");
+    let release;
+    kernel.holdListItems = new Promise((resolve) => { release = resolve; });
+    const observing = agent.poll();
+    await waitFor(() => kernel.listItemsHeld);
+    await agent.switchExecutor("inst-a");
+    await agent.acceptMessage("B 随后启动", "hang-list-b");
+    const pumping = agent.poll();
+    await waitFor(() => kernel.starts.some((item) => item.task.includes("B 随后启动")), 225);
+    assert.equal(kernel.starts.some((item) => item.task.includes("B 随后启动")), true);
+    release();
+    kernel.holdListItems = null;
+    await observing;
+    await pumping;
+    agent.close();
+  });
+
+  it("refuses to overwrite a daily address that another page already changed", async () => {
+    const { dailyRequest, dailyFlow } = require("../dist/daily");
+    const { createHttpKernel } = require("../dist/kernel");
+    const flow = dailyFlow(dailyRequest("每天 09:00 调研 改投冲突"), "dest-1", "inst-a");
+    const original = {
+      id: "flow-1",
+      ...dailyFlow(dailyRequest("每天 09:00 调研 改投冲突"), "origin-1", "inst-a"),
+    };
+    const third = {
+      ...original,
+      config: {
+        ...original.config,
+        report_to: { app_id: "regenic.agent", session_id: "third-1", request_id: "third-1" },
+      },
+    };
+    let rows = [third];
+    let posts = 0;
+    const kernel = createHttpKernel({
+      origin: "http://core",
+      personalKey: "k",
+      fetch: async (url, init = {}) => {
+        const method = init.method ?? "GET";
+        if (method === "GET") return Response.json(rows);
+        posts += 1;
+        const body = JSON.parse(init.body);
+        rows = [{ id: "flow-1", name: body.name, config: body.config }];
+        return Response.json(rows[0]);
+      },
+    });
+    await assert.rejects(
+      () => kernel.retargetDailyFlow("flow-1", flow, original.config.report_to),
+      /已变化|冲突|改过/,
+    );
+    assert.equal(posts, 0);
+    assert.equal(rows[0].config.report_to.session_id, "third-1");
+  });
+
+  it("does not post a retarget after the address changes between the read and the write", async () => {
+    const { dailyRequest, dailyFlow } = require("../dist/daily");
+    const { createHttpKernel } = require("../dist/kernel");
+    const flow = dailyFlow(dailyRequest("每天 09:00 调研 改投窗口"), "dest-1", "inst-a");
+    const original = {
+      id: "flow-1",
+      ...dailyFlow(dailyRequest("每天 09:00 调研 改投窗口"), "origin-1", "inst-a"),
+    };
+    const third = {
+      ...original,
+      config: {
+        ...original.config,
+        report_to: { app_id: "regenic.agent", session_id: "third-1", request_id: "third-1" },
+      },
+    };
+    let rows = [original];
+    let gets = 0;
+    let posts = 0;
+    const kernel = createHttpKernel({
+      origin: "http://core",
+      personalKey: "k",
+      fetch: async (_url, init = {}) => {
+        const method = init.method ?? "GET";
+        if (method === "GET") {
+          gets += 1;
+          const snapshot = rows;
+          if (gets === 1) rows = [third];
+          return Response.json(snapshot);
+        }
+        posts += 1;
+        const body = JSON.parse(init.body);
+        rows = [{ id: "flow-1", name: body.name, config: body.config }];
+        return Response.json(rows[0]);
+      },
+    });
+    await assert.rejects(
+      () => kernel.retargetDailyFlow("flow-1", flow, original.config.report_to),
+      /已变化|冲突|改过/,
+    );
+    assert.equal(posts, 0);
+    assert.equal(rows[0].config.report_to.session_id, "third-1");
+  });
+
+  it("asks the core to keep the frozen address when the write itself races", async () => {
+    const { dailyRequest, dailyFlow } = require("../dist/daily");
+    const { createHttpKernel } = require("../dist/kernel");
+    const flow = dailyFlow(dailyRequest("每天 09:00 调研 改投条件"), "dest-1", "inst-a");
+    const original = {
+      id: "flow-1",
+      ...dailyFlow(dailyRequest("每天 09:00 调研 改投条件"), "origin-1", "inst-a"),
+    };
+    const third = {
+      ...original,
+      config: {
+        ...original.config,
+        report_to: { app_id: "regenic.agent", session_id: "third-1", request_id: "third-1" },
+      },
+    };
+    let live = original;
+    let posts = 0;
+    const kernel = createHttpKernel({
+      origin: "http://core",
+      personalKey: "k",
+      fetch: async (_url, init = {}) => {
+        const method = init.method ?? "GET";
+        if (method === "GET") {
+          const snapshot = [original];
+          live = third;
+          return Response.json(snapshot);
+        }
+        posts += 1;
+        const body = JSON.parse(init.body);
+        const expected = body.expected_report_to;
+        const current = live.config.report_to;
+        const next = body.config.report_to;
+        const same = (left, right) => left && right && left.app_id === right.app_id && left.session_id === right.session_id;
+        if (!same(current, expected) && !same(current, next)) {
+          return Response.json({ error: { code: "daily_address_conflict", message: "原来的定时任务已被其他操作改过，没有改投" } }, { status: 409 });
+        }
+        live = { id: "flow-1", name: body.name, config: body.config };
+        return Response.json(live);
+      },
+    });
+    await assert.rejects(
+      () => kernel.retargetDailyFlow("flow-1", flow, original.config.report_to),
+      /已变化|冲突|改过/,
+    );
+    assert.equal(posts, 1);
+    assert.equal(live.config.report_to.session_id, "third-1");
+  });
+
+  it("reopens the daily confirmation after a third-party retarget conflict", async () => {
+    const { agent, kernel } = await openAgent();
+    let retargets = 0;
+    kernel.ensureDailyFlow = async (_flow, options) => {
+      if (!options?.create) {
+        return {
+          outcome: "similar",
+          id: "flow-similar",
+          schedule: "每天 09:00",
+          report_to: { app_id: "regenic.agent", session_id: "origin-1", request_id: "origin-1" },
+        };
+      }
+      return { outcome: "confirmed", id: "flow-new", schedule: "每天 09:00" };
+    };
+    kernel.retargetDailyFlow = async (_id, flow) => {
+      retargets += 1;
+      if (retargets === 1) {
+        throw new KernelRequestError(409, "daily_address_conflict", "原来的定时任务已被其他操作改过，没有改投");
+      }
+      return { schedule: "每天 09:00" };
+    };
+    kernel.tryDailyFlow = async (_id, input) => ({
+      run_id: "run-try",
+      work_item_id: "work-try",
+      report_to: { app_id: "regenic.agent", session_id: input?.command_id ?? "dest", request_id: "dest" },
+    });
+    await agent.postMessage("每天 09:00 调研 改投再问", "daily-conflict");
+    await agent.postMessage("改投到这里", "daily-conflict-retarget");
+    const bubble = agent.snapshot().bubbles.find((item) => item.client_id === "daily-conflict-retarget");
+    assert.notEqual(bubble.turn_state, "reconciling");
+    assert.equal(String(bubble.note ?? "").includes("正在创建"), false);
+    const openCards = agent.snapshot().cards.filter((card) => card.type === "question" && card.payload.source === "daily" && card.status === "open");
+    assert.equal(openCards.length, 1);
+    assert.equal(String(openCards[0].payload.notice ?? "").includes("重新确认"), true);
+    kernel.tryDailyFlow = async () => ({ report_to: null });
+    await agent.answer(openCards[0].id, [{ id: "choice", selected: ["改投到这里"] }]);
+    await agent.poll();
+    assert.equal(retargets, 2);
+    agent.close();
+  });
+
+  it("keeps the first daily confirmation card usable after a second card on the same session", async () => {
+    const { agent, kernel } = await openAgent();
+    const created = [];
+    kernel.ensureDailyFlow = async (flow, options) => {
+      kernel.dailyCalls += 1;
+      if (!options?.create) {
+        return {
+          outcome: "similar",
+          id: flow.name.includes("香蕉") ? "flow-banana" : "flow-apple",
+          schedule: flow.name.includes("香蕉") ? "每天 10:00" : "每天 09:00",
+        };
+      }
+      created.push(flow);
+      return { outcome: "confirmed", id: "flow-" + created.length, schedule: "每天 09:00" };
+    };
+    kernel.tryDailyFlow = async () => ({ report_to: null });
+    await agent.postMessage("每天 09:00 调研 苹果", "daily-apple-card");
+    await agent.postMessage("每天 10:00 调研 香蕉", "daily-banana-card");
+    const cards = agent.snapshot().cards.filter((card) => card.type === "question" && card.payload.source === "daily" && card.status === "open");
+    assert.equal(cards.length, 2);
+    const appleCard = cards.find((card) => String(card.payload.prompt).includes("09:00") || String(card.payload.prompt).includes("苹果"));
+    assert.equal(Boolean(appleCard), true);
+    await agent.answer(appleCard.id, [{ id: "choice", selected: ["另建一条"] }]);
+    await agent.poll();
+    assert.equal(created.length, 1);
+    assert.equal(created[0].config.handler.task.includes("苹果"), true);
+    assert.equal(agent.snapshot().cards.find((card) => card.id === appleCard.id).payload.notice, null);
+    const bananaCard = agent.snapshot().cards.find((card) => card.id !== appleCard.id && card.type === "question" && card.payload.source === "daily");
+    assert.equal(bananaCard.status, "open");
+    await agent.answer(bananaCard.id, [{ id: "choice", selected: ["另建一条"] }]);
+    await agent.poll();
+    assert.equal(created.length, 2);
+    assert.equal(created[1].config.handler.task.includes("香蕉"), true);
+    agent.close();
+  });
+
+  it("holds a try-run when the remote result is unknown", async () => {
+    const { agent, kernel } = await openAgent();
+    kernel.ensureDailyFlow = async (_flow, options) => {
+      if (!options?.create) return { outcome: "similar", id: "flow-similar", schedule: "每天 09:00" };
+      return { outcome: "confirmed", id: "flow-new", schedule: "每天 09:00" };
+    };
+    kernel.tryDailyFlow = async () => {
+      throw new KernelRequestError(502, "unavailable", "连接中断");
+    };
+    await agent.postMessage("每天 09:00 调研 试跑未知", "daily-try-unknown");
+    await agent.postMessage("另建一条", "daily-try-unknown-create");
+    const bubble = agent.snapshot().bubbles.find((item) => item.client_id === "daily-try-unknown-create");
+    assert.equal(bubble.turn_state, "reconciling");
+    assert.equal(agent.snapshot().bubbles.some((item) => String(item.body).includes("这次没有触发成功")), false);
+    agent.close();
+  });
+
+  it("holds a try-run when the network result is unknown", async () => {
+    const { agent, kernel } = await openAgent();
+    kernel.ensureDailyFlow = async (_flow, options) => {
+      if (!options?.create) return { outcome: "similar", id: "flow-similar", schedule: "每天 09:00" };
+      return { outcome: "confirmed", id: "flow-new", schedule: "每天 09:00" };
+    };
+    kernel.tryDailyFlow = async () => {
+      throw new Error("fetch failed");
+    };
+    await agent.postMessage("每天 09:00 调研 试跑断网", "daily-try-fetch");
+    await agent.postMessage("另建一条", "daily-try-fetch-create");
+    const bubble = agent.snapshot().bubbles.find((item) => item.client_id === "daily-try-fetch-create");
+    assert.equal(bubble.turn_state, "reconciling");
+    assert.equal(agent.snapshot().bubbles.some((item) => String(item.body).includes("这次没有触发成功")), false);
+    agent.close();
   });
 
   it("starts another session without waiting for a hung start to time out", async () => {
@@ -1135,6 +1524,21 @@ function snapshotAgentDb(dataDir, dest) {
   db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
   db.close();
   return copyFile(join(dataDir, "agent.db"), dest);
+}
+
+function snapshotAgentDbSync(dataDir, dest) {
+  const db = new DatabaseSync(join(dataDir, "agent.db"));
+  db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  db.close();
+  copyFileSync(join(dataDir, "agent.db"), dest);
+}
+
+function readCommands(dataDir) {
+  const db = new DatabaseSync(join(dataDir, "agent.db"));
+  db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  const rows = db.prepare("SELECT operation, state, source_message_id FROM commands").all();
+  db.close();
+  return rows;
 }
 
 async function restoreAgentDb(dataDir, snapshot) {
@@ -1277,6 +1681,10 @@ class FakeKernel {
   }
 
   async listItems() {
+    if (this.holdListItems) {
+      this.listItemsHeld = true;
+      await this.holdListItems;
+    }
     return { items: [], cursor: 0 };
   }
 
@@ -1285,6 +1693,10 @@ class FakeKernel {
   }
 
   async getRun(runId) {
+    if (this.holdGetRun && (!this.holdGetRunId || this.holdGetRunId === runId)) {
+      this.getRunHeld = true;
+      await this.holdGetRun;
+    }
     const run = this.runs.get(runId);
     if (!run) {
       const error = new Error("missing");

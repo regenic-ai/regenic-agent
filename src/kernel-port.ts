@@ -156,10 +156,12 @@ export function threadIdOf(value: unknown): string | undefined {
   return id || undefined;
 }
 
+export type DailyReportAddress = { app_id: string; session_id: string; request_id: string };
+
 export type DailyFlowResult =
   | { outcome: "confirmed"; id?: string; schedule?: string }
-  | { outcome: "similar"; id: string; schedule?: string }
-  | { outcome: "period"; id: string; schedule: string };
+  | { outcome: "similar"; id: string; schedule?: string; report_to?: DailyReportAddress }
+  | { outcome: "period"; id: string; schedule: string; report_to?: DailyReportAddress };
 
 export interface DailyTryResult {
   run_id?: string;
@@ -264,6 +266,7 @@ export interface KernelPort {
   retargetDailyFlow?(
     id: string,
     flow: ReturnType<typeof import("./daily").dailyFlow>,
+    original?: { app_id: string; session_id: string; request_id?: string },
   ): Promise<{ schedule: string } | void>;
   /** Run one new execution. The report target is the one this execution froze. */
   tryDailyFlow?(id: string, input?: { command_id?: string }): Promise<DailyTryResult | void>;
@@ -317,4 +320,8 @@ export class KernelRequestError extends Error {
     super(message);
     this.name = "KernelRequestError";
   }
+}
+
+export function isDailyAddressConflict(error: unknown): boolean {
+  return error instanceof KernelRequestError && error.code === "daily_address_conflict";
 }
