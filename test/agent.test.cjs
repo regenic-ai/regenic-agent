@@ -7772,6 +7772,7 @@ class FakeKernel {
     this.activityReads = [];
     this.activityError = null;
     this.sourceFiles = new Map();
+    this.statusMoves = new Set();
   }
 
   async listRecentThreads() {
@@ -7892,6 +7893,12 @@ class FakeKernel {
     });
   }
 
+  async runMoves() {
+    const ids = [...this.statusMoves];
+    this.statusMoves.clear();
+    return ids;
+  }
+
   pushItem(runId, item) {
     const items = this.itemLog.get(runId) ?? [];
     items.push(item);
@@ -7970,6 +7977,7 @@ class FakeKernel {
     run.status = "completed";
     run.summary = summary;
     run.questions = [];
+    this.statusMoves.add(runId);
   }
 
   setQuestions(runId, questions) {

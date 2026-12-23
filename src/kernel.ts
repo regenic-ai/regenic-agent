@@ -330,6 +330,18 @@ export function createHttpKernel(options: {
         throw error;
       }
     },
+    readDailyFlow: async (id) => {
+      if (!id) return null;
+      const existing = await call(request, origin, options.personalKey, "GET", "/v1/me/flows");
+      if (!Array.isArray(existing)) throw new Error("无法读取自动化列表");
+      const current = existing.find(row => flowRowId(row) === id);
+      if (!current) return null;
+      return {
+        id,
+        schedule: scheduleOf(current),
+        report_to: reportAddressOf(current),
+      };
+    },
     tryDailyFlow: async (id, input) => {
       if (!id) throw new Error("定时任务没有编号");
       const body = asRecord(await call(request, origin, options.personalKey, "POST", `/v1/me/flows/${encodeURIComponent(id)}/try`, {

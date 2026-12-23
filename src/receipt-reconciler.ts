@@ -18,13 +18,14 @@ export interface ReceiptReconcilerHost {
   runtime: ExecutionRuntime;
   now: () => Date;
   commit: (work: () => void | Promise<void>) => Promise<void>;
+  releaseWait: <T>(work: () => Promise<T>) => Promise<T>;
   applySteer: (bubbleId: string, receipt: InputReceipt, attempt: AttemptRecord) => void;
   commitStart: (bubbleId: string, run: Awaited<ReturnType<KernelPort["startRun"]>>, attempt: AttemptRecord) => Promise<void>;
   settleStartError: (bubbleId: string, request: StartRunInput, error: unknown) => void;
   commitDaily: (bubbleId: string, operation: DailyOperation, result: DailyFlowResult | void, attempt: AttemptRecord) => Promise<void>;
   commitDailyTry: (bubbleId: string, payload: DailyAttemptPayload, result: DailyTryResult | void, attempt: AttemptRecord, error?: unknown) => Promise<void>;
   holdDaily: (bubbleId: string, attempt: AttemptRecord, error: unknown) => void;
-  conflictDaily: (bubbleId: string, attempt: AttemptRecord) => void;
+  conflictDaily: (bubbleId: string, attempt: AttemptRecord) => Promise<void>;
   dailyOperationFor: (bubbleId: string) => DailyOperation | null;
   timeoutMs?: number;
   concurrency?: number;
@@ -67,12 +68,12 @@ export class ReceiptReconciler {
     const current = this.host.store.attempt(attempt.attempt_id);
     if (!current || (current.state !== "submitting" && current.state !== "reconciling")) return;
     const command = this.host.store.command(current.command_id);
-    if (!command) return;
+    if (!command || command.waiting_reason === "verify") return;
     if (current.operation === "daily-try" || command.operation === "daily-try") {
       try {
         await this.checkDailyTry(current);
       } catch {
-        this.backoff(current);
+        await this.host.commit(() => this.backoff(current));
       }
       return;
     }
@@ -91,14 +92,14 @@ export class ReceiptReconciler {
       }
       await this.checkStart(current, bubble.id);
     } catch {
-      this.backoff(current);
+      await this.host.commit(() => this.backoff(current));
     }
   }
 
   private async checkSteer(attempt: AttemptRecord, bubbleId: string): Promise<void> {
     const runId = attempt.target_run_id;
     if (!runId) {
-      this.backoff(attempt);
+      await this.host.commit(() => this.backoff(attempt));
       return;
     }
     const timeoutMs = this.host.timeoutMs ?? RECEIPT_TIMEOUT_MS;
@@ -109,9 +110,9 @@ export class ReceiptReconciler {
     );
     let receipt: InputReceipt | null;
     try {
-      receipt = await this.host.runtime.wait(pending, timeoutMs);
+      receipt = await this.host.releaseWait(() => this.host.runtime.wait(pending, timeoutMs));
     } catch {
-      this.backoff(attempt);
+      await this.host.commit(() => this.backoff(attempt));
       void pending.then((late) => this.host.commit(() => {
         if (!late) return;
         const latest = this.host.store.attempt(attempt.attempt_id);
@@ -121,24 +122,28 @@ export class ReceiptReconciler {
       return;
     }
     if (receipt) {
-      this.host.applySteer(bubbleId, receipt, attempt);
-      const latest = this.host.store.attempt(attempt.attempt_id);
-      if (latest && (latest.state === "submitting" || latest.state === "reconciling")) this.backoff(latest);
+      await this.host.commit(() => {
+        this.host.applySteer(bubbleId, receipt, attempt);
+        const latest = this.host.store.attempt(attempt.attempt_id);
+        if (latest && (latest.state === "submitting" || latest.state === "reconciling")) this.backoff(latest);
+      });
       return;
     }
     const run = this.host.store.run(runId);
     if (!run || run.status === "completed" || run.status === "failed" || run.status === "cancelled") {
-      this.backoff(attempt);
+      await this.host.commit(() => this.backoff(attempt));
       return;
     }
     const replay = steerDispatch(this.dispatchHost(), attempt, "background");
     try {
-      const replayed = await this.host.runtime.wait(replay, timeoutMs);
-      this.host.applySteer(bubbleId, replayed, attempt);
-      const latest = this.host.store.attempt(attempt.attempt_id);
-      if (latest && (latest.state === "submitting" || latest.state === "reconciling")) this.backoff(latest);
+      const replayed = await this.host.releaseWait(() => this.host.runtime.wait(replay, timeoutMs));
+      await this.host.commit(() => {
+        this.host.applySteer(bubbleId, replayed, attempt);
+        const latest = this.host.store.attempt(attempt.attempt_id);
+        if (latest && (latest.state === "submitting" || latest.state === "reconciling")) this.backoff(latest);
+      });
     } catch {
-      this.backoff(attempt);
+      await this.host.commit(() => this.backoff(attempt));
       void replay.then((late) => this.host.commit(() => {
         const current = this.host.store.attempt(attempt.attempt_id);
         if (!current || (current.state !== "submitting" && current.state !== "reconciling")) return;
@@ -151,21 +156,21 @@ export class ReceiptReconciler {
     const operation = this.host.dailyOperationFor(bubbleId);
     const timeoutMs = this.host.timeoutMs ?? RECEIPT_TIMEOUT_MS;
     try {
-      const result = await this.host.runtime.wait(
+      const result = await this.host.releaseWait(() => this.host.runtime.wait(
         dispatchDaily(this.dispatchHost(), attempt, "background"),
         timeoutMs,
-      );
+      ));
       if (!operation) {
-        this.backoff(attempt);
+        await this.host.commit(() => this.backoff(attempt));
         return;
       }
-      await this.host.commitDaily(bubbleId, operation, result as DailyFlowResult | void, attempt);
+      await this.host.commit(() => this.host.commitDaily(bubbleId, operation, result as DailyFlowResult | void, attempt));
     } catch (error) {
       if (isDailyAddressConflict(error)) {
-        await this.host.commit(() => this.host.conflictDaily(bubbleId, attempt));
+        await this.host.conflictDaily(bubbleId, attempt);
         return;
       }
-      this.host.holdDaily(bubbleId, attempt, error);
+      await this.host.commit(() => this.host.holdDaily(bubbleId, attempt, error));
     }
   }
 
@@ -178,18 +183,20 @@ export class ReceiptReconciler {
     if (task?.run_id && this.host.store.run(task.run_id)) return;
     const request = parseStartRequest(attempt.payload);
     if (!request) {
-      this.backoff(attempt);
+      await this.host.commit(() => this.backoff(attempt));
       return;
     }
     const timeoutMs = this.host.timeoutMs ?? RECEIPT_TIMEOUT_MS;
     const pending = startDispatch(this.dispatchHost(), attempt, "background");
     try {
-      const run = await this.host.runtime.wait(pending, timeoutMs);
-      await this.host.commitStart(bubbleId, run, attempt);
+      const run = await this.host.releaseWait(() => this.host.runtime.wait(pending, timeoutMs));
+      await this.host.commit(() => this.host.commitStart(bubbleId, run, attempt));
     } catch (error) {
-      this.host.settleStartError(bubbleId, request, error);
-      const latest = this.host.store.attempt(attempt.attempt_id);
-      if (latest && (latest.state === "submitting" || latest.state === "reconciling")) this.backoff(latest);
+      await this.host.commit(() => {
+        this.host.settleStartError(bubbleId, request, error);
+        const latest = this.host.store.attempt(attempt.attempt_id);
+        if (latest && (latest.state === "submitting" || latest.state === "reconciling")) this.backoff(latest);
+      });
       void pending.then((run) => this.host.commit(() => this.host.commitStart(bubbleId, run, attempt))).catch(() => undefined);
     }
   }
@@ -197,24 +204,24 @@ export class ReceiptReconciler {
   private async checkDailyTry(attempt: AttemptRecord): Promise<void> {
     const payload = JSON.parse(attempt.payload) as DailyAttemptPayload;
     if (!payload.bubbleId || !payload.flowId) {
-      this.backoff(attempt);
+      await this.host.commit(() => this.backoff(attempt));
       return;
     }
     if (!this.host.kernel.tryDailyFlow) throw new Error("核心不支持试跑");
     const timeoutMs = this.host.timeoutMs ?? RECEIPT_TIMEOUT_MS;
     try {
-      const result = await this.host.runtime.wait(
+      const result = await this.host.releaseWait(() => this.host.runtime.wait(
         dispatchDaily(this.dispatchHost(), attempt, "background"),
         timeoutMs,
-      );
-      await this.host.commitDailyTry(payload.bubbleId, payload, result as DailyTryResult | void, attempt);
+      ));
+      await this.host.commit(() => this.host.commitDailyTry(payload.bubbleId, payload, result as DailyTryResult | void, attempt));
     } catch (error) {
       const timeout = error instanceof Error && error.message === "receipt timeout";
       if (!timeout) {
-        await this.host.commitDailyTry(payload.bubbleId, payload, undefined, attempt, error);
+        await this.host.commit(() => this.host.commitDailyTry(payload.bubbleId, payload, undefined, attempt, error));
         return;
       }
-      this.host.holdDaily(payload.bubbleId, attempt, error);
+      await this.host.commit(() => this.host.holdDaily(payload.bubbleId, attempt, error));
     }
   }
 

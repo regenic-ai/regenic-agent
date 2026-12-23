@@ -374,6 +374,7 @@ class FakeKernel {
     this.itemLog = new Map();
     this.deliveryLog = [];
     this.activityLog = [];
+    this.statusMoves = new Set();
   }
 
   async listExecutors() {
@@ -406,6 +407,12 @@ class FakeKernel {
       const items = this.itemLog.get(cursor.runId) ?? [];
       return items.some((item) => item.seq > cursor.after) ? [cursor.runId] : [];
     });
+  }
+
+  async runMoves() {
+    const ids = [...this.statusMoves];
+    this.statusMoves.clear();
+    return ids;
   }
 
   pushItem(runId, item) {
@@ -485,5 +492,6 @@ class FakeKernel {
     run.status = "completed";
     run.summary = summary;
     run.questions = [];
+    this.statusMoves.add(runId);
   }
 }

@@ -37,6 +37,22 @@ export function openItemCursors(runs: RunRecord[], deliverableTaskIds: ReadonlyS
   });
 }
 
+/**
+ * Live runs whose item cursor is still being observed.
+ * Status still comes from the run snapshot. Item pages follow the same
+ * wake, unfinished-page, and quiet-budget selection as sealed cursors.
+ * The caller passes the snapshot status so a run that just finished is
+ * still selected for the apply read.
+ */
+export function liveItemCursors(runs: RunRecord[]): ItemCursor[] {
+  return runs.flatMap((run) => {
+    if (run.applied === 1 && (run.status === "completed" || run.status === "failed" || run.status === "cancelled")) {
+      return [];
+    }
+    return [{ runId: run.run_id, after: run.items_cursor }];
+  });
+}
+
 /** How many quiet cursors one poll reconciles besides wakes and unfinished pages. */
 export const RECONCILE_BUDGET = 4;
 

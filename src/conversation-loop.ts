@@ -53,7 +53,7 @@ export interface ConversationLoopHost {
   dailyOperationFromBubble: (bubbleId: string) => DailyOperation | null;
   finishDailyOperation: (operation: DailyOperation, result: unknown) => string;
   finishDailyChoice: (bubbleId: string, operation: DailyOperation, result: unknown) => string;
-  conflictDaily: (bubbleId: string, attempt: AttemptRecord) => void;
+  conflictDaily: (bubbleId: string, attempt: AttemptRecord) => Promise<void>;
   finishDailyTry: (bubbleId: string, payload: DailyAttemptPayload, result: DailyTryResult | void) => Promise<string>;
   queueDailyTry: (bubbleId: string, operation: DailyOperation, flowId: string) => void;
   releaseWait: <T>(work: () => Promise<T>) => Promise<T>;
@@ -102,9 +102,11 @@ export class ConversationLoop {
     this.noteSequenceWait();
     this.recoverAcceptedDailyTries();
     this.dispatchReadyTries();
-    for (const run of this.host.store.runs()) {
-      if (run.role !== "front" || TERMINAL.has(run.status) || RELEASED.has(run.output_state ?? "")) continue;
-      await this.steerOrQueue(run);
+    if (this.host.store.runnablePending().length > 0) {
+      for (const run of this.host.store.openFrontRuns()) {
+        if (RELEASED.has(run.output_state ?? "")) continue;
+        await this.steerOrQueue(run);
+      }
     }
     for (let step = 0; step < 20; step += 1) {
       const next = this.nextReadyMessage();
@@ -136,8 +138,8 @@ export class ConversationLoop {
   }
 
   private dispatchReadyTries(): void {
-    for (const command of this.host.store.commands()) {
-      if (command.operation !== "daily-try" || command.state !== "queued") continue;
+    for (const command of this.host.store.commandsInState("queued", "daily-try")) {
+      if (command.waiting_reason === "verify") continue;
       const payload = command.payload ? JSON.parse(command.payload) as DailyAttemptPayload : null;
       if (!payload?.bubbleId || !payload.flow) continue;
       const origin = this.host.store.bubble(payload.bubbleId);
@@ -187,7 +189,7 @@ export class ConversationLoop {
       await this.host.commit(() => this.commitDaily(bubbleId, operation, result as DailyFlowResult | void, attempt));
     } catch (error) {
       if (isDailyAddressConflict(error)) {
-        await this.host.commit(() => this.host.conflictDaily(bubbleId, attempt));
+        await this.host.conflictDaily(bubbleId, attempt);
         return;
       }
       this.holdDaily(bubbleId, attempt, error);
@@ -197,7 +199,7 @@ export class ConversationLoop {
         await this.commitDaily(bubbleId, operation, result as DailyFlowResult | void, latest);
       })).catch((late) => {
         if (!isDailyAddressConflict(late)) return;
-        void this.host.commit(() => this.host.conflictDaily(bubbleId, attempt));
+        void this.host.conflictDaily(bubbleId, attempt);
       });
     }
   }
@@ -265,8 +267,7 @@ export class ConversationLoop {
 
   private recoverAcceptedDailyTries(): void {
     if (!this.host.kernel.tryDailyFlow) return;
-    for (const command of this.host.store.commands()) {
-      if (command.operation !== "daily" || command.state !== "accepted") continue;
+    for (const command of this.host.store.commandsInState("accepted", "daily")) {
       const bubble = this.host.store.bubble(command.source_message_id);
       if (!bubble || bubble.turn_state === "cancelled" || bubble.turn_state === "done") continue;
       if (bubble.note !== "配置已保存" && bubble.turn_state !== "reconciling") continue;
@@ -441,27 +442,25 @@ export class ConversationLoop {
 
   private chainActive(chainId: string | null): boolean {
     if (!chainId) return false;
-    return this.host.store.runs().some((run) =>
-      run.role === "front"
-      && run.chain_id === chainId
-      && !TERMINAL.has(run.status)
+    return this.host.store.openFrontRuns().some((run) =>
+      run.chain_id === chainId
       && !RELEASED.has(run.output_state ?? ""));
   }
 
   private chainPending(chainId: string | null): boolean {
     if (!chainId) return false;
-    return this.host.store.runs().some((run) =>
+    return this.host.store.openRuns().some((run) =>
       run.chain_id === chainId && TERMINAL.has(run.status) && !run.applied && !RELEASED.has(run.output_state ?? ""));
   }
 
   private async steerOrQueue(active: RunRecord): Promise<void> {
     const bound = this.host.executors.find((item) => item.id === active.executor_id);
     if (!bound?.steer) {
-      this.markWaiting(active.run_id);
+      this.markWaiting(active.run_id, "next_turn");
       return;
     }
     for (;;) {
-      const current = this.host.store.runs().find((run) => run.run_id === active.run_id);
+      const current = this.host.store.run(active.run_id);
       if (!current || TERMINAL.has(current.status)) return;
       if (priorUnresolvedOnChain({
         commands: this.host.store.commands(),
@@ -470,7 +469,7 @@ export class ConversationLoop {
         seq: null,
         currentChain: this.host.store.meta("front_chain"),
       })) {
-        this.markWaiting(current.run_id);
+        this.markWaiting(current.run_id, "unconfirmed");
         return;
       }
       const next = planSteerMessage(
@@ -479,7 +478,7 @@ export class ConversationLoop {
         current.chain_id,
       );
       if (!next) {
-        this.markWaiting(current.run_id);
+        this.markWaiting(current.run_id, "next_turn");
         return;
       }
       if (next.start_request) {
@@ -520,7 +519,7 @@ export class ConversationLoop {
       })).catch(() => undefined);
       if (error instanceof KernelRequestError && error.code === "steer_unsupported") {
         this.releaseSteerClaim(bubbleId);
-        this.markWaiting(runId);
+        this.markWaiting(runId, "next_turn");
         return;
       }
       this.committer.markSteerChecking(bubbleId, attempt);
@@ -529,12 +528,18 @@ export class ConversationLoop {
     }
   }
 
-  private markWaiting(runId: string): void {
+  private markWaiting(runId: string, hold: "next_turn" | "unconfirmed"): void {
     const blocked = new Set(this.host.store.blockedPending().map((item) => item.id));
     const active = this.host.store.run(runId);
     for (const bubble of this.host.store.bubbles()) {
       if (bubble.role !== "user" || bubble.turn_state !== "pending" || blocked.has(bubble.id)) continue;
       if (bubble.waiting_reason === "executor_offline") continue;
+      if (hold === "unconfirmed") {
+        if (bubble.note !== SCHEDULE_APPLY_WAIT_NOTE || bubble.waiting_reason !== "apply_wait") {
+          this.host.store.updateBubble(bubble.id, { note: SCHEDULE_APPLY_WAIT_NOTE, waiting_reason: "apply_wait" });
+        }
+        continue;
+      }
       if (active && !this.canSteerInto(bubble, active) && bubbleRoute(bubble)) {
         if (bubble.note !== NEXT_TURN_NOTE || bubble.waiting_reason !== "next_turn") {
           this.host.store.updateBubble(bubble.id, { note: NEXT_TURN_NOTE, waiting_reason: "next_turn" });

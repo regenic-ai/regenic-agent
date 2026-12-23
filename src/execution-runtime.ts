@@ -6,8 +6,10 @@ export const INTERACTIVE_CONCURRENCY = 4;
 export const BACKGROUND_CONCURRENCY = 4;
 export const EXECUTOR_CONCURRENCY = 2;
 export const READ_CONCURRENCY = 8;
+export const OBSERVE_READ_CONCURRENCY = 6;
+export const DELIVERY_READ_CONCURRENCY = 2;
 
-export type RuntimeLane = "interactive" | "background" | "read";
+export type RuntimeLane = "interactive" | "background" | "read" | "delivery";
 
 interface SlotWaiter {
   lane: RuntimeLane;
@@ -27,6 +29,8 @@ export class ExecutionRuntime {
   private interactive = 0;
   private background = 0;
   private reads = 0;
+  private observeReads = 0;
+  private deliveryReads = 0;
   private readonly executorActive = new Map<string, number>();
   private readonly waiters: SlotWaiter[] = [];
 
@@ -44,7 +48,8 @@ export class ExecutionRuntime {
   activeCount(lane?: RuntimeLane): number {
     if (lane === "interactive") return this.interactive;
     if (lane === "background") return this.background;
-    if (lane === "read") return this.reads;
+    if (lane === "read") return this.observeReads;
+    if (lane === "delivery") return this.deliveryReads;
     return this.active;
   }
 
@@ -75,7 +80,8 @@ export class ExecutionRuntime {
   }
 
   private canTake(lane: RuntimeLane, executorId?: string): boolean {
-    if (lane === "read") return this.reads < READ_CONCURRENCY;
+    if (lane === "read") return this.observeReads < OBSERVE_READ_CONCURRENCY && this.reads < READ_CONCURRENCY;
+    if (lane === "delivery") return this.deliveryReads < DELIVERY_READ_CONCURRENCY && this.reads < READ_CONCURRENCY;
     if (this.active >= this.limit) return false;
     if (lane === "interactive" && this.interactive >= this.interactiveLimit) return false;
     if (lane === "background" && this.background >= this.backgroundLimit) return false;
@@ -87,8 +93,11 @@ export class ExecutionRuntime {
     while (!this.canTake(lane, executorId)) {
       await new Promise<void>((resolve) => this.waiters.push({ lane, executorId, resolve }));
     }
-    if (lane === "read") this.reads += 1;
-    else {
+    if (lane === "read" || lane === "delivery") {
+      this.reads += 1;
+      if (lane === "read") this.observeReads += 1;
+      else this.deliveryReads += 1;
+    } else {
       this.active += 1;
       if (lane === "interactive") this.interactive += 1;
       else this.background += 1;
@@ -97,8 +106,11 @@ export class ExecutionRuntime {
     try {
       return await work();
     } finally {
-      if (lane === "read") this.reads -= 1;
-      else {
+      if (lane === "read" || lane === "delivery") {
+        this.reads -= 1;
+        if (lane === "read") this.observeReads -= 1;
+        else this.deliveryReads -= 1;
+      } else {
         this.active -= 1;
         if (lane === "interactive") this.interactive -= 1;
         else this.background -= 1;

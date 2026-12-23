@@ -31,6 +31,38 @@ describe("architecture acceptance", () => {
     agent.close();
   });
 
+  it("keeps 100 ready chains moving when some reads hang and some executors stay offline", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-mix-"));
+    const kernel = new FakeKernel();
+    kernel.extraExecutors = Array.from({ length: 98 }, (_, index) => `inst-${index + 2}`);
+    let clock = new Date("2026-12-16T07:00:00.000Z");
+    const agent = new PersonalAgent({ dataDir, kernel, now: () => clock });
+    await agent.start();
+    for (let i = 0; i < 100; i += 1) {
+      const executorId = i === 0 ? "inst-a" : i === 1 ? "inst-b" : `inst-${i}`;
+      await agent.switchExecutor(executorId);
+      await agent.postMessage(`混合 ${i}`, `mix-${i}`);
+    }
+    const hungId = kernel.starts[0].returned.run_id;
+    let release;
+    kernel.holdGetRun = new Promise((resolve) => { release = resolve; });
+    kernel.holdGetRunId = hungId;
+    kernel.offline.add("inst-b");
+    const observing = agent.poll();
+    await waitFor(() => kernel.getRunHeld);
+    clock = new Date(clock.getTime() + 60_000);
+    await agent.poll();
+    for (let i = 2; i < 100; i += 1) {
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.client_id === `mix-${i}` && bubble.turn_state === "running"), true, `chain ${i}`);
+    }
+    assert.equal(kernel.peakGetRun > 1, true);
+    release();
+    kernel.holdGetRun = null;
+    kernel.holdGetRunId = null;
+    await observing;
+    agent.close();
+  });
+
   it("recovers the original start after a crash between claim and receipt", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     let release;
@@ -188,6 +220,10 @@ class FakeKernel {
     this.runs = new Map();
     this.sequence = 0;
     this.extraExecutors = [];
+    this.offline = new Set();
+    this.activeGetRun = 0;
+    this.peakGetRun = 0;
+    this.statusMoves = new Set();
   }
 
   async listExecutors() {
@@ -197,7 +233,7 @@ class FakeKernel {
       ...this.extraExecutors.map((id) => (
         { id, label: id, interactive: true, steer: true, continue: true, cancel: true, prompts: true }
       )),
-    ];
+    ].filter((item) => !this.offline.has(item.id));
   }
 
   async startRun(input) {
@@ -225,15 +261,35 @@ class FakeKernel {
     return { items: [], cursor: 0 };
   }
 
+  async itemMoves() {
+    return [];
+  }
+
+  async runMoves() {
+    const ids = [...this.statusMoves];
+    this.statusMoves.clear();
+    return ids;
+  }
+
   async getRun(runId) {
-    const run = this.runs.get(runId);
-    if (!run) {
-      const error = new Error("missing");
-      error.httpStatus = 404;
-      error.code = "not_found";
-      throw error;
+    this.activeGetRun += 1;
+    this.peakGetRun = Math.max(this.peakGetRun, this.activeGetRun);
+    try {
+      if (this.holdGetRun && (!this.holdGetRunId || this.holdGetRunId === runId)) {
+        this.getRunHeld = true;
+        await this.holdGetRun;
+      }
+      const run = this.runs.get(runId);
+      if (!run) {
+        const error = new Error("missing");
+        error.httpStatus = 404;
+        error.code = "not_found";
+        throw error;
+      }
+      return run;
+    } finally {
+      this.activeGetRun -= 1;
     }
-    return run;
   }
 
   async stopRun(runId) {

@@ -173,6 +173,8 @@ export class AgentStore {
       );
       CREATE UNIQUE INDEX IF NOT EXISTS bubbles_client
         ON bubbles (client_id) WHERE client_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS bubbles_pending
+        ON bubbles (role, turn_state);
       CREATE TABLE IF NOT EXISTS commands (
         command_id TEXT PRIMARY KEY,
         client_request_id TEXT NOT NULL,
@@ -220,6 +222,8 @@ export class AgentStore {
         WHERE state IN ('submitting', 'reconciling');
       CREATE INDEX IF NOT EXISTS attempts_due
         ON attempts (state, next_check_at);
+      CREATE INDEX IF NOT EXISTS commands_state
+        ON commands (state, operation);
       CREATE TABLE IF NOT EXISTS runs (
         run_id TEXT PRIMARY KEY,
         chain_id TEXT NOT NULL,
@@ -240,6 +244,10 @@ export class AgentStore {
         last_item_at TEXT,
         items_cursor INTEGER NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS runs_observe
+        ON runs (applied, status);
+      CREATE INDEX IF NOT EXISTS runs_front
+        ON runs (role, status, chain_id);
       CREATE TABLE IF NOT EXISTS tasks (
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL,
@@ -319,8 +327,41 @@ export class AgentStore {
     this.backfillDeliveryOrder();
     this.backfillCommands();
     this.backfillAttempts();
+    this.migrateDailyTryIdentity();
     this.recoverClaimedCommands();
     this.recoverClaimedAttempts();
+  }
+
+  /** Repair try-run records claimed as daily by the previous writer. Repeatable. */
+  migrateDailyTryIdentity(): void {
+    this.transaction(() => {
+      for (const command of this.commands()) {
+        const trySource = command.source_message_id.startsWith("try:");
+        let payload: { kind?: string; flowId?: string; commandId?: string } | null = null;
+        if (command.payload) {
+          try {
+            payload = JSON.parse(command.payload) as { kind?: string; flowId?: string; commandId?: string };
+          } catch {
+            payload = null;
+          }
+        }
+        const tryPayload = payload?.kind === "try";
+        if (!trySource && !tryPayload && command.operation !== "daily-try") continue;
+        const complete = trySource
+          && tryPayload
+          && Boolean(payload?.flowId)
+          && Boolean(command.client_request_id);
+        if (complete) {
+          if (command.operation !== "daily-try") {
+            this.updateCommand(command.command_id, { operation: "daily-try", waiting_reason: command.waiting_reason === "verify" ? null : command.waiting_reason });
+          }
+          this.db.prepare(`UPDATE attempts SET operation = 'daily-try' WHERE command_id = ? AND operation != 'daily-try'`).run(command.command_id);
+          continue;
+        }
+        if (command.state === "accepted" || command.state === "cancelled" || command.state === "rejected") continue;
+        this.updateCommand(command.command_id, { waiting_reason: "verify" });
+      }
+    });
   }
 
   /** Rows saved before feed order existed keep their previous created_at, key order. */
@@ -467,10 +508,7 @@ export class AgentStore {
 
   /** Pending user messages whose earlier sequence is already stored. */
   runnablePending(): BubbleRecord[] {
-    const waiting = new Set(this.pendingPlan().waiting.map((row) => row.id));
-    return this.bubbles()
-      .filter((row) => row.role === "user" && row.turn_state === "pending" && !waiting.has(row.id))
-      .sort(comparePending);
+    return this.pendingPlan().runnable;
   }
 
   /** Messages whose earlier sequence has not arrived yet. */
@@ -478,11 +516,13 @@ export class AgentStore {
     return this.pendingPlan().waiting;
   }
 
-  private pendingPlan(): { next: BubbleRecord | null; waiting: BubbleRecord[] } {
-    const pending = this.bubbles().filter((row) => row.role === "user" && row.turn_state === "pending");
-    const seqs = this.bubbles()
-      .filter((row) => row.role === "user" && row.seq != null)
-      .map((row) => row.seq!);
+  private pendingPlan(): { next: BubbleRecord | null; waiting: BubbleRecord[]; runnable: BubbleRecord[] } {
+    const pending = this.db.prepare(
+      `SELECT * FROM bubbles WHERE role = 'user' AND turn_state = 'pending'`,
+    ).all() as unknown as BubbleRecord[];
+    const seqs = (this.db.prepare(
+      `SELECT seq FROM bubbles WHERE role = 'user' AND seq IS NOT NULL`,
+    ).all() as Array<{ seq: number }>).map((row) => row.seq);
     let missing: number | null = null;
     if (seqs.length > 0) {
       const have = new Set(seqs);
@@ -500,7 +540,7 @@ export class AgentStore {
     const waitingIds = new Set(waiting.map((row) => row.id));
     const runnable = pending.filter((row) => !waitingIds.has(row.id));
     runnable.sort((left, right) => comparePending(left, right));
-    return { next: runnable[0] ?? null, waiting };
+    return { next: runnable[0] ?? null, waiting, runnable };
   }
 
   insertRun(row: RunRecord): void {
@@ -518,6 +558,22 @@ export class AgentStore {
     return this.db.prepare(`SELECT * FROM runs`).all() as unknown as RunRecord[];
   }
 
+  /** Runs that still need a status snapshot or an unfinished apply. */
+  openRuns(): RunRecord[] {
+    return this.db.prepare(`
+      SELECT * FROM runs
+      WHERE applied = 0 OR status NOT IN ('completed', 'failed', 'cancelled')
+    `).all() as unknown as RunRecord[];
+  }
+
+  /** Front runs that can still accept a steer or hold the chain. */
+  openFrontRuns(): RunRecord[] {
+    return this.db.prepare(`
+      SELECT * FROM runs
+      WHERE role = 'front' AND status NOT IN ('completed', 'failed', 'cancelled')
+    `).all() as unknown as RunRecord[];
+  }
+
   run(runId: string): RunRecord | null {
     return this.one<RunRecord>(`SELECT * FROM runs WHERE run_id = ?`, runId);
   }
@@ -532,21 +588,49 @@ export class AgentStore {
   ): void {
     const current = this.one<RunRecord>(`SELECT * FROM runs WHERE run_id = ?`, runId);
     if (!current) return;
+    const next = {
+      status: patch.status ?? current.status,
+      applied: patch.applied ?? current.applied,
+      apply_cursor: patch.apply_cursor ?? current.apply_cursor,
+      activity_seen: patch.activity_seen ?? current.activity_seen,
+      activity_state: patch.activity_state === undefined ? current.activity_state : patch.activity_state,
+      summary: patch.summary === undefined ? current.summary : patch.summary,
+      result_kind: patch.result_kind === undefined ? current.result_kind ?? null : patch.result_kind,
+      source_thread_id: patch.source_thread_id === undefined ? current.source_thread_id : patch.source_thread_id,
+      output_state: patch.output_state === undefined ? current.output_state : patch.output_state,
+      more_messages: patch.more_messages === undefined ? current.more_messages : patch.more_messages,
+      last_item_at: patch.last_item_at === undefined ? current.last_item_at : patch.last_item_at,
+      items_cursor: patch.items_cursor ?? current.items_cursor,
+    };
+    if (
+      next.status === current.status
+      && next.applied === current.applied
+      && next.apply_cursor === current.apply_cursor
+      && next.activity_seen === current.activity_seen
+      && next.activity_state === current.activity_state
+      && next.summary === current.summary
+      && next.result_kind === (current.result_kind ?? null)
+      && next.source_thread_id === current.source_thread_id
+      && next.output_state === current.output_state
+      && next.more_messages === current.more_messages
+      && next.last_item_at === current.last_item_at
+      && next.items_cursor === current.items_cursor
+    ) return;
     this.db.prepare(`
       UPDATE runs SET status = ?, applied = ?, apply_cursor = ?, activity_seen = ?, activity_state = ?, summary = ?, result_kind = ?, source_thread_id = ?, output_state = ?, more_messages = ?, last_item_at = ?, items_cursor = ? WHERE run_id = ?
     `).run(
-      patch.status ?? current.status,
-      patch.applied ?? current.applied,
-      patch.apply_cursor ?? current.apply_cursor,
-      patch.activity_seen ?? current.activity_seen,
-      patch.activity_state === undefined ? current.activity_state : patch.activity_state,
-      patch.summary === undefined ? current.summary : patch.summary,
-      patch.result_kind === undefined ? current.result_kind ?? null : patch.result_kind,
-      patch.source_thread_id === undefined ? current.source_thread_id : patch.source_thread_id,
-      patch.output_state === undefined ? current.output_state : patch.output_state,
-      patch.more_messages === undefined ? current.more_messages : patch.more_messages,
-      patch.last_item_at === undefined ? current.last_item_at : patch.last_item_at,
-      patch.items_cursor ?? current.items_cursor,
+      next.status,
+      next.applied,
+      next.apply_cursor,
+      next.activity_seen,
+      next.activity_state,
+      next.summary,
+      next.result_kind,
+      next.source_thread_id,
+      next.output_state,
+      next.more_messages,
+      next.last_item_at,
+      next.items_cursor,
       runId,
     );
   }
@@ -643,6 +727,10 @@ export class AgentStore {
     return this.db.prepare(`SELECT * FROM cards ORDER BY id`).all() as unknown as CardRecord[];
   }
 
+  cardsForRun(runId: string): CardRecord[] {
+    return this.db.prepare(`SELECT * FROM cards WHERE run_id = ? ORDER BY id`).all(runId) as unknown as CardRecord[];
+  }
+
   card(id: string): CardRecord | null {
     return this.one<CardRecord>(`SELECT * FROM cards WHERE id = ?`, id);
   }
@@ -687,6 +775,21 @@ export class AgentStore {
 
   commands(): CommandRecord[] {
     return this.db.prepare(`SELECT * FROM commands ORDER BY seq IS NULL, seq, created_at, command_id`).all() as unknown as CommandRecord[];
+  }
+
+  commandsInState(state: CommandState, operation?: CommandOperation): CommandRecord[] {
+    if (operation) {
+      return this.db.prepare(`
+        SELECT * FROM commands
+        WHERE state = ? AND operation = ?
+        ORDER BY seq IS NULL, seq, created_at, command_id
+      `).all(state, operation) as unknown as CommandRecord[];
+    }
+    return this.db.prepare(`
+      SELECT * FROM commands
+      WHERE state = ?
+      ORDER BY seq IS NULL, seq, created_at, command_id
+    `).all(state) as unknown as CommandRecord[];
   }
 
   insertCommand(row: CommandRecord): void {

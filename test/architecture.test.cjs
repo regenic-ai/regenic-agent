@@ -78,4 +78,40 @@ describe("architecture boundaries", () => {
     assert.equal(source("execution-runtime.ts").includes("runWithKernelSignal"), true);
     assert.equal(source("kernel.ts").includes("currentKernelSignal"), true);
   });
+
+  it("runs dispatch, observe, reconcile, and delivery as separate loops", () => {
+    const agent = source("agent.ts");
+    assert.equal(agent.includes("runDispatchLoop"), true);
+    assert.equal(agent.includes("runObserveLoop"), true);
+    assert.equal(agent.includes("runReconcileLoop"), true);
+    assert.equal(agent.includes("runDeliveryLoop"), true);
+    assert.equal(agent.includes("IndependentLoop"), true);
+    assert.equal(source("execution-runtime.ts").includes("DELIVERY_READ_CONCURRENCY"), true);
+    assert.equal(agent.includes('lane: RuntimeLane = "read"') || agent.includes('"delivery"'), true);
+  });
+
+  it("lets the committer run inside the current gate instead of waiting for itself", () => {
+    const agent = source("agent.ts");
+    const commit = agent.slice(agent.indexOf("private commitWork"), agent.indexOf("private async enqueue"));
+    assert.equal(commit.includes("this.gateContext.getStore()"), true);
+    assert.equal(commit.includes("owner === this.currentGate"), true);
+    assert.equal(source("receipt-reconciler.ts").includes("releaseWait"), true);
+  });
+
+  it("migrates leftover try-run identity and isolates incomplete records", () => {
+    const store = source("store.ts");
+    assert.equal(store.includes("migrateDailyTryIdentity"), true);
+    assert.equal(store.includes('waiting_reason: "verify"'), true);
+    assert.equal(source("agent.ts").includes("readDailyFlow"), true);
+  });
+
+  it("selects live item reads from due runs instead of scanning every cursor", () => {
+    assert.equal(source("store.ts").includes("openRuns()"), true);
+    assert.equal(source("store.ts").includes("runs_observe"), true);
+    assert.equal(source("conversation-sync.ts").includes("liveItemCursors"), true);
+    assert.equal(source("agent.ts").includes("liveRunsToRead"), true);
+    assert.equal(source("agent.ts").includes("liveRunsToSnapshot"), true);
+    assert.equal(source("agent.ts").includes("live_item_scan"), true);
+    assert.equal(source("agent.ts").includes("status_scan"), true);
+  });
 });

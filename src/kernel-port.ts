@@ -268,6 +268,12 @@ export interface KernelPort {
     flow: ReturnType<typeof import("./daily").dailyFlow>,
     original?: { app_id: string; session_id: string; request_id?: string },
   ): Promise<{ schedule: string } | void>;
+  /** Current saved receipt address. Used to refresh a confirmation after a conflict. */
+  readDailyFlow?(id: string): Promise<{
+    id: string;
+    schedule?: string;
+    report_to?: { app_id: string; session_id: string; request_id?: string };
+  } | null>;
   /** Run one new execution. The report target is the one this execution froze. */
   tryDailyFlow?(id: string, input?: { command_id?: string }): Promise<DailyTryResult | void>;
   listExecutors(): Promise<ExecutorChoice[]>;
@@ -288,6 +294,12 @@ export interface KernelPort {
    * This does not start a run and does not read run status.
    */
   itemMoves?(cursors: Array<{ runId: string; after: number }>): Promise<string[]>;
+  /**
+   * Open runs whose remote status moved.
+   * Absent when this kernel cannot report that. The caller then refreshes a
+   * bounded set of open snapshots. This does not start a run.
+   */
+  runMoves?(cursors: Array<{ runId: string; after: number }>): Promise<string[]>;
   /** Drop the item wake stream. Later item reads use the stored cursors. */
   close?(): void;
   /**
