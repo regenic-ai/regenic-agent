@@ -18,6 +18,8 @@ import { allowedActions, canCancelQueued, canRetargetQueued, classifyStartFailur
 import { type AttemptRecord } from "./command-attempt";
 import { ReceiptReconciler } from "./receipt-reconciler";
 import { ConversationLoop } from "./conversation-loop";
+import { ExecutionRuntime } from "./execution-runtime";
+import { claimDaily } from "./command-dispatcher";
 import { MemoryFiles } from "./memory";
 import { dropStoredOutgoing, readOutgoing, rememberOutgoing } from "./outbox";
 import { chatEnvelope, composeInstruction, displayReply, parseAgentText, parseLegacyAgentText, recentConversationContext, type AgentAction } from "./protocol";
@@ -83,6 +85,10 @@ export class PersonalAgent {
   private readonly kernel: KernelPort;
   private gate: Promise<void> = Promise.resolve();
   private releaseCurrent: (() => void) | null = null;
+  private gateSeq = 0;
+  private currentGate = 0;
+  private readonly liveGates = new Set<number>();
+  private readonly runtime = new ExecutionRuntime();
   private scheduled: Promise<void> | null = null;
   private followUp = false;
   private readonly sending = new Set<string>();
@@ -124,8 +130,9 @@ export class PersonalAgent {
     this.receipts = new ReceiptReconciler({
       store: this.store,
       kernel: this.kernel,
+      runtime: this.runtime,
       now: () => this.now(),
-      step: (work) => this.step(work),
+      commit: (work) => this.commitWork(work),
       applySteer: (bubbleId, receipt, attempt) => this.applySteer(bubbleId, receipt, attempt),
       commitStart: async (bubbleId, run, attempt) => {
         this.commitFrontRun(bubbleId, run, attempt);
@@ -139,10 +146,27 @@ export class PersonalAgent {
       holdDaily: (bubbleId, attempt, error) => this.loop.holdDaily(bubbleId, attempt, error),
       dailyOperationFor: (bubbleId) => {
         const bubble = this.store.bubble(bubbleId);
-        const daily = bubble ? dailyRequest(bubble.body) : null;
-        const executorId = bubble?.target_executor_id ?? this.store.meta("executor_id");
-        if (!bubble || !daily || !executorId) return null;
-        return this.dailyOperationFor(daily, bubble.id, executorId);
+        if (!bubble) return null;
+        const daily = dailyRequest(bubble.body);
+        const executorId = bubble.target_executor_id ?? this.store.meta("executor_id");
+        if (daily && executorId) return this.dailyOperationFor(daily, bubble.id, executorId);
+        const command = this.store.commandByBubble(bubble.id);
+        const attempt = command ? this.store.latestAttempt(command.command_id) : null;
+        if (!attempt?.payload) return null;
+        try {
+          const payload = JSON.parse(attempt.payload) as { time?: string; topic?: string; executorId?: string; flow?: DailyOperation["flow"] };
+          if (!payload.time || !payload.topic || !payload.executorId || !payload.flow) return null;
+          return {
+            id: bubble.id,
+            time: payload.time,
+            topic: payload.topic,
+            executorId: payload.executorId,
+            flow: payload.flow,
+            status: "pending",
+          };
+        } catch {
+          return null;
+        }
       },
     });
     const agent = this;
@@ -151,11 +175,13 @@ export class PersonalAgent {
       kernel: this.kernel,
       get executors() { return agent.executors; },
       get preferredExecutor() { return agent.preferredExecutor; },
-      step: (work) => this.step(work),
+      runtime: this.runtime,
+      commit: (work) => this.commitWork(work),
       observe: (run) => this.observe(run),
       consumeDailyChoice: (bubble) => this.consumeDailyChoice(bubble),
       dailyOperationFor: (daily, bubbleId, executorId) => this.dailyOperationFor(daily, bubbleId, executorId),
       finishDailyOperation: (operation, result) => this.finishDailyOperation(operation, result as never),
+      finishDailyChoice: (bubbleId, operation, result) => this.finishDailyChoice(bubbleId, operation, result),
       frontStart: (bubble) => this.frontStart(bubble),
       continueStillBound: (bubble, request) => this.continueStillBound(bubble, request),
       settleFrontStartError: (bubble, request, error, alreadySubmitted) => this.settleFrontStartError(bubble, request, error, alreadySubmitted),
@@ -932,62 +958,63 @@ export class PersonalAgent {
       routeExecutorId(bubble) ?? this.store.meta("executor_id") ?? undefined,
     );
     if (!daily || !executor) return false;
-    let reply: string;
-    try {
-      if (phrase === "保留原任务") {
-        this.store.setMeta("daily-choice", "");
-        reply = "原来的定时调研保持不变，报告仍发回原来的会话。";
-      } else if (phrase === "改投到这里" && choice.kind === "period") {
-        reply = `这个任务是${choice.schedule ?? "另一个周期"}，和每天 ${choice.time} 不是同一周期，没有改投。`;
-      } else if (phrase === "改投到这里") {
-        const retarget = this.kernel.retargetDailyFlow;
-        if (!retarget) throw new Error("核心不支持改投");
-        const flow = dailyFlow(daily, bubble.id, executor.id);
-        const saved = await this.step(() => retarget(choice.similarId, flow));
-        const schedule = saved?.schedule || choice.schedule || describeSchedule(flow.config.trigger);
-        const note = await this.triggerDaily(
-          choice.similarId,
-          this.dailyCommandId(choice.similarId, bubble.id),
-          flow.config.report_to,
-        );
-        this.rememberDaily({
-          id: bubble.id, time: daily.time, topic: daily.topic, executorId: executor.id,
-          flow, status: "confirmed", flowId: choice.similarId,
-        });
-        reply = `配置已保存。${schedule} 的任务已改投到这里。${note}`;
-      } else {
-        const ensure = this.kernel.ensureDailyFlow;
-        if (!ensure) throw new Error("核心不支持定时调研");
-        const pending = this.store.meta(dailyOperationKey(daily));
-        let operation: DailyOperation | undefined;
-        if (pending) {
-          try {
-            const saved = JSON.parse(pending) as DailyOperation;
-            if (saved.executorId === executor.id && saved.flow) operation = saved;
-          } catch {
-            operation = undefined;
-          }
-        }
-        const flow = operation?.flow ?? dailyFlow(daily, bubble.id, executor.id);
-        const result = await this.step(() => ensure(flow, { create: true }));
-        if (!result || result.outcome !== "confirmed" || !result.id) throw new Error("核心没有确认新建的任务");
-        const schedule = result.schedule || describeSchedule(flow.config.trigger);
-        const note = await this.triggerDaily(result.id, this.dailyCommandId(result.id, bubble.id), flow.config.report_to);
-        this.rememberDaily({
-          id: operation?.id ?? bubble.id, time: daily.time, topic: daily.topic,
-          executorId: executor.id, flow, status: "confirmed", flowId: result.id,
-        }, result.id);
-        reply = `配置已保存。已另建${schedule}（${flow.config.trigger.timezone}）调研。${note}`;
-      }
-    } catch (error) {
-      reply = "没有改动定时调研。" + (error instanceof Error ? error.message : "") + " 请重新发送每天的调研指令。";
+    if (phrase === "保留原任务" || (phrase === "改投到这里" && choice.kind === "period")) {
+      const reply = phrase === "保留原任务"
+        ? "原来的定时调研保持不变，报告仍发回原来的会话。"
+        : `这个任务是${choice.schedule ?? "另一个周期"}，和每天 ${choice.time} 不是同一周期，没有改投。`;
+      if (phrase === "保留原任务") this.store.setMeta("daily-choice", "");
+      this.store.transaction(() => {
+        this.store.setTurn(bubble.id, "done");
+        this.acceptLocalCommand(bubble.id);
+        this.system("text", reply, null, "daily-choice-" + bubble.id);
+      });
+      return true;
     }
-    this.store.transaction(() => {
-      this.store.setTurn(bubble.id, "done");
-      this.acceptLocalCommand(bubble.id);
-      this.system("text", reply, null, "daily-choice-" + bubble.id);
+    const operation = this.dailyOperationFor(daily, bubble.id, executor.id);
+    const flow = phrase === "另建一条"
+      ? operation.flow
+      : dailyFlow(daily, bubble.id, executor.id);
+    const attempt = claimDaily(this.store, bubble, { ...operation, flow }, {
+      kind: phrase === "另建一条" ? "recreate" : "retarget",
+      flow,
+      create: phrase === "另建一条",
+      similarId: choice.similarId,
     });
+    if (!attempt) return true;
+    this.loop.launchDaily(bubble.id, { ...operation, flow }, attempt);
     return true;
+  }
+
+  private async finishDailyChoice(bubbleId: string, operation: DailyOperation, result: unknown): Promise<string> {
+    const bubble = this.store.bubble(bubbleId);
+    const phrase = bubble?.body.trim();
+    const saved = result as { outcome?: string; id?: string; schedule?: string } | undefined;
+    if (phrase === "另建一条") {
+      if (!saved || saved.outcome !== "confirmed" || !saved.id) throw new Error("核心没有确认新建的任务");
+      const schedule = saved.schedule || describeSchedule(operation.flow.config.trigger);
+      this.rememberDaily({
+        ...operation,
+        status: "confirmed",
+        flowId: saved.id,
+      }, saved.id);
+      const note = await this.triggerDaily(saved.id, this.dailyCommandId(saved.id, bubbleId), operation.flow.config.report_to);
+      this.store.setMeta("daily-choice", "");
+      return `配置已保存。已另建${schedule}（${operation.flow.config.trigger.timezone}）调研。${note}`;
+    }
+    const command = this.store.commandByBubble(bubbleId);
+    const attempt = command ? this.store.latestAttempt(command.command_id) : null;
+    const payload = attempt?.payload ? JSON.parse(attempt.payload) as { similarId?: string } : {};
+    const flowId = payload.similarId;
+    if (!flowId) throw new Error("原来的定时任务没有编号，没有改投");
+    const schedule = saved?.schedule || describeSchedule(operation.flow.config.trigger);
+    this.rememberDaily({
+      ...operation,
+      status: "confirmed",
+      flowId,
+    }, flowId);
+    const note = await this.triggerDaily(flowId, this.dailyCommandId(flowId, bubbleId), operation.flow.config.report_to);
+    this.store.setMeta("daily-choice", "");
+    return `配置已保存。${schedule} 的任务已改投到这里。${note}`;
   }
 
   private async pump(): Promise<void> {
@@ -2882,23 +2909,35 @@ export class PersonalAgent {
     });
   }
 
+  private commitWork(work: () => void | Promise<void>): Promise<void> {
+    return this.enqueue(async () => {
+      await work();
+    });
+  }
+
   private async enqueue<T>(work: () => Promise<T>): Promise<T> {
     const previous = this.gate;
     let release!: () => void;
     this.gate = new Promise((resolve) => { release = resolve; });
     await previous;
+    const owner = ++this.gateSeq;
+    this.currentGate = owner;
+    this.liveGates.add(owner);
     this.releaseCurrent = release;
     try {
       return await work();
     } finally {
       const unlock = this.releaseCurrent ?? release;
       this.releaseCurrent = null;
+      this.liveGates.delete(owner);
+      if (this.currentGate === owner) this.currentGate = 0;
       unlock();
     }
   }
 
   /** Let a stored message land while the executor call is still running. */
   private async step<T>(work: () => Promise<T>): Promise<T> {
+    const owner = this.currentGate;
     const unlock = this.releaseCurrent;
     if (!unlock) return work();
     this.releaseCurrent = null;
@@ -2906,11 +2945,13 @@ export class PersonalAgent {
     try {
       return await work();
     } finally {
-      const previous = this.gate;
-      let release!: () => void;
-      this.gate = new Promise((resolve) => { release = resolve; });
-      await previous;
-      this.releaseCurrent = release;
+      if (this.liveGates.has(owner)) {
+        const previous = this.gate;
+        let release!: () => void;
+        this.gate = new Promise((resolve) => { release = resolve; });
+        await previous;
+        this.releaseCurrent = release;
+      }
     }
   }
 }

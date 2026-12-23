@@ -1,5 +1,6 @@
-import { DISPATCH_TIMEOUT_MS, withTimeout, type AttemptRecord } from "./command-attempt";
+import type { AttemptRecord } from "./command-attempt";
 import type { DailyOperation } from "./daily";
+import type { ExecutionRuntime } from "./execution-runtime";
 import type { DailyFlowResult, InputReceipt, KernelPort, RunSnapshot, StartRunInput } from "./kernel";
 import { serializeStartRequest } from "./start-request";
 import type { AgentStore, BubbleRecord, RunRecord } from "./store";
@@ -7,7 +8,7 @@ import type { AgentStore, BubbleRecord, RunRecord } from "./store";
 export interface DispatchHost {
   store: AgentStore;
   kernel: KernelPort;
-  step: <T>(work: () => Promise<T>) => Promise<T>;
+  runtime: ExecutionRuntime;
 }
 
 /** Persist the start claim and frozen attempt before the kernel call. */
@@ -39,20 +40,42 @@ export function claimStart(store: AgentStore, bubbleId: string, request: StartRu
   return command ? store.unresolvedAttempt(command.command_id) : null;
 }
 
+export interface DailyAttemptPayload {
+  kind?: "create" | "recreate" | "retarget" | "try";
+  flow: DailyOperation["flow"];
+  executorId: string;
+  bubbleId: string;
+  clientRequestId: string;
+  time: string;
+  topic: string;
+  similarId?: string;
+  create?: boolean;
+  flowId?: string;
+  commandId?: string;
+  reportTo?: DailyOperation["flow"]["config"]["report_to"];
+}
+
 /** Persist the daily-create claim and frozen flow before the kernel call. */
 export function claimDaily(
   store: AgentStore,
   bubble: BubbleRecord,
   operation: DailyOperation,
+  extra: Partial<DailyAttemptPayload> = {},
 ): AttemptRecord | null {
   const payload = JSON.stringify({
-    flow: operation.flow,
+    kind: extra.kind ?? "create",
+    flow: extra.flow ?? operation.flow,
     executorId: operation.executorId,
     bubbleId: bubble.id,
     clientRequestId: bubble.client_request_id ?? `turn-${bubble.id}`,
     time: operation.time,
     topic: operation.topic,
-  });
+    similarId: extra.similarId,
+    create: extra.create ?? false,
+    flowId: extra.flowId,
+    commandId: extra.commandId,
+    reportTo: extra.reportTo,
+  } satisfies DailyAttemptPayload);
   let claimed = false;
   store.transaction(() => {
     claimed = store.claimStartAttempt(bubble.id, payload, {
@@ -106,36 +129,9 @@ export function claimSteer(
   return command ? store.unresolvedAttempt(command.command_id) : null;
 }
 
-export async function dispatchStart(host: DispatchHost, attempt: AttemptRecord): Promise<RunSnapshot> {
-  const request = JSON.parse(attempt.payload) as StartRunInput;
-  return withTimeout(host.step(() => host.kernel.startRun({
-    chainId: request.chainId,
-    executorId: request.executorId,
-    task: request.task,
-    clientRequestId: attempt.client_request_id,
-    ...(request.context ? { context: request.context } : {}),
-    ...(request.continue ? { continue: true } : {}),
-  })), DISPATCH_TIMEOUT_MS);
-}
-
-export async function dispatchSteer(host: DispatchHost, attempt: AttemptRecord): Promise<InputReceipt> {
-  const payload = JSON.parse(attempt.payload) as { text: string };
-  if (!attempt.target_run_id) throw new Error("steer attempt missing target run");
-  return withTimeout(host.step(() => host.kernel.steerRun(attempt.target_run_id!, {
-    text: payload.text,
-    clientRequestId: attempt.client_request_id,
-  })), DISPATCH_TIMEOUT_MS);
-}
-
-export async function dispatchDaily(host: DispatchHost, attempt: AttemptRecord): Promise<DailyFlowResult | void> {
-  if (!host.kernel.ensureDailyFlow) throw new Error("核心不支持定时调研");
-  const payload = JSON.parse(attempt.payload) as { flow: DailyOperation["flow"] };
-  return withTimeout(host.step(() => host.kernel.ensureDailyFlow!(payload.flow)), DISPATCH_TIMEOUT_MS);
-}
-
 export function startDispatch(host: DispatchHost, attempt: AttemptRecord): Promise<RunSnapshot> {
   const request = JSON.parse(attempt.payload) as StartRunInput;
-  return host.step(() => host.kernel.startRun({
+  return host.runtime.invoke(`start:${attempt.attempt_id}`, () => host.kernel.startRun({
     chainId: request.chainId,
     executorId: request.executorId,
     task: request.task,
@@ -148,8 +144,26 @@ export function startDispatch(host: DispatchHost, attempt: AttemptRecord): Promi
 export function steerDispatch(host: DispatchHost, attempt: AttemptRecord): Promise<InputReceipt> {
   const payload = JSON.parse(attempt.payload) as { text: string };
   if (!attempt.target_run_id) throw new Error("steer attempt missing target run");
-  return host.step(() => host.kernel.steerRun(attempt.target_run_id!, {
+  return host.runtime.invoke(`steer:${attempt.attempt_id}`, () => host.kernel.steerRun(attempt.target_run_id!, {
     text: payload.text,
     clientRequestId: attempt.client_request_id,
   }));
+}
+
+export function dispatchDaily(host: DispatchHost, attempt: AttemptRecord): Promise<unknown> {
+  const payload = JSON.parse(attempt.payload) as DailyAttemptPayload;
+  if (payload.kind === "retarget") {
+    if (!host.kernel.retargetDailyFlow) throw new Error("核心不支持改投");
+    if (!payload.similarId) throw new Error("原来的定时任务没有编号，没有改投");
+    return host.runtime.invoke(`daily:${attempt.attempt_id}`, () => host.kernel.retargetDailyFlow!(payload.similarId!, payload.flow));
+  }
+  if (payload.kind === "try") {
+    if (!host.kernel.tryDailyFlow) throw new Error("核心不支持试跑");
+    if (!payload.flowId) throw new Error("定时任务没有编号");
+    return host.runtime.invoke(`daily-try:${attempt.attempt_id}`, () => host.kernel.tryDailyFlow!(payload.flowId!, {
+      command_id: payload.commandId,
+    }));
+  }
+  if (!host.kernel.ensureDailyFlow) throw new Error("核心不支持定时调研");
+  return host.runtime.invoke(`daily:${attempt.attempt_id}`, () => host.kernel.ensureDailyFlow!(payload.flow, payload.create ? { create: true } : undefined));
 }

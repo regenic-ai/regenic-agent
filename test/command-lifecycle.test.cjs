@@ -774,6 +774,151 @@ describe("command lifecycle", () => {
     assert.equal(steered.kernel.inputs.filter((item) => item.text === "A 追加悬挂").length, 1);
     steered.agent.close();
   });
+
+  it("keeps the assistant usable after a hung start returns late", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.switchExecutor("inst-b");
+    let release;
+    kernel.holdStart = new Promise((resolve) => { release = resolve; });
+    kernel.holdStartExecutor = "inst-b";
+    const first = agent.acceptMessage("A 先启动", "late-start-a").then(() => agent.poll());
+    await waitFor(() => kernel.holdStarted);
+    await agent.switchExecutor("inst-a");
+    await agent.acceptMessage("B 随后启动", "late-start-b");
+    const pumping = agent.poll();
+    await new Promise((resolve) => setTimeout(resolve, 2300));
+    assert.equal(kernel.starts.some((item) => item.task.includes("B 随后启动")), true);
+    await first;
+    await pumping;
+    release();
+    kernel.holdStart = null;
+    kernel.holdStartExecutor = null;
+    await waitFor(() => kernel.starts.some((item) => item.task.includes("A 先启动")));
+    await withDeadline(agent.acceptMessage("C 迟到后继续", "late-start-c"), 1500);
+    await withDeadline(agent.switchExecutor("inst-b"), 1500);
+    await withDeadline(agent.poll(), 1500);
+    assert.equal(kernel.starts.filter((item) => item.task.includes("A 先启动")).length, 1);
+    assert.equal(kernel.starts.some((item) => item.task.includes("B 随后启动")), true);
+    agent.close();
+  });
+
+  it("claims daily recreate and retarget before kernel I/O, and keeps config after a failed try", async () => {
+    const created = await openAgent();
+    created.kernel.ensureDailyFlow = async (flow, options) => {
+      created.kernel.dailyCalls += 1;
+      if (!options?.create) return { outcome: "similar", id: "flow-similar", schedule: "每天 09:00" };
+      created.kernel.dailyStarted = true;
+      if (created.kernel.holdDaily) {
+        const held = await created.kernel.holdDaily;
+        created.kernel.holdDaily = null;
+        return held ?? { outcome: "confirmed", id: "flow-new", schedule: "每天 09:00" };
+      }
+      return { outcome: "confirmed", id: "flow-new", schedule: "每天 09:00" };
+    };
+    await created.agent.postMessage("每天 09:00 调研 另建竞态", "daily-similar");
+    let releaseCreate;
+    created.kernel.holdDaily = new Promise((resolve) => { releaseCreate = resolve; });
+    const recreating = created.agent.postMessage("另建一条", "daily-recreate");
+    await waitFor(() => created.kernel.dailyStarted);
+    const recreateBubble = created.agent.snapshot().bubbles.find((bubble) => bubble.client_id === "daily-recreate");
+    const cancelDuringCreate = created.agent.cancelQueued(recreateBubble.id).then(() => "cancelled", (error) => error);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    releaseCreate({ outcome: "confirmed", id: "flow-new", schedule: "每天 09:00" });
+    created.kernel.holdDaily = null;
+    const cancelResult = await cancelDuringCreate;
+    await recreating;
+    assert.notEqual(cancelResult, "cancelled");
+    assert.equal(created.agent.snapshot().bubbles.find((bubble) => bubble.client_id === "daily-recreate").turn_state, "done");
+    created.agent.close();
+
+    const cancelled = await openAgent();
+    cancelled.kernel.ensureDailyFlow = async (_flow, options) => {
+      cancelled.kernel.dailyCalls += 1;
+      if (!options?.create) return { outcome: "similar", id: "flow-similar", schedule: "每天 09:00" };
+      cancelled.kernel.dailyCalls += 1;
+      return { outcome: "confirmed", id: "flow-new", schedule: "每天 09:00" };
+    };
+    await cancelled.agent.postMessage("每天 09:00 调研 另建取消", "daily-similar-cancel");
+    let releaseList;
+    cancelled.kernel.holdListExecutors = new Promise((resolve) => { releaseList = resolve; });
+    await cancelled.agent.acceptMessage("另建一条", "daily-recreate-cancel");
+    await waitFor(() => cancelled.kernel.listHeld);
+    const queued = cancelled.agent.snapshot().bubbles.find((bubble) => bubble.client_id === "daily-recreate-cancel");
+    const cancelling = cancelled.agent.cancelQueued(queued.id);
+    await waitFor(() => cancelled.agent.snapshot().bubbles.find((bubble) => bubble.client_id === "daily-recreate-cancel")?.turn_state === "cancelled");
+    releaseList();
+    cancelled.kernel.holdListExecutors = null;
+    await cancelling;
+    await cancelled.agent.poll();
+    assert.equal(cancelled.agent.snapshot().bubbles.find((bubble) => bubble.client_id === "daily-recreate-cancel").turn_state, "cancelled");
+    assert.equal(cancelled.agent.snapshot().bubbles.some((bubble) => String(bubble.body).includes("已另建")), false);
+    cancelled.agent.close();
+
+    const retargeted = await openAgent();
+    retargeted.kernel.ensureDailyFlow = async () => ({ outcome: "similar", id: "flow-similar", schedule: "每天 09:00" });
+    retargeted.kernel.retargetDailyFlow = async () => {
+      retargeted.kernel.retargetStarted = true;
+      if (retargeted.kernel.holdRetarget) {
+        await retargeted.kernel.holdRetarget;
+        retargeted.kernel.holdRetarget = null;
+      }
+      return { schedule: "每天 09:00" };
+    };
+    retargeted.kernel.tryDailyFlow = async () => {
+      throw new Error("试跑失败");
+    };
+    await retargeted.agent.postMessage("每天 09:00 调研 改投竞态", "daily-similar-retarget");
+    let releaseRetarget;
+    retargeted.kernel.holdRetarget = new Promise((resolve) => { releaseRetarget = resolve; });
+    const moving = retargeted.agent.postMessage("改投到这里", "daily-retarget");
+    await waitFor(() => retargeted.kernel.retargetStarted);
+    const retargetBubble = retargeted.agent.snapshot().bubbles.find((bubble) => bubble.client_id === "daily-retarget");
+    const cancelDuringRetarget = retargeted.agent.cancelQueued(retargetBubble.id).then(() => "cancelled", (error) => error);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    releaseRetarget();
+    retargeted.kernel.holdRetarget = null;
+    const retargetCancel = await cancelDuringRetarget;
+    await moving;
+    assert.notEqual(retargetCancel, "cancelled");
+    const moved = retargeted.agent.snapshot().bubbles.find((bubble) => bubble.client_id === "daily-retarget");
+    assert.equal(moved.turn_state, "done");
+    assert.equal(retargeted.agent.snapshot().bubbles.some((bubble) => String(bubble.body).includes("配置已保存")), true);
+    assert.equal(retargeted.agent.snapshot().bubbles.some((bubble) => String(bubble.body).includes("没有改动定时调研")), false);
+    retargeted.agent.close();
+  });
+
+  it("keeps one real in-flight receipt query across timeout and backoff", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-cmd-"));
+    const kernel = new FakeKernel();
+    let clock = new Date("2026-12-16T07:00:00.000Z");
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => clock,
+    });
+    await agent.start();
+    await agent.switchExecutor("inst-b");
+    await agent.postMessage("在跑", "inflight-live");
+    kernel.loseNextSteer = true;
+    await agent.postMessage("追加核对", "inflight-steer");
+    let release;
+    kernel.hangGetInput = new Promise((resolve) => { release = resolve; });
+    clock = new Date(clock.getTime() + 60_000);
+    const firstCheck = agent.poll();
+    await waitFor(() => kernel.inputChecks.length >= 1);
+    await new Promise((resolve) => setTimeout(resolve, 2300));
+    clock = new Date(clock.getTime() + 60_000);
+    const secondCheck = agent.poll();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(kernel.inputChecks.length, 1);
+    release({ status: "delivered" });
+    kernel.hangGetInput = null;
+    await firstCheck;
+    await secondCheck;
+    await agent.poll();
+    assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "inflight-steer").turn_state, "done");
+    agent.close();
+  });
 });
 
 async function openAgent() {
@@ -820,12 +965,26 @@ function uniqueStarts(kernel, requestId) {
   return [...seen.values()];
 }
 
-async function waitFor(check) {
-  for (let i = 0; i < 50; i += 1) {
+async function waitFor(check, rounds = 50) {
+  for (let i = 0; i < rounds; i += 1) {
     if (check()) return;
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   throw new Error("timed out");
+}
+
+async function withDeadline(work, ms) {
+  let timer;
+  try {
+    return await Promise.race([
+      work,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("assistant blocked")), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 async function readMemory(dataDir) {
@@ -977,7 +1136,7 @@ class FakeKernel {
     return found ? { status: found.status ?? "delivered" } : null;
   }
 
-  ensureDailyFlow = async (flow) => {
+  ensureDailyFlow = async (flow, options) => {
     this.dailyStarted = true;
     if (this.holdDaily) {
       const held = await this.holdDaily;
