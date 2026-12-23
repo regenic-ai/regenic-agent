@@ -1,18 +1,34 @@
 import { dailyFlow, dailyOperationKey, dailyRequest, dailyTitleKey, describeSchedule, type DailyOperation } from "./daily";
+import { dailyChoiceOptions, type DailyChoice } from "./daily-choice";
+import type { DailyAttemptPayload } from "./command-dispatcher";
+import { CommandCommitter } from "./command-commit";
+import { CommandService } from "./command-service";
+import { IndependentLoop } from "./assistant-loops";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
-import { openItemCursors, runsToRead, type ItemCursor } from "./conversation-sync";
+import { adoptExecutor, chainDay, openFrontChain } from "./conversation-router";
+import { liveItemCursors, openItemCursors, runsToRead, type ItemCursor } from "./conversation-sync";
 import { DELIVERY_READ_LIMIT, DeliverySync } from "./delivery-sync";
 import { deliveryFeedAction, nextDeliveryDelay } from "./delivery-state";
-import { KernelRequestError, sourceClaim, sourceOutputUnresolved, sourceRequestId, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type DailyFlowResult, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput } from "./kernel";
+import { KernelRequestError, sameReportTarget, sourceClaim, sourceOutputUnresolved, sourceRequestId, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type DailyFlowResult, type DailyTryResult, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput } from "./kernel";
 import type { EntryProjection } from "./projection";
 import { MessageProjector, collectResults } from "./message-projector";
 import { nextTaskFace } from "./task-state";
-import { parseStartRequest } from "./start-request";
+import { arrivedAnswer, mayExecute, resolveOutcome } from "./outcome";
+import { parseStartRequest, serializeStartRequest, startRequestId } from "./start-request";
+import { bubbleRoute, routeExecutorId } from "./message-route";
+import { EXECUTOR_WAIT_NOTE, QUEUED_CANCEL_NOTE } from "./message-scheduler";
+import { allowedActions, canCancelQueued, canRetargetQueued, classifyStartFailure } from "./run-reconciler";
+import { type AttemptRecord } from "./command-attempt";
+import { ReceiptReconciler } from "./receipt-reconciler";
+import { ConversationLoop } from "./conversation-loop";
+import { ExecutionRuntime, type RuntimeLane } from "./execution-runtime";
+import { claimDaily } from "./command-dispatcher";
 import { MemoryFiles } from "./memory";
 import { dropStoredOutgoing, readOutgoing, rememberOutgoing } from "./outbox";
-import { chatEnvelope, composeInstruction, parseAgentText, parseLegacyAgentText, recentConversationContext, type AgentAction } from "./protocol";
+import { chatEnvelope, composeInstruction, displayReply, parseAgentText, parseLegacyAgentText, recentConversationContext, type AgentAction } from "./protocol";
 import {
   protocolFollowUp,
   protocolQuestion,
@@ -25,6 +41,7 @@ import {
   AgentStore,
   type BubbleRecord,
   type CardRecord,
+  type CommandRecord,
   type DeliveryRecord,
   type RunRecord,
   type TaskRecord,
@@ -32,11 +49,8 @@ import {
 
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 const RELEASED = new Set(["released", "left"]);
-const NEXT_TURN_NOTE = "这一轮结束后接着处理";
-const CHECKING_NOTE = "正在核对";
 const APPLY_WAIT_NOTE = "结果还没写完，正在重试";
 const START_WAIT_NOTE = "还没发出去，正在重试";
-const SEQUENCE_WAIT_NOTE = "等更早发出的消息";
 const SEND_UNCONFIRMED_NOTE = "结果还没确认，先看原会话";
 const UNCONFIRMED_SEND = new Set(["send_uncertain", "send_recovery_unavailable"]);
 const FRONT_TURN_LIMIT = 200;
@@ -51,7 +65,7 @@ export class AgentError extends Error {
 export interface AgentSnapshot {
   executor_id: string | null;
   executors: ExecutorChoice[];
-  bubbles: Array<BubbleRecord & { projection?: EntryProjection }>;
+  bubbles: Array<BubbleRecord & { projection?: EntryProjection; allowed_actions?: string[] }>;
   activities: Array<{
     bubble_id: string;
     state: "pending" | "working" | "waiting" | "unresolved" | "ended" | "failed";
@@ -77,19 +91,53 @@ export class PersonalAgent {
   private readonly kernel: KernelPort;
   private gate: Promise<void> = Promise.resolve();
   private releaseCurrent: (() => void) | null = null;
+  private stepHolds = 0;
+  private stepOwner = 0;
+  private gateSeq = 0;
+  private currentGate = 0;
+  private readonly liveGates = new Set<number>();
+  private readonly gateContext = new AsyncLocalStorage<number>();
+  private readonly runtime = new ExecutionRuntime();
+  private readonly commands: CommandService;
+  private readonly committer: CommandCommitter;
   private scheduled: Promise<void> | null = null;
+  private dispatching: Promise<void> | null = null;
+  private observing: Promise<void> | null = null;
+  private reconciling: Promise<void> | null = null;
+  private delivering: Promise<void> | null = null;
+  private receiptHorizon = new Set<string>();
+  private knownAttempts = new Set<string>();
+  private holdReceiptHorizon = false;
+  private closed = false;
+  private readonly dispatchLoop: IndependentLoop;
+  private readonly observeLoop: IndependentLoop;
+  private readonly reconcileLoop: IndependentLoop;
+  private readonly deliveryLoop: IndependentLoop;
+  private observeBlocked = 0;
+  private readonly observingRuns = new Map<string, Promise<void>>();
+  private readonly observingItems = new Map<string, Promise<void>>();
+  private readonly checkingAnswers = new Map<string, Promise<void>>();
   private followUp = false;
+  private followSeq = 0;
+  private waitedFollow = 0;
+  private readonly followWaiters: Array<() => void> = [];
   private readonly sending = new Set<string>();
   private readonly stopping = new Set<string>();
   /** Item cursors already listed in this poll, so a sealed run is not read twice. */
   private readonly pulledCursors = new Set<string>();
   /** Runs whose snapshot was already fetched in this poll. */
   private readonly snappedRuns = new Set<string>();
+  /** Status and item wakes already collected in this observe cycle. */
+  private wakeCache: string[] | null | undefined;
   private preferredExecutor: string | null = null;
+  /** Chain reserved while a switch is loading, so messages queued then keep the new conversation. */
+  private switchChain: string | null = null;
   private executors: ExecutorChoice[] = [];
   private sequence = 0;
   private readonly messages: MessageProjector;
   private readonly deliveries: DeliverySync;
+  private readonly receipts: ReceiptReconciler;
+  private readonly loop: ConversationLoop;
   private deliveryFailures = 0;
   private deliveryRetryAt = 0;
 
@@ -106,11 +154,70 @@ export class PersonalAgent {
     this.timeZone = options.timeZone?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai";
     this.createId = options.createId ?? randomUUID;
     this.store = new AgentStore(join(options.dataDir, "agent.db"));
+    this.commands = new CommandService(this.store, () => this.stamp());
+    this.committer = new CommandCommitter(this.store, () => this.now());
+    this.dispatchLoop = new IndependentLoop(() => this.runDispatchLoop());
+    this.observeLoop = new IndependentLoop(() => this.runObserveLoop());
+    this.reconcileLoop = new IndependentLoop(() => this.runReconcileLoop());
+    this.deliveryLoop = new IndependentLoop(() => this.runDeliveryLoop());
     this.messages = new MessageProjector(this.store, () => this.stamp(),
       (body, taskId, id) => this.system("text", body, taskId, id));
     this.deliveries = new DeliverySync(this.store, () => this.stamp(),
       (body, id) => this.system("text", body, null, id));
     this.memory = new MemoryFiles(options.dataDir);
+    this.receipts = new ReceiptReconciler({
+      store: this.store,
+      kernel: this.kernel,
+      runtime: this.runtime,
+      now: () => this.now(),
+      commit: (work) => this.commitWork(work),
+      releaseWait: (work) => this.step(work),
+      applySteer: (bubbleId, receipt, attempt) => this.applySteer(bubbleId, receipt, attempt),
+      commitStart: async (bubbleId, run, attempt) => {
+        this.commitFrontRun(bubbleId, run, attempt);
+        await this.observe(run);
+      },
+      settleStartError: (bubbleId, request, error) => {
+        const bubble = this.store.bubble(bubbleId);
+        if (bubble) this.settleFrontStartError(bubble, request, error, true);
+      },
+      commitDaily: (bubbleId, operation, result, attempt) => this.loop.commitDaily(bubbleId, operation, result, attempt),
+      commitDailyTry: (bubbleId, payload, result, attempt) => this.loop.commitDailyTry(bubbleId, payload, result, attempt),
+      holdDaily: (bubbleId, attempt, error) => this.loop.holdDaily(bubbleId, attempt, error),
+      conflictDaily: (bubbleId, attempt) => this.conflictDaily(bubbleId, attempt),
+      failDaily: (bubbleId, attempt, error) => this.failDaily(bubbleId, attempt, error),
+      dailyOperationFor: (bubbleId) => this.commands.dailyOperationFromBubble(bubbleId),
+    });
+    const agent = this;
+    this.loop = new ConversationLoop({
+      store: this.store,
+      kernel: this.kernel,
+      get executors() { return agent.executors; },
+      get preferredExecutor() { return agent.preferredExecutor; },
+      runtime: this.runtime,
+      commit: (work) => this.commitWork(work),
+      observe: (run) => this.observe(run),
+      consumeDailyChoice: (bubble) => this.consumeDailyChoice(bubble),
+      dailyOperationFor: (daily, bubbleId, executorId) => this.commands.dailyOperationFor(daily, bubbleId, executorId),
+      dailyOperationFromBubble: (bubbleId) => this.commands.dailyOperationFromBubble(bubbleId),
+      finishDailyOperation: (operation, result) => this.finishDailyOperation(operation, result as never),
+      finishDailyChoice: (bubbleId, operation, result) => this.finishDailyChoice(bubbleId, operation, result),
+      conflictDaily: (bubbleId, attempt) => this.conflictDaily(bubbleId, attempt),
+      failDaily: (bubbleId, attempt, error) => this.failDaily(bubbleId, attempt, error),
+      finishDailyTry: (bubbleId, payload, result) => this.finishDailyTry(bubbleId, payload, result),
+      queueDailyTry: (bubbleId, operation, flowId) => this.queueDailyTry(bubbleId, operation, flowId),
+      releaseWait: (work) => this.step(work),
+      detach: (work) => this.gateContext.exit(work),
+      waitForFollowUp: () => this.waitForFollowUp(),
+      frontStart: (bubble) => this.frontStart(bubble),
+      continueStillBound: (bubble, request) => this.continueStillBound(bubble, request),
+      settleFrontStartError: (bubble, request, error, alreadySubmitted) => this.settleFrontStartError(bubble, request, error, alreadySubmitted),
+      rememberRun: (snapshot, role, bubbleId, taskId) => this.rememberRun(snapshot, role, bubbleId, taskId),
+      system: (kind, body, taskId, id) => this.system(kind, body, taskId, id),
+      acceptLocalCommand: (bubbleId) => this.acceptLocalCommand(bubbleId),
+      currentRoute: () => this.currentRoute(),
+      now: () => this.now(),
+    });
   }
 
   private readonly now: () => Date;
@@ -118,6 +225,7 @@ export class PersonalAgent {
   private readonly createId: () => string;
 
   close(): void {
+    this.closed = true;
     this.kernel.close?.();
     this.store.close();
   }
@@ -127,6 +235,7 @@ export class PersonalAgent {
     this.recoverEmptyResultNotices();
     this.recoverUnresolved();
     this.recoverLaterMessages();
+    this.recoverClosedContinues();
     await this.poll();
   }
 
@@ -139,6 +248,11 @@ export class PersonalAgent {
    */
   private recoverEmptyResultNotices(): void {
     for (const run of this.store.runs()) {
+      if (run.role === "front" && run.applied === 1 && run.result_kind === "empty") {
+        this.clearEmptyResult(run.run_id);
+        this.retireEmptyNotices(run);
+        continue;
+      }
       if (!this.pendingEmptyRun(run)) continue;
       this.showEmptyResult(run);
     }
@@ -155,7 +269,10 @@ export class PersonalAgent {
 
   /** Replies that arrived after the first verified result. Restart shows each once. */
   private recoverLaterMessages(): void {
-    for (const run of this.store.runs()) this.messages.showAdditional(run);
+    for (const run of this.store.runs()) {
+      this.messages.showAdditional(run);
+      this.retireEmptyNotices(run);
+    }
   }
 
   /** Restore replies that the old parser mistook for a trailing NOTE directive. */
@@ -188,13 +305,14 @@ export class PersonalAgent {
       this.store.transaction(() => {
         for (const item of items) {
           if (this.store.bubbleByClient(item.clientId)) continue;
-          this.store.insertBubble(this.userBubble(item.text, item.clientId, this.nextUserSeq()));
-          this.followUp = true;
+          this.insertUserTurn(this.userBubble(item.text, item.clientId, this.nextUserSeq()));
+          this.markFollowUp();
         }
       });
       this.dropCommittedOutgoing();
     });
-    this.kick();
+    if (!this.holdReceiptHorizon) this.receiptHorizon = this.pendingReceiptIds();
+    this.dispatchLoop.kick();
   }
 
   async acceptMessage(text: string, clientId: string): Promise<void> {
@@ -202,13 +320,43 @@ export class PersonalAgent {
   }
 
   async postMessage(text: string, clientId: string): Promise<void> {
-    await this.acceptMessage(text, clientId);
-    await this.poll();
+    const nested = this.holdReceiptHorizon;
+    if (!nested) {
+      this.receiptHorizon = this.pendingReceiptIds();
+      this.knownAttempts = this.knownAttemptIds();
+      this.holdReceiptHorizon = true;
+    }
+    try {
+      await this.acceptMessage(text, clientId);
+      await this.waitLoop(this.dispatchLoop);
+      if (this.pendingReceiptIds().size === 0) return;
+      this.reconcileLoop.kick();
+      await this.waitLoop(this.reconcileLoop);
+      this.dispatchLoop.kick();
+      await this.waitLoop(this.dispatchLoop);
+    } finally {
+      if (!nested) this.holdReceiptHorizon = false;
+    }
   }
 
   async poll(): Promise<void> {
+    if (!this.holdReceiptHorizon) {
+      this.receiptHorizon = this.pendingReceiptIds();
+      this.knownAttempts = this.knownAttemptIds();
+    }
+    const observeInFlight = this.observeLoop.current;
     this.kick();
-    if (this.scheduled) await this.scheduled;
+    await this.waitLoop(this.dispatchLoop);
+    await this.waitLoop(this.reconcileLoop);
+    await this.waitLoop(this.deliveryLoop);
+    if (observeInFlight) await observeInFlight;
+    await this.waitLoop(this.observeLoop, false);
+    await this.waitForObserves();
+    this.includeRecoveredReceipts();
+    this.reconcileLoop.kick();
+    await this.waitLoop(this.reconcileLoop);
+    this.dispatchLoop.kick();
+    await this.waitLoop(this.dispatchLoop);
   }
 
   async answer(cardId: string, answers: QuestionAnswer[]): Promise<void> {
@@ -248,6 +396,10 @@ export class PersonalAgent {
         return;
       }
       const combined = group.flatMap((item) => item.id === card.id ? clean : (this.readQuestion(item).answer ?? []));
+      if (payload.source === "daily") {
+        await this.applyDailyChoiceCard(card, payload, clean);
+        return;
+      }
       if (payload.source === "protocol") {
         const requestId = `follow-${card.id}-${this.createId()}`;
         this.store.updateCard(card.id, { status: "continuing", client_request_id: requestId });
@@ -260,11 +412,11 @@ export class PersonalAgent {
       const questionId = card.question_id;
       this.store.updateCard(card.id, { status: "submitting", client_request_id: requestId });
       try {
-        const receipt = await this.step(() => this.kernel.answerRun(runId, {
+        const receipt = await this.io(`answer:${card.id}`, () => this.kernel.answerRun(runId, {
           questionId,
           clientRequestId: requestId,
           answers: combined,
-        }));
+        }), "interactive");
         this.applyReceipt(card.id, receipt);
       } catch (error) {
         this.settleAnswerError(card.id, error);
@@ -311,25 +463,124 @@ export class PersonalAgent {
       let yielded = false;
       try {
         if (this.executors.length === 0) {
-          this.executors = await this.step(() => this.kernel.listExecutors());
+          this.executors = await this.io("listExecutors", () => this.kernel.listExecutors());
           yielded = true;
         }
         const chosen = selectExecutor(this.executors, executorId);
         if (!chosen) throw new AgentError("这个执行器不能用来对话");
         if (chosen.id === this.store.meta("executor_id")) {
-          if (yielded) this.followUp = true;
+          if (yielded) this.markFollowUp();
           return;
         }
-        this.store.setMeta("executor_id", chosen.id);
-        this.store.setMeta("front_chain", `front-${this.createId()}`);
-        this.store.setMeta("front_chain_day", chainDay(this.now()));
-        this.store.setMeta("executor_notice", "");
-        this.system("handover", `从这里起由 ${chosen.label} 接手`);
-        this.followUp = true;
+        this.bindConversation(chosen, true);
+        this.markFollowUp();
       } finally {
         this.preferredExecutor = null;
+        this.switchChain = null;
       }
     });
+  }
+
+  /** A pending message whose executor is offline can move to the current conversation. */
+  async retargetQueued(bubbleId: string): Promise<void> {
+    await this.enqueue(async () => {
+      const bubble = this.requireQueued(bubbleId);
+      const command = this.store.commandByBubble(bubble.id);
+      if (!canRetargetQueued({ commandState: command?.state, startRequest: bubble.start_request })) {
+        throw new AgentError("这条已经按原来的请求发出，不能改投");
+      }
+      const executorId = this.store.meta("executor_id");
+      const chainId = this.store.meta("front_chain");
+      if (!executorId || !chainId || !selectExecutor(this.executors, executorId)) {
+        throw new AgentError("当前没有能接手的执行器");
+      }
+      this.store.transaction(() => {
+        this.store.updateBubble(bubble.id, {
+          target_executor_id: executorId,
+          target_chain_id: chainId,
+          note: null,
+          waiting_reason: null,
+        });
+        if (command) {
+          this.committer.freezeQueued(command.command_id, {
+            executor_id: executorId,
+            chain_id: chainId,
+            waiting_reason: null,
+          });
+        }
+      });
+      this.markFollowUp();
+    });
+    await this.poll();
+  }
+
+  /** Drop a pending message that has not started. */
+  async cancelQueued(bubbleId: string): Promise<void> {
+    await this.enqueue(async () => {
+      const bubble = this.store.bubble(bubbleId);
+      if (!bubble || bubble.role !== "user") throw new AgentError("这条消息已经不在等待中");
+      this.store.backfillCommands();
+      const command = this.store.commandByBubble(bubble.id);
+      if (!canCancelQueued({
+        turnState: bubble.turn_state,
+        startRequest: bubble.start_request,
+        commandState: command?.state,
+      })) {
+        throw new AgentError(bubble.turn_state === "pending" ? "这条已经开始，不能取消" : "这条消息已经不在等待中");
+      }
+      let cancelled = false;
+      this.store.transaction(() => {
+        cancelled = this.store.cancelCommand(bubble.id);
+        if (!cancelled) return;
+        this.store.updateBubble(bubble.id, { turn_state: "cancelled", note: QUEUED_CANCEL_NOTE, waiting_reason: null });
+      });
+      if (!cancelled) {
+        throw new AgentError(bubble.turn_state === "pending" ? "这条已经开始，不能取消" : "这条消息已经不在等待中");
+      }
+      this.markFollowUp();
+    });
+    await this.poll();
+  }
+
+  /** Retry a start that Core proved never began. The original request id stays. */
+  async retryQueued(bubbleId: string): Promise<void> {
+    await this.enqueue(async () => {
+      const bubble = this.store.bubble(bubbleId);
+      if (!bubble || bubble.role !== "user") throw new AgentError("这条消息已经不在等待中");
+      this.store.backfillCommands();
+      const command = this.store.commandByBubble(bubble.id);
+      if (command && command.state !== "rejected") {
+        if (command.state === "queued" || command.state === "submitting" || command.state === "reconciling" || command.state === "accepted") {
+          this.markFollowUp();
+          return;
+        }
+        throw new AgentError("这条现在不能重试");
+      }
+      let retried = false;
+      this.store.transaction(() => {
+        retried = this.store.retryCommand(bubble.id);
+        if (!retried) return;
+        this.store.updateBubble(bubble.id, {
+          turn_state: "pending",
+          note: null,
+          waiting_reason: null,
+        });
+      });
+      if (!retried) throw new AgentError("这条现在不能重试");
+      this.markFollowUp();
+    });
+    await this.poll();
+  }
+
+  private requireQueued(bubbleId: string): BubbleRecord {
+    const bubble = this.store.bubble(bubbleId);
+    if (!bubble || bubble.role !== "user" || bubble.turn_state !== "pending") {
+      throw new AgentError("这条消息已经不在等待中");
+    }
+    if (this.store.runByBubble(bubble.id)) throw new AgentError("这条消息已经开始");
+    const command = this.store.commandByBubble(bubble.id);
+    if (command && command.state !== "queued") throw new AgentError("这条消息已经开始");
+    return bubble;
   }
 
   async stopTask(taskId: string): Promise<void> {
@@ -337,7 +588,7 @@ export class PersonalAgent {
       const task = this.store.tasks().find((item) => item.id === taskId);
       if (!task || task.status === "stopped" || task.status === "done" || task.status === "failed" || task.status === "stopping") return;
       const run = task.run_id
-        ? this.store.runs().find((item) => item.run_id === task.run_id)
+        ? this.store.run(task.run_id)
         : undefined;
       if (!run || TERMINAL.has(run.status)) {
         this.releaseStoppedQuestions(task.id, run?.run_id ?? "");
@@ -349,7 +600,7 @@ export class PersonalAgent {
       this.store.updateTask(task.id, { status: "stopping", status_line: "已请求停止" });
       this.releaseStoppedQuestions(task.id, run.run_id);
       try {
-        const stopped = await this.step(() => this.kernel.stopRun(run.run_id));
+        const stopped = await this.io(`stop:${run.run_id}`, () => this.kernel.stopRun(run.run_id), "interactive");
         this.store.updateRun(run.run_id, { status: stopped.status });
         this.releaseStoppedQuestions(task.id, run.run_id);
         if (TERMINAL.has(stopped.status)) this.finishRun(run);
@@ -374,7 +625,7 @@ export class PersonalAgent {
       this.store.updateTask(taskId, { run_id: started.run_id });
     });
     try {
-      const stopped = await this.step(() => this.kernel.stopRun(started.run_id));
+      const stopped = await this.io(`stop:${started.run_id}`, () => this.kernel.stopRun(started.run_id), "interactive");
       this.store.updateRun(started.run_id, { status: stopped.status });
       const task = this.store.task(taskId);
       if (!task || (task.status !== "stopped" && task.status !== "stopping")) return;
@@ -418,7 +669,19 @@ export class PersonalAgent {
       executors: this.executors,
       bubbles: orderBubbles(this.store.bubbles()).map((bubble) => {
         const projection = this.messages.entryProjection(bubble);
-        return projection ? { ...bubble, projection } : bubble;
+        const command = this.store.commandByBubble(bubble.id);
+        const actions = allowedActions({
+          role: bubble.role,
+          turnState: bubble.turn_state,
+          waitingReason: bubble.waiting_reason,
+          startRequest: bubble.start_request,
+          commandState: command?.state,
+        });
+        return {
+          ...bubble,
+          allowed_actions: actions,
+          ...(projection ? { projection } : {}),
+        };
       }),
       activities,
       sessions,
@@ -435,8 +698,10 @@ export class PersonalAgent {
   private async refreshOpenRuns(): Promise<void> {
     this.pulledCursors.clear();
     this.snappedRuns.clear();
+    this.wakeCache = undefined;
     this.importOutgoing();
-    this.executors = await this.step(() => this.kernel.listExecutors());
+    this.recoverClosedContinues();
+    this.executors = await this.io("listExecutors", () => this.kernel.listExecutors());
     this.ensureExecutor();
     await this.welcome();
     for (const card of this.store.cards()) {
@@ -444,18 +709,13 @@ export class PersonalAgent {
       if ((card.status !== "checking" && card.status !== "submitting") || !card.run_id || !card.client_request_id) {
         continue;
       }
-      const receipt = await this.step(() => this.kernel.getAnswer(card.run_id!, card.client_request_id!));
-      if (receipt) this.applyReceipt(card.id, receipt);
+      this.startAnswerCheck(card.id, card.run_id, card.client_request_id);
     }
     await this.resumeSends();
-    for (const bubble of this.store.bubbles()) {
-      if (bubble.turn_state !== "held" || !bubble.steer_run_id || !bubble.client_request_id) continue;
-      const receipt = await this.step(() => this.kernel.getInput(bubble.steer_run_id!, bubble.client_request_id!));
-      if (receipt) this.applySteer(bubble.id, receipt);
-    }
+    this.loop.noteIsolatedAttempts();
     for (const task of this.store.tasks()) {
       if ((task.status !== "stopped" && task.status !== "stopping") || !task.run_id) continue;
-      const run = this.store.runs().find((item) => item.run_id === task.run_id);
+      const run = this.store.run(task.run_id);
       if (!run || TERMINAL.has(run.status) || this.stopping.has(run.run_id)) continue;
       await this.keepStopped(task.id, {
         run_id: run.run_id,
@@ -465,29 +725,11 @@ export class PersonalAgent {
         questions: [],
       });
     }
-    for (const run of this.store.runs()) {
-      // Sealed runs, including an empty one waiting for a later result, are read
-      // once in the shared item plan. That projection does not start a new run.
-      if (TERMINAL.has(run.status) && run.applied) continue;
-      try {
-        await this.observe(await this.step(() => this.kernel.getRun(run.run_id)));
-      } catch (error) {
-        const current = this.store.runs().find((item) => item.run_id === run.run_id) ?? run;
-        if (error instanceof KernelRequestError && error.httpStatus === 404 && !current.applied) {
-          if (current.summary) await this.applyText(current, current.summary);
-          this.finishRun(current);
-          this.store.updateRun(current.run_id, { status: "failed", applied: 1 });
-        } else if (TERMINAL.has(current.status) && !current.applied) {
-          this.noteApplyWait(current, error);
-        }
-      }
-    }
-    await this.recoverFrontRuns();
-    await this.syncMovedItems();
-    await this.syncScheduleDeliveries();
-    await this.projectSourceActivities();
-    await this.continueProtocolAnswers();
-    await this.pump();
+    const openRuns = this.store.openRuns();
+    const snapshotRuns = await this.liveRunsToSnapshot(openRuns);
+    for (const run of snapshotRuns) this.startObserveRun(run);
+    this.recoverIdleClaims();
+    this.store.reopenAcceptedStartsWithoutRun();
   }
 
   /**
@@ -507,13 +749,15 @@ export class PersonalAgent {
     for (const threadId of threads) {
       let page;
       try {
-        page = await this.step(() => this.kernel.listThreadActivities(threadId, this.activityCursor(threadId)));
+        page = await this.io(`activities:${threadId}`, () => this.kernel.listThreadActivities(threadId, this.activityCursor(threadId)));
       } catch {
         continue;
       }
-      for (const fact of page.facts) this.messages.showActivityFact(threadId, fact);
-      for (const message of page.messages) this.messages.showSourceMessage(threadId, message);
-      if (page.cursor) this.store.setMeta(sourceCursorKey(threadId), JSON.stringify(page.cursor));
+      this.store.transaction(() => {
+        for (const fact of page.facts) this.messages.showActivityFact(threadId, fact);
+        for (const message of page.messages) this.messages.showSourceMessage(threadId, message);
+        if (page.cursor) this.store.setMeta(sourceCursorKey(threadId), JSON.stringify(page.cursor));
+      });
     }
     // An attributed line can still be intermediate. Keep recovery active.
     for (const run of this.store.runs()) {
@@ -550,7 +794,7 @@ export class PersonalAgent {
     }
     let threads: Array<{ title: string }> = [];
     try {
-      threads = await this.step(() => this.kernel.listRecentThreads());
+      threads = await this.io("listRecentThreads", () => this.kernel.listRecentThreads());
     } catch {
       threads = [];
     }
@@ -588,71 +832,57 @@ export class PersonalAgent {
   private ensureExecutor(): void {
     if (this.preferredExecutor) return;
     if (!this.store.meta("front_chain")) {
-      this.store.setMeta("front_chain", `front-${this.createId()}`);
-      this.store.setMeta("front_chain_day", chainDay(this.now()));
+      const opened = openFrontChain(this.createId, this.now());
+      this.store.setMeta("front_chain", opened.chainId);
+      this.store.setMeta("front_chain_day", opened.day);
     }
     const saved = this.store.meta("executor_id") ?? undefined;
-    const chosen = (saved ? selectExecutor(this.executors, saved) : null)
-      ?? selectExecutor(this.executors);
-    if (!chosen) return;
-    if (saved && saved !== chosen.id) {
+    const adopted = adoptExecutor(this.executors, saved);
+    if (!adopted) return;
+    if (adopted.switched) {
+      this.bindConversation(adopted.executor, true);
+      return;
+    }
+    this.store.setMeta("executor_id", adopted.executor.id);
+  }
+
+  /** Manual and automatic executor changes both open a new conversation chain. */
+  private bindConversation(chosen: ExecutorChoice, handover: boolean): void {
+    const previous = this.store.meta("executor_id");
+    const opened = this.switchChain
+      ? { chainId: this.switchChain, day: chainDay(this.now()) }
+      : openFrontChain(this.createId, this.now());
+    this.switchChain = null;
+    this.store.setMeta("executor_id", chosen.id);
+    this.store.setMeta("front_chain", opened.chainId);
+    this.store.setMeta("front_chain_day", opened.day);
+    this.store.setMeta("executor_notice", "");
+    if (handover && previous && previous !== chosen.id) {
       this.system("handover", `从这里起由 ${chosen.label} 接手`);
     }
-    this.store.setMeta("executor_id", chosen.id);
   }
 
-  private dailyOperationFor(
-    daily: NonNullable<ReturnType<typeof dailyRequest>>,
-    bubbleId: string,
-    executorId: string,
-  ): DailyOperation {
-    const key = dailyOperationKey(daily);
-    const raw = this.store.meta(key);
-    if (raw) {
-      try {
-        const saved = JSON.parse(raw) as DailyOperation;
-        if (saved.status === "pending" && saved.executorId === executorId && saved.flow) return saved;
-      } catch {
-        // Replace a record this process cannot read.
-      }
-    }
-    const created: DailyOperation = {
-      id: bubbleId,
-      time: daily.time,
-      topic: daily.topic,
-      executorId,
-      flow: dailyFlow(daily, bubbleId, executorId),
-      status: "pending",
-    };
-    this.store.setMeta(key, JSON.stringify(created));
-    return created;
-  }
-
-  private async finishDailyOperation(
+  private finishDailyOperation(
     operation: DailyOperation,
     result: DailyFlowResult | void,
-  ): Promise<string> {
+  ): string {
     const zone = operation.flow.config.trigger.timezone;
     if (result && result.outcome === "period") {
-      this.store.setMeta("daily-choice", JSON.stringify({
-        time: operation.time,
-        topic: operation.topic,
-        executorId: operation.executorId,
+      this.saveDailyChoice(operation, {
         similarId: result.id,
         kind: "period",
         schedule: result.schedule,
-      }));
+        originalReportTo: result.report_to,
+      });
       return `已有${result.schedule}（${zone}）的调研，这和每天 ${operation.time} 不是同一周期，没有改成每天。回复「保留原任务」或「另建一条」。`;
     }
     if (result && result.outcome === "similar") {
-      this.store.setMeta("daily-choice", JSON.stringify({
-        time: operation.time,
-        topic: operation.topic,
-        executorId: operation.executorId,
+      this.saveDailyChoice(operation, {
         similarId: result.id,
         kind: "similar",
         schedule: result.schedule ?? `每天 ${operation.time}`,
-      }));
+        originalReportTo: result.report_to,
+      });
       return `已有${result.schedule ?? `每天 ${operation.time}`}（${zone}）的调研，报告仍发回原来的会话。回复「保留原任务」「改投到这里」或「另建一条」。`;
     }
     const confirmed: DailyOperation = {
@@ -661,7 +891,7 @@ export class PersonalAgent {
       ...(result && result.outcome === "confirmed" && result.id ? { flowId: result.id } : {}),
     };
     this.store.setMeta(dailyOperationKey(operation), JSON.stringify(confirmed));
-    this.store.setMeta("daily-choice", "");
+    this.clearDailyChoices(operation.chainId ?? this.store.bubble(operation.id)?.target_chain_id ?? null);
     if (confirmed.flowId) this.rememberDailyTitle(confirmed.flowId, operation);
     const schedule = result && result.outcome === "confirmed" && result.schedule
       ? result.schedule
@@ -669,15 +899,114 @@ export class PersonalAgent {
     return `已设置${schedule}（${zone}）调研，配置已保存。可在自动化中管理。`;
   }
 
-  private rememberDaily(operation: DailyOperation, flowId?: string): void {
+  private rememberDaily(operation: DailyOperation, flowId?: string, bubbleId?: string): void {
     const savedId = flowId ?? operation.flowId;
     this.store.setMeta(dailyOperationKey(operation), JSON.stringify({
       ...operation,
       status: "confirmed",
       ...(savedId ? { flowId: savedId } : {}),
     }));
-    this.store.setMeta("daily-choice", "");
+    this.clearDailyChoice(this.choiceForConfirmation(bubbleId ?? operation.id));
     this.rememberDailyTitle(savedId, operation);
+  }
+
+  private choiceForConfirmation(bubbleId: string): DailyChoice | null {
+    const command = this.store.commandByBubble(bubbleId);
+    const attempt = command ? this.store.latestAttempt(command.command_id) : null;
+    if (attempt?.payload) {
+      try {
+        const payload = JSON.parse(attempt.payload) as { choiceId?: string };
+        if (payload.choiceId) return this.commands.choiceForCard(payload.choiceId, command?.chain_id);
+      } catch {
+        // Fall through to the confirmation bubble.
+      }
+    }
+    const bubble = this.store.bubble(bubbleId);
+    return bubble ? this.commands.choiceForBubble(bubble) : null;
+  }
+
+  private async conflictDaily(bubbleId: string, attempt: AttemptRecord): Promise<void> {
+    const command = this.store.commandByBubble(bubbleId);
+    if (!command || command.state === "cancelled") return;
+    const latest = this.store.attempt(attempt.attempt_id) ?? attempt;
+    if (latest.state !== "submitting" && latest.state !== "reconciling") return;
+    const choice = this.choiceForConfirmation(bubbleId);
+    let currentAddress: DailyOperation["flow"]["config"]["report_to"] | undefined;
+    let currentEnabled: boolean | undefined;
+    let currentSchedule: string | undefined;
+    if (choice?.similar_id && this.kernel.readDailyFlow) {
+      let current: Awaited<ReturnType<NonNullable<KernelPort["readDailyFlow"]>>> | undefined;
+      try {
+        current = await this.io(`readDaily:${choice.similar_id}`, () => this.kernel.readDailyFlow!(choice.similar_id));
+      } catch {
+        return;
+      }
+      if (!current) {
+        await this.failDaily(bubbleId, attempt, new Error("原来的定时任务已变化，没有改投"));
+        return;
+      }
+      currentEnabled = current.enabled;
+      currentSchedule = current.schedule;
+      if (current.report_to) {
+        currentAddress = {
+          app_id: current.report_to.app_id,
+          session_id: current.report_to.session_id,
+          request_id: current.report_to.request_id ?? "",
+        };
+      }
+    }
+    const proposed = choice?.flow?.config?.report_to;
+    if (currentAddress && proposed && sameReportTarget(currentAddress, proposed)) {
+      const operation = this.commands.dailyOperationFromBubble(bubbleId);
+      if (operation) {
+        await this.commitWork(() => this.loop.commitDaily(bubbleId, operation, {
+          schedule: currentSchedule ?? "",
+          enabled: currentEnabled,
+        }, attempt));
+        return;
+      }
+    }
+    await this.commitWork(() => {
+      const again = this.store.attempt(attempt.attempt_id) ?? latest;
+      if (again.state !== "submitting" && again.state !== "reconciling") return;
+      this.committer.rejectDaily(bubbleId, again);
+      if (choice) {
+        this.commands.clearChoice(choice.choice_id);
+        if (choice.card_id) this.store.updateCard(choice.card_id, { status: "expired" });
+        const operation = {
+          id: choice.origin_bubble_id,
+          time: choice.time,
+          topic: choice.topic,
+          executorId: choice.executor_id,
+          chainId: choice.chain_id,
+          flow: choice.flow,
+          status: "pending" as const,
+        };
+        this.saveDailyChoice(operation, {
+          similarId: choice.similar_id,
+          kind: choice.kind,
+          schedule: choice.schedule,
+          originalReportTo: currentAddress,
+          prompt: currentAddress
+            ? `报告现在发往 ${currentAddress.session_id}。确认后才会改投到这里。`
+            : "原来的定时任务已被其他操作改过，请重新确认。",
+          notice: "原来的定时任务已被其他操作改过，请重新确认。",
+        });
+      }
+      this.system("text", "原来的定时任务已被其他操作改过，没有改投。请重新确认。", null, "daily-conflict-" + attempt.attempt_id);
+    });
+  }
+
+  private async failDaily(bubbleId: string, attempt: AttemptRecord, error: unknown): Promise<void> {
+    await this.commitWork(() => {
+      const latest = this.store.attempt(attempt.attempt_id) ?? attempt;
+      if (latest.state !== "submitting" && latest.state !== "reconciling") return;
+      this.committer.rejectDaily(bubbleId, latest);
+      const detail = error instanceof Error && error.message
+        ? error.message
+        : dailyFailureFallback(latest);
+      this.system("text", detail, null, "daily-fail-" + latest.attempt_id);
+    });
   }
 
   private rememberDailyTitle(flowId: string | undefined, operation: DailyOperation): void {
@@ -686,152 +1015,218 @@ export class PersonalAgent {
     this.store.setMeta(dailyTitleKey(flowId), title);
   }
 
-  private dailyCommandId(flowId: string, bubbleId: string): string {
-    return `daily-try:${flowId}:${bubbleId}`.replace(/[^\x21-\x7e]/g, "").slice(0, 128);
+  private saveDailyChoice(
+    operation: DailyOperation,
+    input: { similarId: string; kind: "similar" | "period"; schedule?: string; originalReportTo?: DailyOperation["flow"]["config"]["report_to"]; prompt?: string; notice?: string },
+  ): void {
+    const origin = this.store.bubble(operation.id);
+    const command = this.store.commandByBubble(operation.id);
+    const chainId = operation.chainId ?? origin?.target_chain_id ?? command?.chain_id ?? this.store.meta("front_chain");
+    if (!chainId) return;
+    const choice: DailyChoice = {
+      choice_id: `choice-${this.createId()}`,
+      origin_command_id: command?.command_id ?? `cmd-${operation.id}`,
+      origin_bubble_id: operation.id,
+      chain_id: chainId,
+      executor_id: operation.executorId,
+      time: operation.time,
+      topic: operation.topic,
+      similar_id: input.similarId,
+      kind: input.kind,
+      ...(input.schedule ? { schedule: input.schedule } : {}),
+      flow: operation.flow,
+      ...(input.originalReportTo ? { original_report_to: input.originalReportTo } : {}),
+    };
+    const prompt = input.prompt ?? (input.kind === "period"
+      ? `已有${input.schedule}的调研，这和每天 ${operation.time} 不是同一周期。`
+      : `已有${input.schedule ?? `每天 ${operation.time}`}的调研，报告仍发回原来的会话。`);
+    const bubble = this.system("card", prompt, null);
+    const cardId = `card-${this.createId()}`;
+    choice.card_id = cardId;
+    this.store.insertCard({
+      id: cardId,
+      bubble_id: bubble.id,
+      type: "question",
+      status: "open",
+      run_id: null,
+      question_id: choice.choice_id,
+      client_request_id: null,
+      payload: JSON.stringify({
+        source: "daily",
+        choice_id: choice.choice_id,
+        task_id: null,
+        chain_id: chainId,
+        notice: input.notice ?? null,
+        prompt,
+        options: dailyChoiceOptions(input.kind),
+        items: [{
+          id: "choice",
+          prompt,
+          options: dailyChoiceOptions(input.kind),
+          multi: false,
+          custom: false,
+        }],
+      }),
+    });
+    this.commands.saveChoice(choice);
   }
 
-  private async triggerDaily(
-    id: string | undefined,
-    commandId: string,
-    expected: { app_id: string; session_id: string; request_id?: string },
-  ): Promise<string> {
-    if (!id || !this.kernel.tryDailyFlow) return "";
-    try {
-      const result = await this.step(() => this.kernel.tryDailyFlow!(id, { command_id: commandId }));
-      const report = result?.report_to;
-      if (!report) return "";
-      const here = report.app_id === expected.app_id
-        && report.session_id === expected.session_id
-        && (!expected.request_id || report.request_id === expected.request_id);
-      return here ? " 这次执行的报告会发往这里。" : " 这次执行没有发往这里。";
-    } catch (error) {
-      return " 这次没有触发成功。" + (error instanceof Error ? error.message : "");
+  private clearDailyChoice(choice: DailyChoice | null): void {
+    if (!choice) return;
+    this.commands.clearChoice(choice.choice_id);
+    if (choice.card_id) {
+      const card = this.store.card(choice.card_id);
+      if (card && card.status === "open") this.store.updateCard(card.id, { status: "done" });
     }
   }
 
-  /** A similar task is a question, not a receipt. Only these three replies change it. */
-  private async consumeDailyChoice(bubble: { id: string; body: string }): Promise<boolean> {
-    const raw = this.store.meta("daily-choice");
-    if (!raw) return false;
+  private clearDailyChoices(chainId: string | null): void {
+    for (const choice of this.commands.clearChainChoices(chainId)) {
+      if (!choice.card_id) continue;
+      const card = this.store.card(choice.card_id);
+      if (card && card.status === "open") this.store.updateCard(card.id, { status: "done" });
+    }
+  }
+
+  private async applyDailyChoiceCard(
+    card: CardRecord,
+    payload: QuestionPayload,
+    answers: QuestionAnswer[],
+  ): Promise<void> {
+    const choiceId = payload.choice_id ?? card.question_id;
+    const choice = this.commands.choiceForCard(choiceId, payload.chain_id);
+    const selected = answers[0]?.selected[0]?.trim() ?? "";
+    if (!choice || choice.choice_id !== choiceId || !selected) {
+      this.store.updateCard(card.id, { status: "expired" });
+      this.saveQuestion(card.id, { notice: "这个确认已经失效" });
+      return;
+    }
+    this.store.updateCard(card.id, { status: "done" });
+    const clientId = `daily-choice-${card.id}`;
+    const existing = this.store.bubbleByClient(clientId);
+    if (!existing) {
+      const bubble = this.userBubble(selected, clientId, this.nextUserSeq());
+      bubble.target_executor_id = choice.executor_id;
+      bubble.target_chain_id = choice.chain_id;
+      this.insertUserTurn(bubble);
+    } else {
+      this.committer.requeueDaily(existing.id, selected);
+    }
+    this.markFollowUp();
+    if (!this.holdReceiptHorizon) this.receiptHorizon = this.pendingReceiptIds();
+    this.dispatchLoop.kick();
+  }
+
+  /** A similar task is a question, not a receipt. Only the bound choice can change it. */
+  private async consumeDailyChoice(bubble: BubbleRecord): Promise<boolean> {
     const phrase = bubble.body.trim();
     if (phrase !== "保留原任务" && phrase !== "改投到这里" && phrase !== "另建一条") return false;
-    let choice: { time: string; topic: string; executorId: string; similarId: string; kind?: string; schedule?: string };
-    try {
-      choice = JSON.parse(raw) as typeof choice;
-    } catch {
+    const choice = this.commands.choiceForBubble(bubble);
+    if (!choice) {
+      const chainId = bubble.target_chain_id ?? this.store.commandByBubble(bubble.id)?.chain_id ?? null;
+      const executorId = bubble.target_executor_id ?? this.store.commandByBubble(bubble.id)?.executor_id ?? null;
+      if (this.commands.choiceCount(chainId, executorId) > 1) {
+        this.store.transaction(() => {
+          this.committer.finishTurn(bubble.id);
+          this.acceptLocalCommand(bubble.id);
+          this.system("text", "同一会话有多张确认，请在对应的卡片上选择。", null, "daily-choice-ambiguous-" + bubble.id);
+        });
+        return true;
+      }
       return false;
     }
     const daily = dailyRequest(`每天 ${choice.time} 调研 ${choice.topic}`);
-    const executor = selectExecutor(this.executors, this.store.meta("executor_id") ?? undefined);
+    const executor = selectExecutor(this.executors, choice.executor_id);
     if (!daily || !executor) return false;
-    let reply: string;
-    try {
-      if (phrase === "保留原任务") {
-        this.store.setMeta("daily-choice", "");
-        reply = "原来的定时调研保持不变，报告仍发回原来的会话。";
-      } else if (phrase === "改投到这里" && choice.kind === "period") {
-        reply = `这个任务是${choice.schedule ?? "另一个周期"}，和每天 ${choice.time} 不是同一周期，没有改投。`;
-      } else if (phrase === "改投到这里") {
-        const retarget = this.kernel.retargetDailyFlow;
-        if (!retarget) throw new Error("核心不支持改投");
-        const flow = dailyFlow(daily, bubble.id, executor.id);
-        const saved = await this.step(() => retarget(choice.similarId, flow));
-        const schedule = saved?.schedule || choice.schedule || describeSchedule(flow.config.trigger);
-        const note = await this.triggerDaily(
-          choice.similarId,
-          this.dailyCommandId(choice.similarId, bubble.id),
-          flow.config.report_to,
-        );
-        this.rememberDaily({
-          id: bubble.id, time: daily.time, topic: daily.topic, executorId: executor.id,
-          flow, status: "confirmed", flowId: choice.similarId,
-        });
-        reply = `配置已保存。${schedule} 的任务已改投到这里。${note}`;
-      } else {
-        const ensure = this.kernel.ensureDailyFlow;
-        if (!ensure) throw new Error("核心不支持定时调研");
-        const pending = this.store.meta(dailyOperationKey(daily));
-        let operation: DailyOperation | undefined;
-        if (pending) {
-          try {
-            const saved = JSON.parse(pending) as DailyOperation;
-            if (saved.executorId === executor.id && saved.flow) operation = saved;
-          } catch {
-            operation = undefined;
-          }
-        }
-        const flow = operation?.flow ?? dailyFlow(daily, bubble.id, executor.id);
-        const result = await this.step(() => ensure(flow, { create: true }));
-        if (!result || result.outcome !== "confirmed" || !result.id) throw new Error("核心没有确认新建的任务");
-        const schedule = result.schedule || describeSchedule(flow.config.trigger);
-        const note = await this.triggerDaily(result.id, this.dailyCommandId(result.id, bubble.id), flow.config.report_to);
-        this.rememberDaily({
-          id: operation?.id ?? bubble.id, time: daily.time, topic: daily.topic,
-          executorId: executor.id, flow, status: "confirmed", flowId: result.id,
-        }, result.id);
-        reply = `配置已保存。已另建${schedule}（${flow.config.trigger.timezone}）调研。${note}`;
-      }
-    } catch (error) {
-      reply = "没有改动定时调研。" + (error instanceof Error ? error.message : "") + " 请重新发送每天的调研指令。";
+    if (phrase === "保留原任务" || (phrase === "改投到这里" && choice.kind === "period")) {
+      const reply = phrase === "保留原任务"
+        ? "原来的定时调研保持不变，报告仍发回原来的会话。"
+        : `这个任务是${choice.schedule ?? "另一个周期"}，和每天 ${choice.time} 不是同一周期，没有改投。`;
+      if (phrase === "保留原任务") this.clearDailyChoice(choice);
+      this.store.transaction(() => {
+        this.committer.finishTurn(bubble.id);
+        this.acceptLocalCommand(bubble.id);
+        this.system("text", reply, null, "daily-choice-" + bubble.id);
+      });
+      return true;
     }
-    this.store.transaction(() => {
-      this.store.setTurn(bubble.id, "done");
-      this.system("text", reply, null, "daily-choice-" + bubble.id);
+    const operation = this.commands.dailyOperationFor(daily, bubble.id, choice.executor_id);
+    const flow = phrase === "另建一条"
+      ? dailyFlow(daily, bubble.id, choice.executor_id)
+      : dailyFlow(daily, bubble.id, choice.executor_id);
+    const attempt = claimDaily(this.store, bubble, { ...operation, flow, executorId: choice.executor_id, chainId: choice.chain_id }, {
+      kind: phrase === "另建一条" ? "recreate" : "retarget",
+      flow,
+      create: phrase === "另建一条",
+      similarId: choice.similar_id,
+      originalReportTo: choice.original_report_to,
+      choiceId: choice.choice_id,
     });
+    if (!attempt) return true;
+    this.loop.launchDaily(bubble.id, { ...operation, flow, executorId: choice.executor_id, chainId: choice.chain_id }, attempt);
     return true;
   }
 
+  private finishDailyChoice(bubbleId: string, operation: DailyOperation, result: unknown): string {
+    const bubble = this.store.bubble(bubbleId);
+    const phrase = bubble?.body.trim();
+    const saved = result as { outcome?: string; id?: string; schedule?: string; enabled?: boolean } | undefined;
+    if (phrase === "另建一条") {
+      if (!saved || saved.outcome !== "confirmed" || !saved.id) throw new Error("核心没有确认新建的任务");
+      const schedule = saved.schedule || describeSchedule(operation.flow.config.trigger);
+      this.rememberDaily({
+        ...operation,
+        status: "confirmed",
+        flowId: saved.id,
+      }, saved.id, bubbleId);
+      return `配置已保存。已另建${schedule}（${operation.flow.config.trigger.timezone}）调研。`;
+    }
+    const command = this.store.commandByBubble(bubbleId);
+    const attempt = command ? this.store.latestAttempt(command.command_id) : null;
+    const payload = attempt?.payload ? JSON.parse(attempt.payload) as { similarId?: string } : {};
+    const flowId = payload.similarId;
+    if (!flowId) throw new Error("原来的定时任务没有编号，没有改投");
+    const schedule = saved?.schedule || describeSchedule(operation.flow.config.trigger);
+    this.rememberDaily({
+      ...operation,
+      status: "confirmed",
+      flowId,
+    }, flowId, bubbleId);
+    if (saved && "enabled" in saved && saved.enabled === false) {
+      return "已将报告改投到这里。该任务目前已暂停，恢复运行后才会发送报告。";
+    }
+    return `配置已保存。${schedule} 的任务已改投到这里。`;
+  }
+
+  private queueDailyTry(bubbleId: string, operation: DailyOperation, flowId: string): void {
+    this.commands.queueDailyTry(bubbleId, operation, flowId);
+  }
+
+  private async finishDailyTry(
+    bubbleId: string,
+    payload: DailyAttemptPayload,
+    result: DailyTryResult | void,
+  ): Promise<string> {
+    const expected = payload.reportTo ?? payload.flow.config.report_to;
+    const report = result?.report_to;
+    if (!report) return "";
+    return sameReportTarget(report, expected) ? "这次执行的报告会发往这里。" : "这次执行没有发往这里。";
+  }
+
   private async pump(): Promise<void> {
-    this.noteSequenceWait();
-    const active = this.store.runs().find((run) =>
-      run.role === "front" && !TERMINAL.has(run.status) && !RELEASED.has(run.output_state ?? ""));
-    if (active) {
-      await this.steerOrQueue(active);
-      return;
-    }
-    const next = this.store.nextPending();
-    if (!next) return;
-    if (next.note === SEQUENCE_WAIT_NOTE) this.store.updateBubble(next.id, { note: null });
-    const savedChain = next.start_request ? parseStartRequest(next.start_request)?.chainId : null;
-    if (this.chainPending(savedChain ?? this.store.meta("front_chain"))) return;
-    if (!next.start_request && await this.consumeDailyChoice(next)) return;
-    const daily = !next.start_request && dailyRequest(next.body);
-    if (daily) {
-      const executor = selectExecutor(this.executors, this.store.meta("executor_id") ?? undefined);
-      if (!executor || this.preferredExecutor) return;
-      const operation = this.dailyOperationFor(daily, next.id, executor.id);
-      const flow = operation.flow;
-      let reply: string;
-      try {
-        const ensure = this.kernel.ensureDailyFlow;
-        if (!ensure) throw new Error("核心不支持定时调研");
-        const result = await this.step(() => ensure(flow));
-        reply = await this.finishDailyOperation(operation, result);
-      } catch (error) {
-        reply = "未能确认定时调研，请先检查自动化列表。" + (error instanceof Error ? error.message : "");
-      }
-      this.store.transaction(() => {
-        this.store.setTurn(next.id, "done");
-        this.system("text", reply, null, "daily-" + next.id);
-      });
-      return;
-    }
-    const request = this.frontStart(next);
-    if (!request) return;
-    try {
-      const run = await this.step(() => this.kernel.startRun(request));
-      this.commitFrontRun(next.id, run);
-      await this.observe(run);
-    } catch (error) {
-      if (error instanceof KernelRequestError && error.code === "chain_busy") return;
-      if (error instanceof KernelRequestError && error.httpStatus >= 400 && error.httpStatus < 500) {
-        this.store.setTurn(next.id, "done");
-        this.system("text", startErrorMessage(error));
-        return;
-      }
-      const detail = error instanceof Error && error.message ? error.message : "连接中断";
-      this.store.updateBubble(next.id, { note: `${START_WAIT_NOTE}：${detail}` });
-    }
+    await this.loop.pump();
+  }
+
+  private commitFrontRun(bubbleId: string, run: RunSnapshot, attempt?: AttemptRecord | null): void {
+    this.loop.commitFrontRun(bubbleId, run, attempt);
+  }
+
+  private applySteer(bubbleId: string, receipt: InputReceipt, attempt?: AttemptRecord | null): void {
+    this.loop.applySteer(bubbleId, receipt, attempt);
+  }
+
+  private isContinueRequest(request: StartRunInput): boolean {
+    return request.continue === true && request.clientRequestId.startsWith("continue-");
   }
 
   /** A finished run blocks only the next instruction on its own chain. */
@@ -841,51 +1236,29 @@ export class PersonalAgent {
       run.chain_id === chainId && TERMINAL.has(run.status) && !run.applied && !RELEASED.has(run.output_state ?? ""));
   }
 
-  private commitFrontRun(bubbleId: string, run: RunSnapshot): void {
-    this.store.transaction(() => {
-      this.store.setTurn(bubbleId, "running");
-      if (!this.store.runs().some((item) => item.run_id === run.run_id)) {
-        this.rememberRun(run, "front", bubbleId, null);
-      }
-    });
-  }
-
-  /** A running message with no local run is retried from the request saved before the send. */
-  private async recoverFrontRuns(): Promise<void> {
-    for (const bubble of this.store.bubbles()) {
-      if (bubble.role !== "user" || bubble.turn_state !== "running" || !bubble.start_request) continue;
-      if (this.store.runs().some((run) => run.bubble_id === bubble.id)) continue;
-      const request = parseStartRequest(bubble.start_request);
-      if (!request) continue;
-      try {
-        const run = await this.step(() => this.kernel.startRun(request));
-        this.commitFrontRun(bubble.id, run);
-        await this.observe(run);
-      } catch (error) {
-        if (error instanceof KernelRequestError && error.httpStatus >= 400 && error.httpStatus < 500) {
-          this.store.setTurn(bubble.id, "done");
-          this.system("text", startErrorMessage(error));
-          continue;
-        }
-        const detail = error instanceof Error && error.message ? error.message : "连接中断";
-        this.store.updateBubble(bubble.id, { note: `${START_WAIT_NOTE}：${detail}` });
-      }
+  private queuedRoute(): { executorId: string | null; chainId: string | null } {
+    const currentExecutor = this.store.meta("executor_id");
+    const currentChain = this.store.meta("front_chain");
+    if (this.preferredExecutor && this.preferredExecutor !== currentExecutor) {
+      if (!this.switchChain) this.switchChain = `front-${this.createId()}`;
+      return { executorId: this.preferredExecutor, chainId: this.switchChain };
     }
-  }
-
-  private noteSequenceWait(): void {
-    for (const bubble of this.store.blockedPending()) {
-      if (bubble.note === SEQUENCE_WAIT_NOTE) continue;
-      this.store.updateBubble(bubble.id, { note: SEQUENCE_WAIT_NOTE });
-    }
+    return { executorId: currentExecutor, chainId: currentChain };
   }
 
   private frontStart(bubble: BubbleRecord): StartRunInput | null {
     if (this.preferredExecutor) return null;
     const stored = bubble.start_request ? parseStartRequest(bubble.start_request) : null;
     if (stored) return stored;
-    const executor = selectExecutor(this.executors, this.store.meta("executor_id") ?? undefined);
-    const turn = this.frontTurn(executor);
+    const route = bubbleRoute(bubble);
+    const executor = selectExecutor(this.executors, route?.executorId ?? this.store.meta("executor_id") ?? undefined);
+    const turn = this.frontTurnFor(route, executor);
+    if (!executor && route && selectExecutor(this.executors)) {
+      if (bubble.note !== EXECUTOR_WAIT_NOTE || bubble.waiting_reason !== "executor_offline") {
+        this.store.updateBubble(bubble.id, { note: EXECUTOR_WAIT_NOTE, waiting_reason: "executor_offline" });
+      }
+      return null;
+    }
     if (!executor || !turn) {
       if (this.store.meta("executor_notice") !== "missing") {
         this.system("text", "还没有能对话的执行器");
@@ -904,12 +1277,47 @@ export class PersonalAgent {
         memory: this.memory.pack(),
         envelope,
       }),
-      clientRequestId: `turn-${bubble.id}`,
+      clientRequestId: bubble.client_request_id ?? startRequestId(bubble.id, bubble.client_id),
       ...(context ? { context } : {}),
       ...(turn.resume ? { continue: true } : {}),
     };
-    this.store.updateBubble(bubble.id, { start_request: JSON.stringify(request) });
+    const payload = serializeStartRequest(request);
+    this.store.transaction(() => {
+      this.store.updateBubble(bubble.id, {
+        start_request: payload,
+        client_request_id: request.clientRequestId,
+        target_executor_id: executor.id,
+        target_chain_id: turn.chainId,
+      });
+      const command = this.store.commandByBubble(bubble.id);
+      if (command && command.state === "queued") {
+        this.committer.freezeQueued(command.command_id, {
+          payload,
+          executor_id: executor.id,
+          chain_id: turn.chainId,
+        });
+      }
+    });
     return request;
+  }
+
+  /**
+   * A queued message keeps the executor chosen at enqueue.
+   * If it still belongs to the current conversation, 4am and the turn limit may open a new chain.
+   */
+  private frontTurnFor(
+    route: { executorId: string; chainId: string } | null,
+    executor: ExecutorChoice | null,
+  ): { chainId: string; resume: boolean } | null {
+    const currentExecutor = this.store.meta("executor_id");
+    const currentChain = this.store.meta("front_chain");
+    if (!route || (route.executorId === currentExecutor && route.chainId === currentChain)) {
+      return this.frontTurn(executor);
+    }
+    return {
+      chainId: route.chainId,
+      resume: this.store.runs().some((run) => run.role === "front" && run.chain_id === route.chainId) && Boolean(executor?.continue),
+    };
   }
 
   private noteApplyWait(run: RunRecord, error: unknown): void {
@@ -945,58 +1353,20 @@ export class PersonalAgent {
     return { chainId, resume: Boolean(executor?.continue) && turns > 0 };
   }
 
-  private async steerOrQueue(active: RunRecord): Promise<void> {
-    const bound = this.executors.find((item) => item.id === active.executor_id);
-    if (!bound?.steer) {
-      this.markWaiting(active.run_id);
-      return;
-    }
-    for (;;) {
-      const current = this.store.runs().find((run) => run.run_id === active.run_id);
-      if (!current || TERMINAL.has(current.status)) return;
-      const next = this.store.nextPending();
-      if (!next || dailyRequest(next.body) || (next.steer_run_id === current.run_id && next.note === NEXT_TURN_NOTE)) return;
-      const requestId = next.client_request_id ?? `steer-${next.id}`;
-      this.store.updateBubble(next.id, {
-        client_request_id: requestId,
-        steer_run_id: current.run_id,
-      });
-      try {
-        const receipt = await this.step(() => this.kernel.steerRun(current.run_id, {
-          text: next.body,
-          clientRequestId: requestId,
-        }));
-        this.applySteer(next.id, receipt);
-        if (receipt.status !== "delivered") return;
-      } catch (error) {
-        if (error instanceof KernelRequestError && error.code === "steer_unsupported") {
-          this.markWaiting(current.run_id);
-          return;
-        }
-        this.store.updateBubble(next.id, { turn_state: "held", note: CHECKING_NOTE });
-        return;
-      }
-    }
+  /** Recheck a stale wait action against the current command state. */
+  async checkQueued(bubbleId: string): Promise<void> {
+    await this.enqueue(async () => {
+      const bubble = this.store.bubble(bubbleId);
+      if (!bubble || bubble.role !== "user") throw new AgentError("这条消息已经不在等待中");
+    });
+    await this.poll();
   }
 
-  private markWaiting(runId: string): void {
-    const blocked = new Set(this.store.blockedPending().map((item) => item.id));
-    for (const bubble of this.store.bubbles()) {
-      if (bubble.role !== "user" || bubble.turn_state !== "pending" || blocked.has(bubble.id)) continue;
-      this.store.updateBubble(bubble.id, { note: NEXT_TURN_NOTE, steer_run_id: runId });
-    }
-  }
-
-  private applySteer(bubbleId: string, receipt: InputReceipt): void {
-    if (receipt.status === "delivered") {
-      this.store.updateBubble(bubbleId, { turn_state: "done", note: null });
-      return;
-    }
-    if (receipt.status === "rejected") {
-      this.store.updateBubble(bubbleId, { turn_state: "pending", note: NEXT_TURN_NOTE });
-      return;
-    }
-    this.store.updateBubble(bubbleId, { turn_state: "held", note: CHECKING_NOTE });
+  private currentRoute(): { executorId: string; chainId: string } | null {
+    const executorId = this.store.meta("executor_id")?.trim() ?? "";
+    const chainId = this.store.meta("front_chain")?.trim() ?? "";
+    if (!executorId || !chainId) return null;
+    return { executorId, chainId };
   }
 
   /**
@@ -1004,6 +1374,212 @@ export class PersonalAgent {
    * Empty recovery, wakes, unfinished pages, retries, and the quiet rotation
    * share this plan. A quiet notice is not a completion boundary.
    */
+  /**
+   * Start one run's observe without waiting for sibling runs. A hung read stays
+   * in flight on this run so the next poll can still refresh the others.
+   */
+  private startObserveRun(run: RunRecord): void {
+    if (this.observingRuns.has(run.run_id) || this.closed) return;
+    const work = this.enqueue(async () => {
+      if (this.closed) return;
+      await this.observeOneRun(run);
+    }).finally(() => {
+      if (this.observingRuns.get(run.run_id) === work) this.observingRuns.delete(run.run_id);
+    });
+    this.observingRuns.set(run.run_id, work);
+  }
+
+  private startAnswerCheck(cardId: string, runId: string, clientRequestId: string): void {
+    if (this.checkingAnswers.has(cardId) || this.closed) return;
+    const work = this.enqueue(async () => {
+      if (this.closed) return;
+      try {
+        const receipt = await this.io(`getAnswer:${runId}:${clientRequestId}`, () => this.kernel.getAnswer(runId, clientRequestId));
+        if (this.closed) return;
+        if (receipt) this.applyReceipt(cardId, receipt);
+      } catch {
+        // One answer receipt must not stop the other sessions.
+      }
+    }).finally(() => {
+      if (this.checkingAnswers.get(cardId) === work) this.checkingAnswers.delete(cardId);
+    });
+    this.checkingAnswers.set(cardId, work);
+  }
+
+  private startSealedRead(run: RunRecord): void {
+    if (this.observingItems.has(run.run_id) || this.observingRuns.has(run.run_id) || this.closed) return;
+    const work = this.enqueue(async () => {
+      if (this.closed) return;
+      try {
+        await this.readPlannedRun(run);
+      } catch (error) {
+        this.store.setMeta(`item_retry:${run.run_id}`, "1");
+        this.store.setMeta(`item_more:${run.run_id}`, "1");
+        this.noteApplyWait(run, error);
+      }
+    }).finally(() => {
+      if (this.observingItems.get(run.run_id) === work) this.observingItems.delete(run.run_id);
+    });
+    this.observingItems.set(run.run_id, work);
+  }
+
+  private async waitForObserves(): Promise<void> {
+    await this.waitForReads(this.observingRuns);
+    await this.waitForItemReads();
+  }
+
+  private async waitForReads(pending: Map<string, Promise<void>>): Promise<void> {
+    while (pending.size > 0) {
+      const waiting = [...pending.entries()]
+        .filter(([runId]) => !this.runReadInFlight(runId))
+        .map(([, work]) => work);
+      if (waiting.length === 0) return;
+      await Promise.race([
+        ...waiting,
+        new Promise<void>((resolve) => { setTimeout(resolve, 10); }),
+      ]);
+    }
+  }
+
+  /** Wait for sealed item reads, and leave a hung read in flight for the next cycle. */
+  private async waitForItemReads(): Promise<void> {
+    const started = Date.now();
+    while (this.observingItems.size > 0) {
+      await Promise.race([
+        ...this.observingItems.values(),
+        new Promise<void>((resolve) => { setTimeout(resolve, 10); }),
+      ]);
+      const hung = [...this.observingItems.keys()].every((runId) => this.runReadInFlight(runId));
+      if (hung && Date.now() - started >= 80) return;
+    }
+  }
+
+  private runReadInFlight(runId: string): boolean {
+    if (this.runtime.busy(`getRun:${runId}`)) return true;
+    const run = this.store.run(runId);
+    return !!run && this.runtime.busy(`listItems:${runId}:${run.items_cursor}`);
+  }
+
+  /**
+   * Snapshot, item page, and projection for one run. A hung read stays on this
+   * run. Sibling runs commit as soon as their own replies arrive.
+   */
+  private async observeOneRun(run: RunRecord): Promise<void> {
+    let snapshot: RunSnapshot | undefined;
+    try {
+      snapshot = await this.io(`getRun:${run.run_id}`, () => this.kernel.getRun(run.run_id));
+    } catch (error) {
+      if (this.closed) return;
+      await this.settleObserveError(run, error);
+      return;
+    }
+    if (this.closed) return;
+    const local = this.store.run(run.run_id) ?? run;
+    const status = snapshot.status ?? local.status;
+    try {
+      const readable = await this.liveRunsToRead([{ ...local, status }]);
+      if (this.closed) return;
+      await this.observe(snapshot, readable.has(run.run_id));
+    } catch (error) {
+      if (this.closed) return;
+      await this.settleObserveError(this.store.run(run.run_id) ?? run, error);
+    }
+  }
+
+  private async settleObserveError(run: RunRecord, error: unknown): Promise<void> {
+    if (this.closed) return;
+    const current = this.store.run(run.run_id) ?? run;
+    if (error instanceof KernelRequestError && error.httpStatus === 404 && !current.applied) {
+      if (current.summary && mayExecute(resolveOutcome(current))) await this.applyText(current, current.summary);
+      this.finishRun(current);
+      this.store.updateRun(current.run_id, { status: "failed", applied: 1 });
+      return;
+    }
+    if (TERMINAL.has(current.status) && !current.applied) this.noteApplyWait(current, error);
+  }
+
+  /**
+   * Choose which live snapshots to refresh this poll.
+   * A first snapshot, a terminal apply, a wake, and the quiet rotation share
+   * this plan. A send does not refresh every other running session.
+   */
+  private async liveRunsToSnapshot(runs: RunRecord[]): Promise<RunRecord[]> {
+    const cursors = runs.map((run) => ({ runId: run.run_id, after: 0 }));
+    if (cursors.length === 0) return [];
+    const moved = await this.observeWakeIds(cursors);
+    const frontChain = this.store.meta("front_chain");
+    const follow = runs.flatMap((run) => {
+      const unseen = this.store.meta(`status_seen:${run.run_id}`) !== "1" && !this.snappedRuns.has(run.run_id);
+      const applying = TERMINAL.has(run.status) && !run.applied;
+      const retry = this.store.meta(`item_retry:${run.run_id}`) === "1";
+      const current = !!frontChain && run.chain_id === frontChain;
+      return unseen || applying || retry || current ? [run.run_id] : [];
+    });
+    const scan = Number(this.store.meta("status_scan") ?? "0");
+    const plan = runsToRead({
+      cursors,
+      moved,
+      follow,
+      scan: Number.isFinite(scan) ? scan : 0,
+    });
+    this.store.setMeta("status_scan", String(plan.nextScan));
+    const selected = new Set(plan.runIds);
+    return runs.filter((run) => selected.has(run.run_id));
+  }
+
+  /**
+   * Choose which live item cursors to read this poll.
+   * A first page, a terminal apply, a wake, an unfinished page, and the quiet
+   * rotation share this plan. Status still comes from the snapshot.
+   */
+  private async liveRunsToRead(runs: RunRecord[]): Promise<Set<string>> {
+    const cursors = liveItemCursors(runs);
+    if (cursors.length === 0) return new Set();
+    const moved = await this.observeWakeIds(cursors);
+    const follow = cursors.flatMap((cursor) => {
+      const run = this.store.run(cursor.runId);
+      const more = this.store.meta(`item_more:${cursor.runId}`) === "1";
+      const retry = this.store.meta(`item_retry:${cursor.runId}`) === "1";
+      const unread = this.store.meta(`item_pulled:${cursor.runId}`) !== "1";
+      const applying = !!run && TERMINAL.has(run.status) && !run.applied;
+      return more || retry || unread || applying ? [cursor.runId] : [];
+    });
+    const scan = Number(this.store.meta("live_item_scan") ?? "0");
+    const plan = runsToRead({
+      cursors,
+      moved,
+      follow,
+      scan: Number.isFinite(scan) ? scan : 0,
+    });
+    this.store.setMeta("live_item_scan", String(plan.nextScan));
+    return new Set(plan.runIds);
+  }
+
+  private async observeWakeIds(cursors: ItemCursor[]): Promise<string[] | null> {
+    if (this.wakeCache !== undefined) return this.wakeCache;
+    const ids = new Set<string>();
+    let asked = false;
+    let failed = false;
+    if (this.kernel.runMoves) {
+      asked = true;
+      try {
+        for (const id of await this.io("runMoves", () => this.kernel.runMoves!(cursors))) ids.add(id);
+      } catch {
+        failed = true;
+      }
+    }
+    if (this.kernel.itemMoves) {
+      asked = true;
+      try {
+        for (const id of await this.io("itemMoves", () => this.kernel.itemMoves!(cursors))) ids.add(id);
+      } catch {
+        failed = true;
+      }
+    }
+    this.wakeCache = !asked || (failed && ids.size === 0) ? null : [...ids];
+    return this.wakeCache;
+  }
+
   private async syncMovedItems(): Promise<void> {
     const cursors = this.itemCursors();
     if (cursors.length === 0) return;
@@ -1012,7 +1588,7 @@ export class PersonalAgent {
     let moved: string[] | null = null;
     if (this.kernel.itemMoves) {
       try {
-        moved = await this.step(() => this.kernel.itemMoves!(cursors));
+        moved = await this.io("itemMoves", () => this.kernel.itemMoves!(cursors));
       } catch {
         moved = null;
       }
@@ -1031,15 +1607,9 @@ export class PersonalAgent {
     });
     this.store.setMeta("item_scan", String(plan.nextScan));
     for (const runId of plan.runIds) {
-      const run = this.store.runs().find((item) => item.run_id === runId);
+      const run = this.store.run(runId);
       if (!run) continue;
-      try {
-        await this.readPlannedRun(run);
-      } catch (error) {
-        this.store.setMeta(`item_retry:${runId}`, "1");
-        this.store.setMeta(`item_more:${runId}`, "1");
-        this.noteApplyWait(run, error);
-      }
+      this.startSealedRead(run);
     }
   }
 
@@ -1062,10 +1632,14 @@ export class PersonalAgent {
   private async readPlannedRun(run: RunRecord): Promise<void> {
     const priorThread = run.source_thread_id;
     const current = await this.refreshSealedSource(run);
+    if (this.closed) return;
     const caughtUp = await this.consumeSealedItems(current);
+    if (this.closed) return;
     this.store.setMeta(`item_more:${run.run_id}`, caughtUp ? "0" : "1");
     if (this.store.meta(`item_retry:${run.run_id}`) === "1") this.store.setMeta(`item_retry:${run.run_id}`, "0");
     this.noteSealedFace(run.run_id, priorThread);
+    const sealed = this.store.run(run.run_id);
+    if (sealed) this.retireEmptyNotices(sealed);
   }
 
   /**
@@ -1077,7 +1651,8 @@ export class PersonalAgent {
     if (this.messages.usesResultList(run)) return run;
     if (this.snappedRuns.has(run.run_id) || this.store.meta(`source_checked:${run.run_id}`) === "1") return run;
     try {
-      const snapshot = await this.step(() => this.kernel.getRun(run.run_id));
+      const snapshot = await this.io(`getRun:${run.run_id}`, () => this.kernel.getRun(run.run_id));
+      if (this.closed) return run;
       if (snapshot.status === "completed") this.rememberSource(run.run_id, snapshot.source_thread_id);
     } catch (error) {
       if (error instanceof KernelRequestError && error.httpStatus === 404) {
@@ -1086,7 +1661,7 @@ export class PersonalAgent {
       }
       throw error;
     }
-    const latest = this.store.runs().find((item) => item.run_id === run.run_id) ?? run;
+    const latest = this.store.run(run.run_id) ?? run;
     if (!latest.source_thread_id?.trim()) this.store.setMeta(`source_checked:${run.run_id}`, "1");
     return latest;
   }
@@ -1097,10 +1672,15 @@ export class PersonalAgent {
    * A front run with no result keeps the empty notice.
    */
   private noteSealedFace(runId: string, priorThread: string | null): void {
-    const latest = this.store.runs().find((item) => item.run_id === runId);
+    const latest = this.store.run(runId);
     if (!latest || latest.status !== "completed" || !latest.applied) return;
     const face = this.messages.resultFace(latest);
     if (latest.role === "front" && face === "missing") {
+      if (latest.result_kind === "empty") {
+        this.clearEmptyResult(latest.run_id);
+        return;
+      }
+      if (latest.result_kind === "truncated" || latest.result_kind === "quiet" || latest.result_kind === "error") return;
       const notice = this.store.bubble(`b-${latest.run_id}-empty`);
       if (!notice || latest.source_thread_id !== priorThread) this.showEmptyResult(latest);
       return;
@@ -1108,6 +1688,14 @@ export class PersonalAgent {
     if (latest.role !== "task" || !latest.task_id) return;
     const task = this.store.task(latest.task_id);
     if (!task) return;
+    if (latest.result_kind === "truncated") {
+      const partial = displayReply(latest.summary ?? "").body.trim();
+      this.store.updateTask(task.id, {
+        status: "done",
+        status_line: partial ? `${partial}\n回答已截断` : "回答已截断",
+      });
+      return;
+    }
     const next = nextTaskFace({
       taskRunId: task.run_id,
       runId: latest.run_id,
@@ -1140,9 +1728,9 @@ export class PersonalAgent {
     try {
       for (let pageNo = 0; pageNo < DELIVERY_READ_LIMIT && !show; pageNo += 1) {
         const pending = this.store.deliveries().some((row) => row.shown === 0);
-        const page = await this.step(() => this.kernel.listScheduleDeliveries!(after, {
+        const page = await this.io(`deliveries:${after ?? ""}`, () => this.kernel.listScheduleDeliveries!(after, {
           retain: Boolean(after) || pending,
-        }));
+        }), "delivery");
         const status = page.status ?? (page.deliveries.length === 0 ? "caught_up" : "page");
         if (page.error) this.store.setMeta("delivery_error", page.error);
         const action = deliveryFeedAction({
@@ -1156,13 +1744,17 @@ export class PersonalAgent {
         }
         if (!action.show && !action.advance) return;
         if (action.advance) {
-          for (const delivery of page.deliveries) this.deliveries.ingest(delivery);
+          const ordered = [...page.deliveries].sort((left, right) => (left.seq ?? 0) - (right.seq ?? 0));
           if (!page.cursor || page.cursor === after) {
             this.noteDeliveryRetry();
             return;
           }
-          this.store.setMeta("delivery_cursor", page.cursor);
-          after = page.cursor;
+          const nextCursor = page.cursor;
+          this.store.transaction(() => {
+            for (const delivery of ordered) this.deliveries.ingest(delivery);
+            this.store.setMeta("delivery_cursor", nextCursor);
+          });
+          after = nextCursor;
           this.deliveryFailures = 0;
           this.deliveryRetryAt = 0;
           continue;
@@ -1191,23 +1783,32 @@ export class PersonalAgent {
     let current = run;
     let caughtUp = false;
     for (let page = 0; page < 20 && !caughtUp; page += 1) {
-      caughtUp = await this.pullItems(current);
-      current = this.store.runs().find((item) => item.run_id === run.run_id) ?? current;
-      const summary = current.summary?.trim() ?? "";
-      if (!summary && !this.messages.usesResultList(current)) continue;
-      const shown = current;
-      this.store.transaction(() => {
-        this.projectSealedReplies(shown, summary);
-        this.clearEmptyResult(shown.run_id);
-        this.clearUnresolved(shown.run_id);
-      });
+      const pulled = await this.readItemPage(current);
+      if (this.closed) return caughtUp;
+      caughtUp = pulled.caughtUp;
+      try {
+        this.store.transaction(() => {
+          this.commitPulledItems(current, pulled);
+          const latest = this.store.run(run.run_id) ?? current;
+          const summary = latest.summary?.trim() ?? "";
+          if (!summary && !this.messages.usesResultList(latest)) return;
+          this.projectSealedReplies(latest, summary);
+          this.retireEmptyNotices(this.store.run(latest.run_id) ?? latest);
+        });
+      } catch (error) {
+        this.pulledCursors.delete(pulled.token);
+        throw error;
+      }
+      this.pulledCursors.add(pulled.token);
+      current = this.store.run(run.run_id) ?? current;
     }
     return caughtUp;
   }
 
   /** Saved result messages, or the summary when no result list exists. Display only. */
   private projectSealedReplies(run: RunRecord, summary: string): void {
-    if (!this.messages.usesResultList(run)) {
+    // Quiet, empty, failure, and truncation are status. Their summary is not a reply to parse.
+    if (mayExecute(resolveOutcome(run)) && !this.messages.usesResultList(run)) {
       const actions = run.parser_version === 1 ? parseLegacyAgentText(summary) : parseAgentText(summary);
       actions.forEach((action, index) => {
         if (action.type === "say") this.messages.showPrimary(run, index, action.text, run.task_id);
@@ -1234,7 +1835,7 @@ export class PersonalAgent {
     this.stopping.add(run.run_id);
     this.saveUnresolved(run.run_id, { requested: choice, notice: "正在结束这一轮" });
     try {
-      const stopped = await this.step(() => this.kernel.stopRun(run.run_id));
+      const stopped = await this.io(`stop:${run.run_id}`, () => this.kernel.stopRun(run.run_id), "interactive");
       if (!TERMINAL.has(stopped.status)) {
         this.saveUnresolved(run.run_id, { notice: "已请求结束，等执行器确认" });
         return;
@@ -1250,12 +1851,12 @@ export class PersonalAgent {
   /** Apply the user's continue or leave once the kernel says the run stopped. */
   private settleRequested(runId: string, status: string): boolean {
     const card = this.store.card(`card-${runId}-unresolved`);
-    const run = this.store.runs().find((item) => item.run_id === runId);
+    const run = this.store.run(runId);
     if (!card || !run) return false;
     const payload = JSON.parse(card.payload) as { requested?: unknown };
     if (payload.requested !== "released" && payload.requested !== "left") return false;
     this.store.updateRun(runId, { status, output_state: payload.requested });
-    if (run.bubble_id) this.store.setTurn(run.bubble_id, "done");
+    if (run.bubble_id) this.committer.finishTurn(run.bubble_id);
     this.showUnresolved({ ...run, status, output_state: payload.requested });
     return true;
   }
@@ -1274,12 +1875,13 @@ export class PersonalAgent {
     if (!card || card.type !== "source" || !card.run_id) return null;
     const payload = JSON.parse(card.payload) as { output?: unknown; requested?: unknown };
     if (payload.output !== "unresolved") return null;
-    const run = this.store.runs().find((item) => item.run_id === card.run_id);
+    const run = this.store.run(card.run_id);
     if (!run || TERMINAL.has(run.status) || RELEASED.has(run.output_state ?? "")) return null;
     return run;
   }
 
   private pendingEmptyRun(run: RunRecord): boolean {
+    if (run.result_kind === "truncated" || run.result_kind === "quiet" || run.result_kind === "error" || run.result_kind === "empty") return false;
     return run.role === "front" && run.status === "completed" && run.applied === 1 && !run.summary?.trim() && !!run.bubble_id;
   }
 
@@ -1313,9 +1915,270 @@ export class PersonalAgent {
     this.store.updateCard(cardId, { payload });
   }
 
+  private showTruncatedContinue(run: RunRecord, summary: string): void {
+    const partial = displayReply(summary).body.trim();
+    if (partial && partial !== "QUIET") {
+      this.messages.showPrimary(run, 0, `${partial}\n回答已截断`, null);
+    }
+    if (run.role === "task" && run.task_id) {
+      const visible = partial ? `${partial}\n回答已截断` : "回答已截断";
+      this.store.updateTask(run.task_id, { status_line: visible });
+      return;
+    }
+    const thread = run.source_thread_id?.trim() || "";
+    const cardId = `card-${run.run_id}-continue`;
+    if (this.store.card(cardId)) return;
+    const bubble = this.system("card", "回答已截断。可以继续这一轮，不会自动重跑。", null, `b-${run.run_id}-continue`);
+    this.store.insertCard({
+      id: cardId,
+      bubble_id: bubble.id,
+      type: "source",
+      status: "open",
+      run_id: run.run_id,
+      question_id: null,
+      client_request_id: null,
+      payload: JSON.stringify({
+        output: "truncated",
+        thread_id: thread || null,
+        run_id: run.run_id,
+        chain_id: run.chain_id,
+        executor_id: run.executor_id,
+      }),
+    });
+  }
+
+  async continueTruncated(cardId: string): Promise<void> {
+    await this.enqueue(async () => {
+      const card = this.store.card(cardId);
+      if (!card || card.status !== "open") return;
+      const payload = JSON.parse(card.payload) as { output?: string; run_id?: string; notice?: string | null };
+      if (payload.output !== "truncated") return;
+      const runId = payload.run_id?.trim() || card.run_id || "";
+      const run = runId ? this.store.run(runId) ?? undefined : undefined;
+      const clientId = `continue-${card.id}`;
+      const existing = this.store.bubbleByClient(clientId);
+      const started = existing != null && this.store.runByBubble(existing.id) != null;
+      if (existing && (started || existing.turn_state !== "done")) {
+        this.store.updateCard(card.id, { status: "done" });
+        return;
+      }
+      this.executors = await this.io("listExecutors", () => this.kernel.listExecutors());
+      const blocked = this.continueBlock(run);
+      if (blocked) {
+        this.savePayload(card.id, { notice: blocked });
+        const bubble = this.store.bubble(card.bubble_id);
+        if (bubble && bubble.body !== blocked) this.store.updateBubble(bubble.id, { body: blocked });
+        return;
+      }
+      if (!run) return;
+      const request: StartRunInput = {
+        chainId: run.chain_id,
+        executorId: run.executor_id,
+        task: "继续刚才被截断的回答",
+        clientRequestId: clientId,
+        continue: true,
+      };
+      this.store.transaction(() => {
+        if (existing) {
+          this.store.updateBubble(existing.id, {
+            turn_state: "pending",
+            note: null,
+            start_request: serializeStartRequest(request),
+            client_request_id: request.clientRequestId,
+            target_executor_id: request.executorId,
+            target_chain_id: request.chainId,
+          });
+          this.store.backfillCommands();
+          const command = this.store.commandByBubble(existing.id);
+          if (command) {
+            this.committer.reopenContinue(command.command_id, {
+              payload: serializeStartRequest(request),
+              executor_id: request.executorId,
+              chain_id: request.chainId,
+            });
+          }
+        } else {
+          const bubble = this.userBubble(request.task, clientId, this.nextUserSeq());
+          bubble.start_request = serializeStartRequest(request);
+          bubble.client_request_id = request.clientRequestId;
+          bubble.target_executor_id = request.executorId;
+          bubble.target_chain_id = request.chainId;
+          this.insertUserTurn(bubble, "continue");
+        }
+        this.store.updateCard(card.id, { status: "done", client_request_id: clientId });
+        this.savePayload(card.id, { notice: null });
+        const prompt = this.store.bubble(card.bubble_id);
+        const ready = "回答已截断。可以继续这一轮，不会自动重跑。";
+        if (prompt && prompt.body !== ready) this.store.updateBubble(prompt.id, { body: ready });
+        this.markFollowUp();
+      });
+    });
+    await this.poll();
+  }
+
+  /** Recheck a queued continue before it starts. A submitted request keeps reconciling. */
+  private continueStillBound(bubble: BubbleRecord, request: StartRunInput): boolean {
+    if (!this.isContinueRequest(request)) return true;
+    if (bubble.turn_state !== "pending") return true;
+    const cardId = request.clientRequestId.slice("continue-".length);
+    const card = this.store.card(cardId);
+    const payload = card ? JSON.parse(card.payload) as { run_id?: string } : {};
+    const runId = payload.run_id?.trim() || card?.run_id || "";
+    const run = runId ? this.store.run(runId) ?? undefined : undefined;
+    const blocked = this.continueBlock(run);
+    if (!blocked) return true;
+    this.committer.rejectStart(bubble.id);
+    this.reopenContinueCard(request, blocked);
+    return false;
+  }
+
+  /**
+   * Queued and started continue requests stay closed.
+   * A definite rejection reopens the card. An unknown start stays running for the same request id.
+   */
+  private settleFrontStartError(
+    bubble: BubbleRecord,
+    request: StartRunInput,
+    error: unknown,
+    alreadySubmitted: boolean,
+  ): void {
+    const current = this.store.bubble(bubble.id) ?? bubble;
+    const continueRequest = this.isContinueRequest(request);
+    const decision = classifyStartFailure({
+      error,
+      alreadySubmitted,
+      hasLocalRun: Boolean(this.store.runByBubble(current.id)),
+    });
+    if (decision === "busy") {
+      this.committer.markStartReconciling(current.id);
+      return;
+    }
+    if (decision === "conflict") {
+      this.committer.markStartReconciling(current.id, "同一请求的内容不一致，已停止派发。请核对该请求。");
+      return;
+    }
+    if (decision === "rejected") {
+      this.committer.rejectStart(current.id);
+      const message = error instanceof KernelRequestError ? startErrorMessage(error) : "这一轮没有开始";
+      this.system("text", message);
+      if (continueRequest) this.reopenContinueCard(request, message);
+      return;
+    }
+    const detail = error instanceof Error && error.message ? error.message : "连接中断";
+    const uncertain = error instanceof KernelRequestError && error.code === "execution_start_uncertain";
+    const note = uncertain && error instanceof KernelRequestError
+      ? startErrorMessage(error)
+      : `${START_WAIT_NOTE}：${detail}`;
+    this.committer.reconcilingStart(current.id, note, true);
+  }
+
+  private reopenContinueCard(request: StartRunInput, notice: string): void {
+    if (!request.clientRequestId.startsWith("continue-")) return;
+    const card = this.store.card(request.clientRequestId.slice("continue-".length));
+    if (!card) return;
+    this.store.updateCard(card.id, { status: "open" });
+    this.savePayload(card.id, { notice });
+    const prompt = this.store.bubble(card.bubble_id);
+    if (prompt && prompt.body !== notice) this.store.updateBubble(prompt.id, { body: notice });
+  }
+
+  /** A continue card closed before its run started can be tried again. */
+  private recoverClosedContinues(): void {
+    for (const card of this.store.cards()) {
+      if (card.status !== "done") continue;
+      let output = "";
+      try {
+        output = (JSON.parse(card.payload) as { output?: string }).output ?? "";
+      } catch {
+        continue;
+      }
+      if (output !== "truncated") continue;
+      const bubble = this.store.bubbleByClient(`continue-${card.id}`);
+      if (!bubble || bubble.turn_state !== "done" || this.store.runByBubble(bubble.id)) continue;
+      const notice = "这一轮还没有续上。可以再试一次。";
+      this.store.updateCard(card.id, { status: "open" });
+      this.savePayload(card.id, { notice });
+      const prompt = this.store.bubble(card.bubble_id);
+      if (prompt && prompt.body !== notice) this.store.updateBubble(prompt.id, { body: notice });
+    }
+  }
+
+  /** Why this truncated turn cannot be continued automatically. Null means the original run can resume. */
+  private continueBlock(run: RunRecord | undefined): string | null {
+    if (!run || !run.chain_id.trim() || !run.executor_id.trim()) {
+      return "找不到原来的运行，请打开原会话后手动继续。";
+    }
+    const executor = this.executors.find((item) => item.id === run.executor_id);
+    if (!executor?.continue) {
+      return "原来的执行器不能续上这一轮。请打开原会话后手动继续。";
+    }
+    if (this.laterTurnOnChain(run)) {
+      return "这一轮之后已有新的对话，不能自动续上。请打开原会话后手动继续。";
+    }
+    return null;
+  }
+
+  /** A later front turn, or a later queued message on the same chain, means continue would resume the wrong context. */
+  private laterTurnOnChain(run: RunRecord): boolean {
+    const origin = run.bubble_id ? this.store.bubble(run.bubble_id) : null;
+    if (!origin) return false;
+    for (const item of this.store.runs()) {
+      if (item.run_id === run.run_id || item.chain_id !== run.chain_id || item.role !== "front") continue;
+      const bubble = item.bubble_id ? this.store.bubble(item.bubble_id) : null;
+      if (bubble && this.bubbleAfter(origin, bubble)) return true;
+    }
+    const frontChain = this.store.meta("front_chain");
+    for (const bubble of this.store.bubbles()) {
+      if (bubble.role !== "user" || bubble.id === origin.id || bubble.turn_state === "cancelled") continue;
+      if (bubble.client_id?.startsWith("continue-")) continue;
+      const saved = bubble.start_request ? parseStartRequest(bubble.start_request) : null;
+      const chainId = saved?.chainId ?? bubble.target_chain_id ?? (bubble.turn_state === "pending" ? frontChain : null);
+      if (chainId !== run.chain_id) continue;
+      if (this.bubbleAfter(origin, bubble)) return true;
+    }
+    return false;
+  }
+
+  private bubbleAfter(origin: BubbleRecord, other: BubbleRecord): boolean {
+    if (origin.seq != null && other.seq != null) return other.seq > origin.seq;
+    if (other.created_at !== origin.created_at) return other.created_at > origin.created_at;
+    return other.id > origin.id;
+  }
+
+  private showCloseReason(run: RunRecord, reason: string): void {
+    const thread = run.source_thread_id?.trim() || "";
+    const where = thread ? `原会话是 ${thread}。` : `运行 ${run.run_id} 还没有可打开的原会话。`;
+    const body = `${reason}。${where}不会重新执行。`;
+    const bubbleId = `b-${run.run_id}-close`;
+    this.clearUnresolved(run.run_id);
+    const bubble = this.system("card", body, null, bubbleId);
+    if (bubble.body !== body) this.store.updateBubble(bubble.id, { body });
+  }
+
   private clearEmptyResult(runId: string): void {
     this.store.deleteCard(`card-${runId}-empty`);
     this.store.deleteBubble(`b-${runId}-empty`);
+  }
+
+  /** A visible answer replaces the empty and close notices for that run. */
+  private retireEmptyNotices(run: RunRecord): void {
+    const latest = this.store.run(run.run_id) ?? run;
+    if (!this.arrivedAnswer(latest)) return;
+    this.clearEmptyResult(latest.run_id);
+    this.clearUnresolved(latest.run_id);
+    this.store.deleteBubble(`b-${latest.run_id}-close`);
+  }
+
+  /**
+   * A later result item can show an answer. Status text on an empty, quiet,
+   * failed, or truncated run is not that answer.
+   */
+  private arrivedAnswer(run: RunRecord): boolean {
+    return arrivedAnswer({
+      outcome: resolveOutcome(run),
+      usesResultList: this.messages.usesResultList(run),
+      face: this.messages.resultFace(run),
+    });
   }
 
   private showUnresolved(run: RunRecord): void {
@@ -1363,6 +2226,7 @@ export class PersonalAgent {
   }
 
   private clearUnresolved(runId: string): void {
+    if (!this.store.card(`card-${runId}-unresolved`) && !this.store.bubble(`b-${runId}-unresolved`)) return;
     this.store.deleteCard(`card-${runId}-unresolved`);
     this.store.deleteBubble(`b-${runId}-unresolved`);
   }
@@ -1370,7 +2234,7 @@ export class PersonalAgent {
   private rememberSource(runId: string, threadId: string | undefined): void {
     const thread = threadId?.trim();
     if (!thread) return;
-    const current = this.store.runs().find((run) => run.run_id === runId);
+    const current = this.store.run(runId);
     if (!current || current.source_thread_id === thread) return;
     this.store.updateRun(runId, { source_thread_id: thread });
   }
@@ -1384,7 +2248,7 @@ export class PersonalAgent {
 
   /** A verified result item is the answer. The run can still be open. */
   private async projectOpenResult(run: RunRecord): Promise<void> {
-    const latest = this.store.runs().find((item) => item.run_id === run.run_id) ?? run;
+    const latest = this.store.run(run.run_id) ?? run;
     const summary = latest.summary?.trim() ? latest.summary : "";
     if (!summary || latest.applied) return;
     await this.applyText(latest, summary);
@@ -1392,14 +2256,14 @@ export class PersonalAgent {
       action.type === "say" || action.type === "ask" || action.type === "send" || action.type === "task")) {
       this.clearUnresolved(run.run_id);
     }
-    this.messages.showAdditional(this.store.runs().find((item) => item.run_id === run.run_id) ?? latest);
+    this.messages.showAdditional(this.store.run(run.run_id) ?? latest);
   }
 
   /** A user already continued or left. A later verified result can still be shown once. */
   private async projectReleased(run: RunRecord): Promise<void> {
     if (run.applied) return;
     const caughtUp = await this.pullItems(run);
-    const latest = this.store.runs().find((item) => item.run_id === run.run_id) ?? run;
+    const latest = this.store.run(run.run_id) ?? run;
     const summary = latest.summary?.trim() ? latest.summary : "";
     if (!summary || !caughtUp) return;
     await this.applyText(latest, summary);
@@ -1407,39 +2271,50 @@ export class PersonalAgent {
       action.type === "say" || action.type === "ask" || action.type === "send" || action.type === "task")) {
       this.clearUnresolved(run.run_id);
     }
-    this.messages.showAdditional(latest);
-    this.store.updateRun(run.run_id, { applied: 1 });
-    const finished = this.store.runs().find((item) => item.run_id === run.run_id) ?? latest;
+    this.store.transaction(() => {
+      this.messages.showAdditional(latest);
+      this.store.updateRun(run.run_id, { applied: 1 });
+    });
+    const finished = this.store.run(run.run_id) ?? latest;
     this.finishRun(finished);
   }
 
-  private async observe(snapshot: RunSnapshot): Promise<void> {
-    const local = this.store.runs().find((run) => run.run_id === snapshot.run_id);
+  private async observe(snapshot: RunSnapshot, pull = true): Promise<void> {
+    const local = this.store.run(snapshot.run_id);
     if (!local) return;
     this.snappedRuns.add(snapshot.run_id);
+    this.store.setMeta(`status_seen:${local.run_id}`, "1");
     if (RELEASED.has(local.output_state ?? "")) {
       await this.projectReleased(local);
       return;
     }
     const terminalSummary = TERMINAL.has(snapshot.status) ? snapshot.summary?.trim() : "";
-    this.store.updateRun(local.run_id, {
-      status: snapshot.status,
-      ...(terminalSummary ? { summary: terminalSummary } : {}),
-    });
+    if (local.status !== snapshot.status || (terminalSummary && local.summary !== terminalSummary) || (snapshot.result_kind && local.result_kind !== snapshot.result_kind)) {
+      this.store.updateRun(local.run_id, {
+        status: snapshot.status,
+        ...(terminalSummary ? { summary: terminalSummary } : {}),
+        ...(snapshot.result_kind ? { result_kind: snapshot.result_kind } : {}),
+      });
+    }
     if (terminalSummary) local.summary = terminalSummary;
-    const caughtUp = await this.pullItems(local);
+    const caughtUp = pull
+      ? await this.pullItems(local)
+      : this.store.meta(`item_more:${local.run_id}`) !== "1";
+    if (pull) this.store.setMeta(`item_pulled:${local.run_id}`, "1");
     const stopped = this.taskStopped(local);
     this.rememberSource(local.run_id, snapshot.source_thread_id);
-    const sourced = this.store.runs().find((run) => run.run_id === local.run_id) ?? local;
+    const sourced = this.store.run(local.run_id) ?? local;
     if (!stopped) this.syncQuestions(sourced, snapshot.questions);
-    const held = this.store.runs().find((run) => run.run_id === local.run_id);
+    const held = this.store.run(local.run_id);
     if (held && !TERMINAL.has(held.status) && held.role === "front") {
       if (held.output_state === "unresolved" && held.activity_state !== "working" && !held.summary?.trim()) {
         this.showUnresolved(held);
       } else this.clearUnresolved(held.run_id);
       if (caughtUp && !held.applied && held.summary?.trim()) await this.projectOpenResult(held);
     }
-    if (!TERMINAL.has(snapshot.status) || local.applied) return;
+    if (!TERMINAL.has(snapshot.status) || local.applied) {
+      return;
+    }
     if (held?.output_state === "unresolved" && !held.summary?.trim() && held.role === "front") {
       if (this.settleRequested(held.run_id, snapshot.status)) return;
       if (snapshot.status !== "completed") {
@@ -1451,43 +2326,69 @@ export class PersonalAgent {
       if (local.bubble_id) this.store.updateBubble(local.bubble_id, { note: "正在同步运行结果" });
       return;
     }
-    const latest = this.store.runs().find((run) => run.run_id === local.run_id) ?? local;
+    const latest = this.store.run(local.run_id) ?? local;
     const summary = snapshot.summary?.trim() ? snapshot.summary : latest.summary ?? "";
-    if (!stopped && snapshot.status === "completed" && !summary.trim() && local.role === "front") {
-      const current = this.store.runs().find((run) => run.run_id === local.run_id) ?? local;
+    const outcome = resolveOutcome({
+      status: snapshot.status,
+      summary,
+      result_kind: snapshot.result_kind ?? latest.result_kind,
+    });
+    if (!stopped && outcome === "empty" && !snapshot.result_kind && !summary.trim() && snapshot.status === "completed" && local.role === "front") {
+      const current = this.store.run(local.run_id) ?? local;
       this.rememberSource(local.run_id, snapshot.source_thread_id);
-      this.showEmptyResult(this.store.runs().find((run) => run.run_id === local.run_id) ?? current);
+      this.showEmptyResult(this.store.run(local.run_id) ?? current);
     }
-    const fresh = this.store.runs().find((run) => run.run_id === local.run_id) ?? local;
+    const fresh = this.store.run(local.run_id) ?? local;
     // An empty task summary is not QUIET. The result may still arrive on the item cursor.
     const awaitingTaskResult = !stopped
       && local.role === "task"
       && snapshot.status === "completed"
-      && !summary.trim()
+      && outcome === "empty"
+      && !snapshot.result_kind
       && !this.messages.usesResultList(fresh);
-    if (!stopped && !awaitingTaskResult) {
+    const closeReason = closeReasonOf({ ...snapshot, result_kind: snapshot.result_kind ?? outcome });
+    if (!stopped && outcome === "quiet") {
+      this.clearUnresolved(fresh.run_id);
+      if (fresh.role === "task" && fresh.task_id) this.store.updateTask(fresh.task_id, { status_line: "无新内容" });
+    } else if (!stopped && outcome === "truncated") {
+      this.showTruncatedContinue(fresh, summary);
+      this.clearUnresolved(fresh.run_id);
+    } else if (!stopped && (outcome === "empty" || outcome === "error") && fresh.role === "front") {
+      const settled = this.store.run(fresh.run_id) ?? fresh;
+      const alreadyNamed = (settled.output_state === "unresolved" || settled.output_state === "closed") && !summary.trim();
+      if (!alreadyNamed) {
+        this.showCloseReason(fresh, closeReason || (outcome === "empty" ? "这一轮没有新的回答" : "failed"));
+      }
+    } else if (!stopped && (outcome === "empty" || outcome === "error") && fresh.role === "task" && fresh.task_id) {
+      this.store.updateTask(fresh.task_id, { status_line: closeReason || (outcome === "empty" ? "这一轮没有新的回答" : "failed") });
+    } else if (!stopped && !awaitingTaskResult && mayExecute(outcome)) {
       await this.applyText(fresh, summary, { skipSay: this.messages.usesResultList(fresh) });
     }
     if (parseAgentText(summary).some((action) =>
       action.type === "say" || action.type === "ask" || action.type === "send" || action.type === "task")) {
       this.clearUnresolved(local.run_id);
     }
-    this.messages.showAdditional(this.store.runs().find((run) => run.run_id === local.run_id) ?? local);
-    const finished = this.store.runs().find((run) => run.run_id === local.run_id) ?? local;
-    this.finishRun(finished);
-    this.store.updateRun(local.run_id, { applied: 1, status: snapshot.status });
+    this.store.transaction(() => {
+      this.messages.showAdditional(this.store.run(local.run_id) ?? local);
+      const projected = this.store.run(local.run_id) ?? local;
+      this.retireEmptyNotices(projected);
+      const finished = this.store.run(local.run_id) ?? local;
+      this.finishRun(finished);
+      this.store.updateRun(local.run_id, { applied: 1, status: snapshot.status });
+    });
     if (local.parser_version === 1 && snapshot.status === "completed") this.recoverHiddenPlainReplies();
   }
 
   private syncQuestions(run: RunRecord, questions: RunQuestion[]): void {
+    if (questions.length === 0 && this.store.cardsForRun(run.run_id).length === 0) return;
     const open = new Set(questions.map((question) => question.question_id));
     const liveItems = new Map<string, Set<string>>();
     const task = run.task_id ? this.store.tasks().find((item) => item.id === run.task_id) : undefined;
     for (const question of questions) {
       const items = questionItems({ items: question.items, prompt: question.prompt, options: question.options });
       liveItems.set(question.question_id, new Set(items.map((item) => item.id)));
-      const existing = this.store.cards().filter((card) =>
-        card.type === "question" && card.run_id === run.run_id && card.question_id === question.question_id
+      const existing = this.store.cardsForRun(run.run_id).filter((card) =>
+        card.type === "question" && card.question_id === question.question_id
       );
       const bundled = existing.some((card) => this.readQuestion(card).items.length > 1);
       const unnamed = items.some((item) => !item.id || item.read_only);
@@ -1519,8 +2420,8 @@ export class PersonalAgent {
         );
       });
     }
-    for (const card of this.store.cards()) {
-      if (card.run_id !== run.run_id || card.status !== "open" || !card.question_id) continue;
+    for (const card of this.store.cardsForRun(run.run_id)) {
+      if (card.status !== "open" || !card.question_id) continue;
       if (!open.has(card.question_id)) {
         this.store.updateCard(card.id, { status: "expired" });
         continue;
@@ -1591,9 +2492,11 @@ export class PersonalAgent {
   }
 
   private async applyText(run: RunRecord, summary: string, options?: { skipSay?: boolean }): Promise<void> {
+    const current = this.store.run(run.run_id) ?? run;
+    if (!mayExecute(resolveOutcome(current))) return;
     const actions = run.parser_version === 1 ? parseLegacyAgentText(summary) : parseAgentText(summary);
     for (let index = 0; index < actions.length; index += 1) {
-      const current = this.store.runs().find((item) => item.run_id === run.run_id);
+      const current = this.store.run(run.run_id);
       if (!current || current.apply_cursor > index) continue;
       const action = actions[index];
       if (options?.skipSay && action?.type === "say") {
@@ -1675,11 +2578,13 @@ export class PersonalAgent {
     const taskId = `task-${stepId}`;
     const chainId = `task-chain-${stepId}`;
     if (!this.store.task(taskId)) {
+      const parent = run.bubble_id ? this.store.commandByBubble(run.bubble_id) : null;
       this.store.insertTask({
         id: taskId,
         title: action.title,
         chain_id: chainId,
         origin_bubble_id: run.bubble_id,
+        parent_command_id: parent?.command_id ?? null,
         status: "running",
         status_line: "进行中",
         run_id: null,
@@ -1701,8 +2606,13 @@ export class PersonalAgent {
       this.advance(run.run_id, index);
       return;
     }
+    const command = this.store.commandByRequest(request.clientRequestId);
+    if (command?.state === "queued" && !this.store.claimCommand(taskId, serializeStartRequest(request))) {
+      return;
+    }
+    const claimed = this.store.commandByRequest(request.clientRequestId);
     try {
-      const started = await this.step(() => this.kernel.startRun(request));
+      const started = await this.io(`start-task:${request.clientRequestId}`, () => this.kernel.startRun(request), "interactive", request.executorId);
       const taskNow = this.store.task(taskId);
       if (taskNow && (taskNow.status === "stopped" || taskNow.status === "stopping")) {
         await this.keepStopped(taskId, started);
@@ -1710,6 +2620,7 @@ export class PersonalAgent {
         return;
       }
       this.store.transaction(() => {
+        if (claimed) this.committer.acceptTaskStart(claimed.command_id, started.run_id);
         if (!this.store.runs().some((item) => item.run_id === started.run_id)) {
           this.rememberRun(started, "task", null, taskId);
         }
@@ -1717,16 +2628,23 @@ export class PersonalAgent {
         this.advance(run.run_id, index);
       });
     } catch (error) {
-      if (error instanceof KernelRequestError && error.httpStatus >= 400 && error.httpStatus < 500) {
+      const decision = classifyStartFailure({
+        error,
+        alreadySubmitted: claimed?.state === "reconciling" || claimed?.state === "submitting" || claimed?.state === "accepted",
+        hasLocalRun: Boolean(this.store.task(taskId)?.run_id),
+      });
+      if (decision === "rejected") {
         this.store.transaction(() => {
+          if (claimed) this.committer.rejectTaskStart(claimed.command_id);
           this.store.updateTask(taskId, {
             status: "failed",
-            status_line: error.message || "任务没有开始",
+            status_line: error instanceof Error && error.message ? error.message : "任务没有开始",
           });
           this.advance(run.run_id, index);
         });
         return;
       }
+      if (claimed) this.committer.reconcilingTaskStart(claimed.command_id);
       throw error;
     }
   }
@@ -1754,13 +2672,34 @@ export class PersonalAgent {
       }),
       clientRequestId: `task-${taskId}`,
     };
-    this.store.updateTask(taskId, { start_request: JSON.stringify(request) });
+    const payload = serializeStartRequest(request);
+    this.store.transaction(() => {
+      this.store.updateTask(taskId, { start_request: payload });
+      if (!this.store.commandByRequest(request.clientRequestId)) {
+        this.store.insertCommand({
+          command_id: `cmd-${taskId}`,
+          client_request_id: request.clientRequestId,
+          source_message_id: taskId,
+          executor_id: request.executorId,
+          chain_id: request.chainId,
+          operation: "start",
+          state: "queued",
+          payload,
+          waiting_reason: null,
+          attempt_count: 0,
+          next_check_at: null,
+          run_id: null,
+          seq: null,
+          created_at: this.stamp(),
+        });
+      }
+    });
     return request;
   }
 
   /** Commit one summary action. A crash before this leaves the run unapplied. */
   private advance(runId: string, index: number): void {
-    const current = this.store.runs().find((run) => run.run_id === runId);
+    const current = this.store.run(runId);
     if (!current || current.apply_cursor > index) return;
     this.store.updateRun(runId, { apply_cursor: index + 1 });
   }
@@ -1798,23 +2737,28 @@ export class PersonalAgent {
   }
 
   private async pullItems(run: RunRecord): Promise<boolean> {
+    const pulled = await this.readItemPage(run);
+    this.commitPulledItems(run, pulled);
+    this.pulledCursors.add(pulled.token);
+    return pulled.caughtUp;
+  }
+
+  private async readItemPage(run: RunRecord): Promise<PulledItems> {
     const token = `${run.run_id}@${run.items_cursor}`;
-    if (this.pulledCursors.has(token)) return true;
-    const page = await this.step(() => this.kernel.listItems(run.run_id, run.items_cursor));
-    this.pulledCursors.add(token);
+    if (this.pulledCursors.has(token)) {
+      return { caughtUp: true, token, patch: null, boundRequest: null, progress: null };
+    }
+    const page = await this.io(`listItems:${run.run_id}:${run.items_cursor}`, () => this.kernel.listItems(run.run_id, run.items_cursor));
     if (page.items.length > 0 && page.cursor <= run.items_cursor) throw new Error("运行条目游标没有推进");
     const source = page.items.map(sourceThreadId).find((item) => item);
-    const boundRequest = [...page.items].reverse().map(sourceRequestId).find((item) => item);
-    if (boundRequest && this.store.meta(`prompt_request:${run.run_id}`) !== boundRequest) {
-      this.store.setMeta(`prompt_request:${run.run_id}`, boundRequest);
-    }
+    const boundRequest = [...page.items].reverse().map(sourceRequestId).find((item) => item) ?? null;
     const observed = page.items.some(transcriptShowsWork);
     const transcript = [...page.items].reverse().map(transcriptActivityState).find((item) => item);
     const claim = [...page.items].reverse().map(sourceClaim).find((item) => item);
     const activity = claim === "failed" && transcript !== "working" && transcript !== "awaiting_user"
       ? "failed"
       : transcript;
-    const stored = this.store.runs().find((item) => item.run_id === run.run_id) ?? run;
+    const stored = this.store.run(run.run_id) ?? run;
     const { summary, more } = collectResults(stored, page.items);
     const unresolved = page.items.some(sourceOutputUnresolved)
       && !summary
@@ -1823,42 +2767,54 @@ export class PersonalAgent {
     const activityChanged = !!activity && activity !== stored.activity_state;
     const adopted = stored.summary?.trim() ? stored.summary : summary;
     const newest = latestItemTime(page.items, stored.last_item_at);
-    if (page.cursor !== run.items_cursor || (observed && !run.activity_seen) || activityChanged || (summary && !run.summary?.trim()) || (source && source !== run.source_thread_id) || unresolved || more !== undefined || newest !== undefined) {
-      this.store.updateRun(run.run_id, {
+    const changed = page.cursor !== run.items_cursor || (observed && !run.activity_seen) || activityChanged
+      || (summary && !run.summary?.trim()) || (source && source !== run.source_thread_id) || unresolved
+      || more !== undefined || newest !== undefined;
+    const task = run.task_id ? this.store.tasks().find((item) => item.id === run.task_id) : undefined;
+    const progress = task && task.status === "running" ? progressLine(page.items) : null;
+    return {
+      caughtUp: page.items.length < 100,
+      token,
+      boundRequest,
+      progress: progress && task ? { taskId: task.id, line: progress } : null,
+      patch: changed ? {
         items_cursor: page.cursor,
         ...(summary && !stored.summary?.trim() ? { summary: adopted } : {}),
         ...(source && source !== run.source_thread_id ? { source_thread_id: source } : {}),
-        ...(observed ? { activity_seen: 1 } : {}),
-        ...(activityChanged ? { activity_state: activity } : {}),
+        ...(observed ? { activity_seen: 1 as const } : {}),
+        ...(activityChanged ? { activity_state: activity ?? null } : {}),
         ...(unresolved ? { output_state: "unresolved" } : {}),
         ...(more !== undefined ? { more_messages: more } : {}),
         ...(newest !== undefined ? { last_item_at: newest } : {}),
-      });
-      if (newest !== undefined) run.last_item_at = newest;
-      run.items_cursor = page.cursor;
-      if (observed) run.activity_seen = 1;
-      if (activityChanged) run.activity_state = activity ?? null;
-      if (summary && !stored.summary?.trim()) run.summary = adopted ?? null;
-      if (source && source !== run.source_thread_id) run.source_thread_id = source;
-      if (unresolved) run.output_state = "unresolved";
-      if (more !== undefined) run.more_messages = more;
+      } : null,
+    };
+  }
+
+  private commitPulledItems(run: RunRecord, pulled: PulledItems): void {
+    if (pulled.boundRequest && this.store.meta(`prompt_request:${run.run_id}`) !== pulled.boundRequest) {
+      this.store.setMeta(`prompt_request:${run.run_id}`, pulled.boundRequest);
     }
-    const task = run.task_id ? this.store.tasks().find((item) => item.id === run.task_id) : undefined;
-    if (task && task.status === "running") {
-      const line = progressLine(page.items);
-      if (line) this.store.updateTask(task.id, { status_line: line });
+    if (pulled.patch) {
+      this.store.updateRun(run.run_id, pulled.patch);
+      if (pulled.patch.last_item_at !== undefined) run.last_item_at = pulled.patch.last_item_at;
+      if (pulled.patch.items_cursor !== undefined) run.items_cursor = pulled.patch.items_cursor;
+      if (pulled.patch.activity_seen) run.activity_seen = 1;
+      if (pulled.patch.activity_state !== undefined) run.activity_state = pulled.patch.activity_state;
+      if (pulled.patch.summary !== undefined) run.summary = pulled.patch.summary ?? null;
+      if (pulled.patch.source_thread_id !== undefined) run.source_thread_id = pulled.patch.source_thread_id;
+      if (pulled.patch.output_state !== undefined) run.output_state = pulled.patch.output_state;
+      if (pulled.patch.more_messages !== undefined) run.more_messages = pulled.patch.more_messages;
     }
-    // The kernel returns at most 100 items; a full page may have a successor.
-    return page.items.length < 100;
+    if (pulled.progress) this.store.updateTask(pulled.progress.taskId, { status_line: pulled.progress.line });
   }
 
   private finishRun(run: RunRecord): void {
-    if (run.bubble_id) this.store.setTurn(run.bubble_id, "done");
+    if (run.bubble_id) this.committer.finishTurn(run.bubble_id);
     if (!run.task_id) return;
     const task = this.store.tasks().find((item) => item.id === run.task_id);
     if (!task || (task.status !== "running" && task.status !== "stopping")) return;
     if (task.status === "stopping") {
-      const current = this.store.runs().find((item) => item.run_id === run.run_id) ?? run;
+      const current = this.store.run(run.run_id) ?? run;
       this.store.updateTask(task.id, {
         status: "stopped",
         status_line: finishedStopLine(current.status),
@@ -1901,11 +2857,11 @@ export class PersonalAgent {
     if (!card.client_request_id) this.store.updateCard(card.id, { client_request_id: requestId });
     this.sending.add(card.id);
     try {
-      await this.step(() => this.kernel.sendReply({
+      await this.io(`send:${card.id}`, () => this.kernel.sendReply({
         threadId,
         text,
         clientRequestId: requestId,
-      }));
+      }), "interactive");
       const current = this.store.card(card.id);
       if (current && (current.status === "submitting" || current.status === "checking")) {
         this.store.updateCard(card.id, { status: "done" });
@@ -1944,8 +2900,8 @@ export class PersonalAgent {
       this.store.transaction(() => {
         for (const item of missing) {
           if (this.store.bubbleByClient(item.clientId)) continue;
-          this.store.insertBubble(this.userBubble(item.text, item.clientId, this.nextUserSeq()));
-          this.followUp = true;
+          this.insertUserTurn(this.userBubble(item.text, item.clientId, this.nextUserSeq()));
+          this.markFollowUp();
         }
       });
     }
@@ -1981,7 +2937,7 @@ export class PersonalAgent {
 
   private onStoppedTask(card: CardRecord): boolean {
     const taskId = this.readQuestion(card).task_id
-      ?? (card.run_id ? this.store.runs().find((run) => run.run_id === card.run_id)?.task_id : null);
+      ?? (card.run_id ? this.store.run(card.run_id)?.task_id : null);
     if (!taskId) return false;
     const task = this.store.task(taskId);
     return task?.status === "stopping" || task?.status === "stopped";
@@ -2049,13 +3005,13 @@ export class PersonalAgent {
 
   /** A text-protocol answer starts the next turn on the chain that asked. */
   private async continueProtocolAnswers(): Promise<void> {
-    if (this.executors.length === 0) this.executors = await this.step(() => this.kernel.listExecutors());
+    if (this.executors.length === 0) this.executors = await this.io("listExecutors", () => this.kernel.listExecutors());
     for (const card of this.store.cards()) {
       if (card.type !== "question" || card.status !== "continuing") continue;
       const payload = this.readQuestion(card);
       if (payload.source !== "protocol" || !payload.answer) continue;
       const origin = card.run_id
-        ? this.store.runs().find((run) => run.run_id === card.run_id)
+        ? this.store.run(card.run_id)
         : undefined;
       const chainId = payload.chain_id ?? origin?.chain_id ?? null;
       const taskId = payload.task_id ?? origin?.task_id ?? null;
@@ -2078,7 +3034,7 @@ export class PersonalAgent {
       if (!card.client_request_id) this.store.updateCard(card.id, { client_request_id: requestId });
       const request = this.protocolStart(card.id, chainId, executorId, requestId, payload);
       try {
-        const started = await this.step(() => this.kernel.startRun(request));
+        const started = await this.io(`start-protocol:${request.clientRequestId}`, () => this.kernel.startRun(request), "interactive", request.executorId);
         const taskNow = taskId ? this.store.task(taskId) : null;
         if (taskId && taskNow && (taskNow.status === "stopped" || taskNow.status === "stopping")) {
           await this.keepStopped(taskId, started);
@@ -2153,11 +3109,12 @@ export class PersonalAgent {
       options?: string[];
     };
     return {
-      source: parsed.source === "protocol" ? "protocol" : "run",
+      source: parsed.source === "protocol" || parsed.source === "daily" ? parsed.source : "run",
       task_id: parsed.task_id ?? null,
       chain_id: parsed.chain_id ?? null,
       notice: parsed.notice ?? null,
       items: questionItems(parsed),
+      ...(parsed.choice_id ? { choice_id: parsed.choice_id } : {}),
       ...(parsed.answer ? { answer: parsed.answer } : {}),
     };
   }
@@ -2176,8 +3133,9 @@ export class PersonalAgent {
   }
 
   private userBubble(body: string, clientId: string, seq: number | null): BubbleRecord {
+    const id = `b-${this.createId()}`;
     return {
-      id: `b-${this.createId()}`,
+      id,
       role: "user",
       kind: "text",
       body,
@@ -2185,12 +3143,45 @@ export class PersonalAgent {
       task_id: null,
       turn_state: "pending",
       note: null,
-      client_request_id: null,
+      client_request_id: startRequestId(id, clientId),
       steer_run_id: null,
       start_request: null,
+      target_executor_id: this.queuedRoute().executorId,
+      target_chain_id: this.queuedRoute().chainId,
       seq,
       created_at: this.stamp(),
     };
+  }
+
+  private acceptLocalCommand(bubbleId: string): void {
+    this.committer.acceptLocal(bubbleId);
+  }
+
+  private insertUserTurn(bubble: BubbleRecord, operation: CommandRecord["operation"] = "start"): void {
+    this.store.insertBubble(bubble);
+    if (this.store.commandByBubble(bubble.id) || (bubble.client_request_id && this.store.commandByRequest(bubble.client_request_id))) {
+      return;
+    }
+    this.store.insertCommand({
+      command_id: `cmd-${bubble.id}`,
+      client_request_id: bubble.client_request_id ?? startRequestId(bubble.id, bubble.client_id),
+      source_message_id: bubble.id,
+      executor_id: bubble.target_executor_id ?? null,
+      chain_id: bubble.target_chain_id ?? null,
+      operation: bubble.client_id?.startsWith("continue-")
+        ? "continue"
+        : dailyRequest(bubble.body)
+          ? "daily"
+          : operation,
+      state: "queued",
+      payload: bubble.start_request,
+      waiting_reason: bubble.waiting_reason ?? null,
+      attempt_count: 0,
+      next_check_at: null,
+      run_id: null,
+      seq: bubble.seq,
+      created_at: bubble.created_at,
+    });
   }
 
   private system(
@@ -2215,6 +3206,8 @@ export class PersonalAgent {
       client_request_id: null,
       steer_run_id: null,
       start_request: null,
+      target_executor_id: null,
+      target_chain_id: null,
       seq: null,
       created_at: this.stamp(),
     };
@@ -2228,19 +3221,149 @@ export class PersonalAgent {
   }
 
   private kick(): void {
-    if (this.scheduled) return;
-    this.scheduled = this.enqueue(async () => {
-      try {
-        do {
-          this.followUp = false;
-          await this.refreshOpenRuns();
-        } while (this.followUp);
-      } finally {
-        this.scheduled = null;
-        if (this.followUp) this.kick();
-      }
-    }).catch((error: unknown) => {
-      console.error("agent poll failed", error);
+    if (this.closed) return;
+    this.dispatchLoop.kick();
+    this.observeLoop.kick();
+    this.reconcileLoop.kick();
+    this.deliveryLoop.kick();
+    this.dispatching = this.dispatchLoop.current;
+    this.observing = this.observeLoop.current;
+    this.reconciling = this.reconcileLoop.current;
+    this.delivering = this.deliveryLoop.current;
+    this.scheduled = this.observeLoop.current;
+  }
+
+  private async waitLoop(loop: IndependentLoop, drain = true): Promise<void> {
+    if (!drain) {
+      const current = loop.current;
+      if (current) await current;
+      return;
+    }
+    while (loop.current) await loop.current;
+  }
+
+  private pendingReceiptIds(): Set<string> {
+    return new Set(
+      this.store.attempts()
+        .filter((attempt) => attempt.state === "submitting" || attempt.state === "reconciling")
+        .map((attempt) => attempt.attempt_id),
+    );
+  }
+
+  private knownAttemptIds(): Set<string> {
+    return new Set(this.store.attempts().map((attempt) => attempt.attempt_id));
+  }
+
+  /** Attempts reopened during observe belong to this poll. Attempts created by this poll's dispatch do not. */
+  private includeRecoveredReceipts(): void {
+    for (const attemptId of this.pendingReceiptIds()) {
+      if (this.knownAttempts.has(attemptId)) this.receiptHorizon.add(attemptId);
+    }
+  }
+
+  private async runDispatchLoop(): Promise<void> {
+    if (this.closed) return;
+    await this.enqueue(async () => {
+      if (this.closed) return;
+      this.executors = await this.io("listExecutors", () => this.kernel.listExecutors());
+      this.ensureExecutor();
+      await this.pump();
+    });
+  }
+
+  private async runObserveLoop(): Promise<void> {
+    if (this.closed) return;
+    await this.enqueue(async () => {
+      if (this.closed) return;
+      do {
+        this.followUp = false;
+        await this.refreshOpenRuns();
+      } while (this.followUp && !this.closed);
+    });
+    await this.waitForObserves();
+    if (this.closed) return;
+    await this.enqueue(async () => {
+      if (this.closed) return;
+      await this.syncMovedItems();
+    });
+    await this.waitForItemReads();
+    if (this.closed) return;
+    await this.enqueue(async () => {
+      if (this.closed) return;
+      await this.projectSourceActivities();
+      await this.continueProtocolAnswers();
+    });
+    if (!this.closed) this.dispatchLoop.kick();
+  }
+
+  private async runReconcileLoop(): Promise<void> {
+    if (this.closed) return;
+    await this.receipts.reconcileDue(this.receiptHorizon);
+    if (!this.closed) this.dispatchLoop.kick();
+  }
+
+  private async runDeliveryLoop(): Promise<void> {
+    if (this.closed) return;
+    await this.enqueue(async () => {
+      if (this.closed) return;
+      await this.syncScheduleDeliveries();
+    });
+  }
+
+  private markFollowUp(): void {
+    this.followUp = true;
+    this.followSeq += 1;
+    const waiters = this.followWaiters.splice(0, this.followWaiters.length);
+    for (const waiter of waiters) waiter();
+  }
+
+  private waitForFollowUp(): Promise<void> {
+    if (this.followSeq !== this.waitedFollow) {
+      this.waitedFollow = this.followSeq;
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => this.followWaiters.push(() => {
+      this.waitedFollow = this.followSeq;
+      resolve();
+    }));
+  }
+
+  private recoverIdleClaims(): void {
+    this.store.recoverClaimedCommands((command) => {
+      const attempt = this.store.unresolvedAttempt(command.command_id);
+      return !attempt || !this.attemptInFlight(attempt.attempt_id);
+    });
+    this.store.recoverClaimedAttempts((attempt) => !this.attemptInFlight(attempt.attempt_id));
+  }
+
+  private attemptInFlight(attemptId: string): boolean {
+    return this.runtime.busy(`start:${attemptId}`)
+      || this.runtime.busy(`steer:${attemptId}`)
+      || this.runtime.busy(`daily:${attemptId}`)
+      || this.runtime.busy(`daily-try:${attemptId}`)
+      || this.runtime.busy(`getInput:${attemptId}`);
+  }
+
+  private io<T>(
+    key: string,
+    work: () => Promise<T>,
+    lane: RuntimeLane = "read",
+    executorId?: string,
+  ): Promise<T> {
+    const observe = lane === "read" && key !== "listExecutors";
+    if (observe) this.observeBlocked += 1;
+    return this.step(() => this.runtime.invoke(key, () => work(), lane, executorId)).finally(() => {
+      if (observe) this.observeBlocked -= 1;
+    });
+  }
+
+  private commitWork(work: () => void | Promise<void>): Promise<void> {
+    const owner = this.gateContext.getStore();
+    if (owner && owner === this.currentGate) {
+      return Promise.resolve().then(work);
+    }
+    return this.enqueue(async () => {
+      await work();
     });
   }
 
@@ -2249,30 +3372,45 @@ export class PersonalAgent {
     let release!: () => void;
     this.gate = new Promise((resolve) => { release = resolve; });
     await previous;
+    const owner = ++this.gateSeq;
+    this.currentGate = owner;
+    this.liveGates.add(owner);
     this.releaseCurrent = release;
     try {
-      return await work();
+      return await this.gateContext.run(owner, work);
     } finally {
       const unlock = this.releaseCurrent ?? release;
       this.releaseCurrent = null;
+      this.liveGates.delete(owner);
+      if (this.currentGate === owner) this.currentGate = 0;
       unlock();
     }
   }
 
   /** Let a stored message land while the executor call is still running. */
   private async step<T>(work: () => Promise<T>): Promise<T> {
-    const unlock = this.releaseCurrent;
-    if (!unlock) return work();
-    this.releaseCurrent = null;
-    unlock();
+    const owner = this.gateContext.getStore() ?? 0;
+    if (!owner || !this.liveGates.has(owner)) return work();
+    if (this.releaseCurrent && this.currentGate === owner) {
+      const unlock = this.releaseCurrent;
+      this.releaseCurrent = null;
+      this.stepOwner = owner;
+      unlock();
+    }
+    this.stepHolds += 1;
     try {
       return await work();
     } finally {
-      const previous = this.gate;
-      let release!: () => void;
-      this.gate = new Promise((resolve) => { release = resolve; });
-      await previous;
-      this.releaseCurrent = release;
+      this.stepHolds -= 1;
+      if (this.stepHolds === 0 && this.liveGates.has(owner) && this.stepOwner === owner && !this.releaseCurrent) {
+        const previous = this.gate;
+        let release!: () => void;
+        this.gate = new Promise((resolve) => { release = resolve; });
+        await previous;
+        this.currentGate = owner;
+        this.releaseCurrent = release;
+        this.stepOwner = 0;
+      }
     }
   }
 }
@@ -2303,16 +3441,6 @@ function sourceCursorKey(threadId: string): string {
   return `source_cursor:${threadId}`;
 }
 
-function chainDay(now: Date): string {
-  const shifted = new Date(now.getTime() - 4 * 60 * 60 * 1000);
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(shifted);
-}
-
 function starterSuggestions(threads: Array<{ title: string }>): string[] {
   const title = threads.map((item) => cleanTitle(item.title)).find((item) => item);
   return [
@@ -2326,6 +3454,14 @@ function cleanTitle(value: string): string {
   const text = value.replace(/[「」\r\n]/g, " ").replace(/\s+/g, " ").trim();
   if (!text) return "";
   return text.length > 40 ? `${text.slice(0, 40)}…` : text;
+}
+
+interface PulledItems {
+  caughtUp: boolean;
+  token: string;
+  boundRequest: string | null;
+  progress: { taskId: string; line: string } | null;
+  patch: Partial<Pick<RunRecord, "activity_seen" | "activity_state" | "summary" | "source_thread_id" | "output_state" | "more_messages" | "last_item_at" | "items_cursor">> | null;
 }
 
 /** Newer kernel item time on this page, or undefined when nothing moved forward. */
@@ -2357,11 +3493,40 @@ function progressLine(items: RunItemView[]): string | undefined {
   return undefined;
 }
 
+function sameReportAddress(
+  left: { app_id: string; session_id: string; request_id?: string } | undefined,
+  right: { app_id: string; session_id: string; request_id?: string } | undefined,
+): boolean {
+  return sameReportTarget(left, right);
+}
+
+function dailyFailureFallback(attempt: { payload: string | null }): string {
+  try {
+    const payload = attempt.payload ? JSON.parse(attempt.payload) as { kind?: string } : {};
+    return payload.kind === "retarget" ? "这次没有改投。" : "这次没有保存。";
+  } catch {
+    return "这次没有保存。";
+  }
+}
+
 function remoteStopLine(value: string | undefined): string {
   if (value === "requested") return "已请求停止";
   if (value === "unsupported") return "本地已停止，远端可能还在收尾";
   if (value === "not_running") return "没有在跑";
   return "已停止";
+}
+
+/** A verified end without an answer. The kind decides this, not the wording. */
+function closeReasonOf(snapshot: { status: string; summary?: string; result_kind?: string; result_reason?: string }): string | undefined {
+  const kind = snapshot.result_kind;
+  const reason = snapshot.result_reason?.trim() || snapshot.summary?.trim() || "";
+  if (kind === "quiet") return "";
+  if (kind === "empty") return "这一轮没有新的回答";
+  if (kind === "error") return reason || (snapshot.status === "cancelled" ? "cancelled" : "failed");
+  if (kind === "truncated") return "回答已截断";
+  if (!kind && snapshot.status === "failed" && reason) return reason;
+  if (!kind && snapshot.status === "cancelled" && reason) return reason;
+  return undefined;
 }
 
 function finishedStopLine(status: string): string {

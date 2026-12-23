@@ -21,13 +21,17 @@ export class DeliverySync {
 
   /** Record one fact. Display waits until the feed is caught up. */
   ingest(delivery: ScheduleDelivery): void {
+    this.store.transaction(() => this.ingestOne(delivery));
+  }
+
+  private ingestOne(delivery: ScheduleDelivery): void {
     const key = delivery.key.trim();
     const scheduleId = delivery.schedule_id.trim();
     const runId = delivery.run_id.trim();
     const destinationId = delivery.destination_id.trim();
     if (!key || !scheduleId || !runId || !destinationId) return;
     const body = delivery.body?.trim() ?? "";
-    const disposition = delivery.disposition === "notify" && !body ? "quiet" : delivery.disposition;
+    const disposition = delivery.disposition === "notify" && !body && delivery.result_kind !== "truncated" ? "quiet" : delivery.disposition;
     if (delivery.scope === "occurrence" && (disposition === "quiet" || disposition === "cancelled")) {
       const hold = holdKey(delivery);
       if (hold) this.store.setMeta(hold, disposition);
@@ -52,7 +56,7 @@ export class DeliverySync {
         this.store.updateDelivery(key, { disposition, shown: 0, ...(identity ? { message_id: identity } : {}) });
         return;
       }
-      if (disposition !== "notify") return;
+      if (disposition !== "notify" && disposition !== "failed") return;
       if (revision < (existing.revision ?? 0)) {
         if (identity) this.store.updateDelivery(key, { message_id: identity });
         return;
@@ -70,28 +74,29 @@ export class DeliverySync {
         disposition,
         revision,
         shown: 0,
+        result_kind: delivery.result_kind ?? null,
         ...(identity ? { message_id: identity } : {}),
       });
       return;
     }
-    this.store.transaction(() => {
-      if (this.store.delivery(key)) return;
-      this.store.insertDelivery({
-        key,
-        schedule_id: scheduleId,
-        run_id: runId,
-        destination_id: destinationId,
-        app_id: delivery.app_id?.trim() || null,
-        request_id: delivery.request_id?.trim() || null,
-        message_id: delivery.message_id?.trim() || null,
-        occurrence_id: delivery.occurrence_id?.trim() || null,
-        scope: delivery.scope ?? null,
-        revision,
-        body: body || null,
-        disposition,
-        shown: 0,
-        created_at: this.stamp(),
-      });
+    if (this.store.delivery(key)) return;
+    this.store.insertDelivery({
+      key,
+      schedule_id: scheduleId,
+      run_id: runId,
+      destination_id: destinationId,
+      app_id: delivery.app_id?.trim() || null,
+      request_id: delivery.request_id?.trim() || null,
+      message_id: delivery.message_id?.trim() || null,
+      occurrence_id: delivery.occurrence_id?.trim() || null,
+      scope: delivery.scope ?? null,
+      revision,
+      body: body || null,
+      disposition,
+      result_kind: delivery.result_kind ?? null,
+      feed_seq: this.feedSeq(delivery.seq),
+      shown: 0,
+      created_at: this.stamp(),
     });
   }
 
@@ -101,7 +106,12 @@ export class DeliverySync {
    */
   project(): void {
     for (const row of this.store.deliveries()) {
-      if (row.shown || row.disposition !== "notify") continue;
+      if (row.shown) continue;
+      if (row.disposition === "failed") {
+        this.projectFailure(row);
+        continue;
+      }
+      if (row.disposition !== "notify") continue;
       const body = row.body?.trim() ?? "";
       if (!body) continue;
       // Unattended flows use REPLY as a standalone header. Routing and
@@ -113,7 +123,9 @@ export class DeliverySync {
       const target = this.resolve(row.destination_id, row.schedule_id);
       if (!target.known) continue;
       const title = this.store.meta(dailyTitleKey(row.schedule_id))?.trim() || "";
-      const text = cited(visible, title || verifiedRequest(row.request_id, target.bubble));
+      const text = row.result_kind === "truncated"
+        ? cited(`${visible}\n回答已截断`, title || verifiedRequest(row.request_id, target.bubble))
+        : cited(visible, title || verifiedRequest(row.request_id, target.bubble));
       this.store.transaction(() => {
         const current = this.store.delivery(row.key);
         if (!current || current.shown || current.disposition !== "notify" || this.held(current)) return;
@@ -128,6 +140,61 @@ export class DeliverySync {
    * make an unknown destination deliverable. It is used as the citation only
    * when that message belongs to the destination that was just confirmed.
    */
+  private projectFailure(row: { key: string; schedule_id: string; destination_id: string; body: string | null; app_id?: string | null }): void {
+    if (row.app_id && row.app_id !== "regenic.agent") return;
+    const target = this.resolve(row.destination_id, row.schedule_id);
+    if (!target.known) return;
+    const title = this.store.meta(dailyTitleKey(row.schedule_id))?.trim() || "定时任务";
+    const reason = row.body?.trim() || "failed";
+    const earlier = this.failureStreak(row) > 0;
+    const body = earlier
+      ? `${title} 连续失败：${reason}。不会重新执行。`
+      : `${title} 失败：${reason}。已记在任务里，不会重新执行。`;
+    this.store.transaction(() => {
+      const current = this.store.delivery(row.key);
+      if (!current || current.shown || current.disposition !== "failed") return;
+      this.store.updateDelivery(row.key, { shown: 1 });
+      if (earlier) this.show(body, `b-del-${row.key}`);
+      else if (target.bubble) this.store.updateBubble(target.bubble.id, { note: body });
+    });
+  }
+
+  /** Failures since the last success on this schedule and destination, counted by run. */
+  private failureStreak(row: { key: string; schedule_id: string; destination_id: string }): number {
+    let streak = 0;
+    const seen = new Set<string>();
+    for (const item of this.store.deliveries()) {
+      if (item.schedule_id !== row.schedule_id || item.destination_id !== row.destination_id) continue;
+      if (item.key === row.key) break;
+      if (item.disposition === "notify" || item.disposition === "quiet") {
+        streak = 0;
+        seen.clear();
+        continue;
+      }
+      if (item.disposition !== "failed" || seen.has(item.run_id)) continue;
+      seen.add(item.run_id);
+      streak += 1;
+    }
+    return streak;
+  }
+
+  private feedSeq(seq: number | undefined): number {
+    if (seq != null && Number.isInteger(seq) && seq > 0) {
+      const meta = Number(this.store.meta("delivery_feed_seq") ?? "0");
+      if (seq > meta) this.store.setMeta("delivery_feed_seq", String(seq));
+      return seq;
+    }
+    return this.nextFeedSeq();
+  }
+
+  private nextFeedSeq(): number {
+    const saved = this.store.deliveries().reduce((max, row) => Math.max(max, row.feed_seq ?? 0), 0);
+    const meta = Number(this.store.meta("delivery_feed_seq") ?? "0");
+    const next = Math.max(saved, Number.isFinite(meta) ? meta : 0) + 1;
+    this.store.setMeta("delivery_feed_seq", String(next));
+    return next;
+  }
+
   private held(row: { app_id?: string | null; destination_id: string; schedule_id: string; occurrence_id?: string | null }): boolean {
     const key = holdKey(row);
     if (!key) return false;

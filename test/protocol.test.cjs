@@ -111,6 +111,7 @@ describe("agent text protocol", () => {
 
   it("builds recent conversation as context and leaves the current message out", () => {
     const bubbles = [
+      { id: "u0", role: "user", kind: "text", turn_state: "cancelled", body: "已取消的正文" },
       { id: "u1", role: "user", kind: "text", turn_state: "done", body: "上下文标记" },
       { id: "a1", role: "agent", kind: "text", turn_state: "done", body: "先前回答" },
       { id: "card", role: "agent", kind: "card", turn_state: "done", body: "不要带上卡片" },
@@ -122,6 +123,7 @@ describe("agent text protocol", () => {
       { role: "user", text: "上下文标记" },
       { role: "assistant", text: "先前回答" },
     ]);
+    assert.equal(JSON.stringify(context).includes("已取消的正文"), false);
     assert.equal(recentConversationContext(bubbles, "missing"), undefined);
   });
 });

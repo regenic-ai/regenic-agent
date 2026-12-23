@@ -103,9 +103,9 @@ describe("schedule delivery identity", () => {
     sync.project();
     sync.project();
     assert.deepEqual(shown, [
-      "旧内核\n\n关于「每天调研」",
       "可见回答\n\n关于「每天调研」",
       "同会话的另一份",
+      "旧内核\n\n关于「每天调研」",
     ]);
     assert.equal(store.delivery("other-app").shown, 0);
     assert.equal(store.delivery("unknown").shown, 0);

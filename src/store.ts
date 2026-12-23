@@ -1,6 +1,41 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { dailyRequest } from "./daily";
+import {
+  commandStateFromAttempt,
+  isUnresolvedAttempt,
+  successorRequestId,
+  type AttemptRecord,
+  type AttemptState,
+} from "./command-attempt";
+
+export type CommandState =
+  | "queued"
+  | "submitting"
+  | "accepted"
+  | "rejected"
+  | "reconciling"
+  | "cancelled";
+
+export type CommandOperation = "start" | "continue" | "steer" | "daily" | "daily-try";
+
+export interface CommandRecord {
+  command_id: string;
+  client_request_id: string;
+  source_message_id: string;
+  executor_id: string | null;
+  chain_id: string | null;
+  operation: CommandOperation;
+  state: CommandState;
+  payload: string | null;
+  waiting_reason: string | null;
+  attempt_count: number;
+  next_check_at: string | null;
+  run_id: string | null;
+  seq: number | null;
+  created_at: string;
+}
 
 export interface BubbleRecord {
   id: string;
@@ -9,12 +44,18 @@ export interface BubbleRecord {
   body: string;
   client_id: string | null;
   task_id: string | null;
-  turn_state: "pending" | "running" | "held" | "done";
+  turn_state: "pending" | "running" | "reconciling" | "held" | "done" | "cancelled";
   note: string | null;
+  /** Why a queued message is waiting. UI uses this instead of the note text. */
+  waiting_reason?: "executor_offline" | "next_turn" | "reconciling" | "sequence" | "apply_wait" | "checking" | null;
   client_request_id: string | null;
   steer_run_id: string | null;
   /** Exact front-turn start saved before the first send. */
   start_request: string | null;
+  /** Executor chosen when the message entered the queue. */
+  target_executor_id?: string | null;
+  /** Chain chosen when the message entered the queue. */
+  target_chain_id?: string | null;
   /** Send order assigned by the page. Null when the caller did not choose one. */
   seq: number | null;
   created_at: string;
@@ -38,6 +79,8 @@ export interface RunRecord {
   /** Latest structured transcript face: working, awaiting_user, or ended. */
   activity_state: string | null;
   summary: string | null;
+  /** Structured outcome from the kernel. Null when the kernel did not report one. */
+  result_kind?: "message" | "quiet" | "empty" | "error" | "truncated" | null;
   /** Session the kernel attached to this run. Null when the run has no openable source. */
   source_thread_id: string | null;
   /**
@@ -57,6 +100,8 @@ export interface TaskRecord {
   title: string;
   chain_id: string;
   origin_bubble_id: string | null;
+  /** Parent command that created this task. */
+  parent_command_id?: string | null;
   status: string;
   status_line: string | null;
   run_id: string | null;
@@ -77,7 +122,10 @@ export interface DeliveryRecord {
   occurrence_id?: string | null;
   scope?: "occurrence" | "message" | null;
   body: string | null;
-  disposition: "notify" | "quiet" | "cancelled";
+  disposition: "notify" | "quiet" | "cancelled" | "failed";
+  result_kind?: "message" | "quiet" | "empty" | "error" | "truncated" | null;
+  /** Feed order. Null on a row saved before the order was recorded. */
+  feed_seq?: number | null;
   shown: number;
   created_at: string;
 }
@@ -95,6 +143,7 @@ export interface CardRecord {
 
 export class AgentStore {
   private readonly db: DatabaseSync;
+  private transactionDepth = 0;
 
   constructor(path: string) {
     mkdirSync(dirname(path), { recursive: true });
@@ -116,11 +165,65 @@ export class AgentStore {
         client_request_id TEXT,
         steer_run_id TEXT,
         start_request TEXT,
+        target_executor_id TEXT,
+        target_chain_id TEXT,
+        waiting_reason TEXT,
         seq INTEGER,
         created_at TEXT NOT NULL
       );
       CREATE UNIQUE INDEX IF NOT EXISTS bubbles_client
         ON bubbles (client_id) WHERE client_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS bubbles_pending
+        ON bubbles (role, turn_state);
+      CREATE TABLE IF NOT EXISTS commands (
+        command_id TEXT PRIMARY KEY,
+        client_request_id TEXT NOT NULL,
+        source_message_id TEXT NOT NULL,
+        executor_id TEXT,
+        chain_id TEXT,
+        operation TEXT NOT NULL,
+        state TEXT NOT NULL,
+        payload TEXT,
+        waiting_reason TEXT,
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        next_check_at TEXT,
+        run_id TEXT,
+        seq INTEGER,
+        created_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS commands_request
+        ON commands (client_request_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS commands_source
+        ON commands (source_message_id);
+      CREATE INDEX IF NOT EXISTS commands_ready
+        ON commands (state, executor_id, chain_id, seq);
+      CREATE TABLE IF NOT EXISTS attempts (
+        attempt_id TEXT PRIMARY KEY,
+        command_id TEXT NOT NULL,
+        predecessor_attempt_id TEXT,
+        operation TEXT NOT NULL,
+        executor_id TEXT,
+        chain_id TEXT,
+        target_run_id TEXT,
+        returned_run_id TEXT,
+        client_request_id TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        state TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1,
+        check_count INTEGER NOT NULL DEFAULT 0,
+        next_check_at TEXT,
+        waiting_reason TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS attempts_request
+        ON attempts (client_request_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS attempts_unresolved
+        ON attempts (command_id)
+        WHERE state IN ('submitting', 'reconciling');
+      CREATE INDEX IF NOT EXISTS attempts_due
+        ON attempts (state, next_check_at);
+      CREATE INDEX IF NOT EXISTS commands_state
+        ON commands (state, operation);
       CREATE TABLE IF NOT EXISTS runs (
         run_id TEXT PRIMARY KEY,
         chain_id TEXT NOT NULL,
@@ -141,11 +244,16 @@ export class AgentStore {
         last_item_at TEXT,
         items_cursor INTEGER NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS runs_observe
+        ON runs (applied, status);
+      CREATE INDEX IF NOT EXISTS runs_front
+        ON runs (role, status, chain_id);
       CREATE TABLE IF NOT EXISTS tasks (
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL,
         chain_id TEXT NOT NULL,
         origin_bubble_id TEXT,
+        parent_command_id TEXT,
         status TEXT NOT NULL,
         status_line TEXT,
         run_id TEXT,
@@ -198,19 +306,121 @@ export class AgentStore {
     this.ensureColumn("runs", "activity_state", "ALTER TABLE runs ADD COLUMN activity_state TEXT");
     this.ensureColumn("runs", "more_messages", "ALTER TABLE runs ADD COLUMN more_messages TEXT");
     this.ensureColumn("runs", "last_item_at", "ALTER TABLE runs ADD COLUMN last_item_at TEXT");
+    this.ensureColumn("runs", "result_kind", "ALTER TABLE runs ADD COLUMN result_kind TEXT");
     this.ensureColumn("tasks", "start_request", "ALTER TABLE tasks ADD COLUMN start_request TEXT");
+    this.ensureColumn("tasks", "parent_command_id", "ALTER TABLE tasks ADD COLUMN parent_command_id TEXT");
     this.ensureColumn("bubbles", "start_request", "ALTER TABLE bubbles ADD COLUMN start_request TEXT");
+    this.ensureColumn("bubbles", "target_executor_id", "ALTER TABLE bubbles ADD COLUMN target_executor_id TEXT");
+    this.ensureColumn("bubbles", "target_chain_id", "ALTER TABLE bubbles ADD COLUMN target_chain_id TEXT");
     this.ensureColumn("bubbles", "seq", "ALTER TABLE bubbles ADD COLUMN seq INTEGER");
+    this.ensureColumn("bubbles", "waiting_reason", "ALTER TABLE bubbles ADD COLUMN waiting_reason TEXT");
+    this.db.prepare(`UPDATE bubbles SET turn_state = 'cancelled' WHERE turn_state = 'done' AND note = '已取消'`).run();
+    this.db.prepare(`UPDATE bubbles SET waiting_reason = 'executor_offline' WHERE turn_state = 'pending' AND note = '原来的执行器暂时不在，这条会等它回来' AND waiting_reason IS NULL`).run();
     this.ensureColumn("deliveries", "app_id", "ALTER TABLE deliveries ADD COLUMN app_id TEXT");
     this.ensureColumn("deliveries", "request_id", "ALTER TABLE deliveries ADD COLUMN request_id TEXT");
     this.ensureColumn("deliveries", "message_id", "ALTER TABLE deliveries ADD COLUMN message_id TEXT");
     this.ensureColumn("deliveries", "revision", "ALTER TABLE deliveries ADD COLUMN revision INTEGER");
     this.ensureColumn("deliveries", "occurrence_id", "ALTER TABLE deliveries ADD COLUMN occurrence_id TEXT");
     this.ensureColumn("deliveries", "scope", "ALTER TABLE deliveries ADD COLUMN scope TEXT");
+    this.ensureColumn("deliveries", "result_kind", "ALTER TABLE deliveries ADD COLUMN result_kind TEXT");
+    this.ensureColumn("deliveries", "feed_seq", "ALTER TABLE deliveries ADD COLUMN feed_seq INTEGER");
+    this.backfillDeliveryOrder();
+    this.backfillCommands();
+    this.backfillAttempts();
+    this.migrateDailyTryIdentity();
+    this.recoverClaimedCommands();
+    this.recoverClaimedAttempts();
+  }
+
+  /** Repair try-run records claimed as daily by the previous writer. Repeatable. */
+  migrateDailyTryIdentity(): void {
+    this.transaction(() => {
+      for (const command of this.commands()) {
+        const trySource = command.source_message_id.startsWith("try:");
+        const originFromSource = trySource ? command.source_message_id.slice("try:".length) : "";
+        let payload: { kind?: string; flowId?: string; commandId?: string; bubbleId?: string; origin_bubble_id?: string } | null = null;
+        if (command.payload) {
+          try {
+            payload = JSON.parse(command.payload) as { kind?: string; flowId?: string; commandId?: string; bubbleId?: string; origin_bubble_id?: string };
+          } catch {
+            payload = null;
+          }
+        }
+        const originId = payload?.origin_bubble_id
+          || (payload?.bubbleId && !payload.bubbleId.startsWith("try:") ? payload.bubbleId : "")
+          || originFromSource;
+        const origin = originId ? this.bubble(originId) : null;
+        const tryPayload = payload?.kind === "try";
+        if (!trySource && !tryPayload && command.operation !== "daily-try") continue;
+        const complete = trySource
+          && tryPayload
+          && Boolean(payload?.flowId)
+          && Boolean(command.client_request_id)
+          && Boolean(origin);
+        if (complete) {
+          if (command.operation !== "daily-try") {
+            this.updateCommand(command.command_id, { operation: "daily-try", waiting_reason: command.waiting_reason === "verify" ? null : command.waiting_reason });
+          }
+          const repaired = {
+            ...payload,
+            bubbleId: originId,
+            origin_bubble_id: originId,
+          };
+          this.updateCommand(command.command_id, { payload: JSON.stringify(repaired) });
+          this.db.prepare(`UPDATE attempts SET operation = 'daily-try' WHERE command_id = ? AND operation != 'daily-try'`).run(command.command_id);
+          for (const attempt of this.attempts().filter((row) => row.command_id === command.command_id)) {
+            let attemptPayload: { kind?: string; bubbleId?: string; origin_bubble_id?: string } | null = null;
+            try {
+              attemptPayload = JSON.parse(attempt.payload) as { kind?: string; bubbleId?: string; origin_bubble_id?: string };
+            } catch {
+              attemptPayload = null;
+            }
+            if (!attemptPayload) continue;
+            if (attemptPayload.bubbleId === originId && attemptPayload.origin_bubble_id === originId) continue;
+            this.db.prepare(`UPDATE attempts SET payload = ? WHERE attempt_id = ?`).run(JSON.stringify({
+              ...attemptPayload,
+              bubbleId: originId,
+              origin_bubble_id: originId,
+            }), attempt.attempt_id);
+          }
+          if (command.state === "accepted" && origin && origin.turn_state !== "cancelled" && origin.turn_state !== "done") {
+            this.setTurn(originId, "done");
+          }
+          continue;
+        }
+        if (command.state === "accepted" || command.state === "cancelled" || command.state === "rejected") continue;
+        this.updateCommand(command.command_id, { waiting_reason: "verify" });
+      }
+    });
+  }
+
+  /** Rows saved before feed order existed keep their previous created_at, key order. */
+  private backfillDeliveryOrder(): void {
+    const missing = this.db.prepare(
+      `SELECT key FROM deliveries WHERE feed_seq IS NULL ORDER BY created_at, key`,
+    ).all() as Array<{ key: string }>;
+    if (missing.length === 0) return;
+    const current = this.db.prepare(`SELECT MAX(feed_seq) AS seq FROM deliveries`).get() as { seq: number | null };
+    let next = current.seq ?? 0;
+    const update = this.db.prepare(`UPDATE deliveries SET feed_seq = ? WHERE key = ?`);
+    for (const row of missing) {
+      next += 1;
+      update.run(next, row.key);
+    }
   }
 
   transaction(work: () => void): void {
+    if (this.transactionDepth > 0) {
+      this.transactionDepth += 1;
+      try {
+        work();
+      } finally {
+        this.transactionDepth -= 1;
+      }
+      return;
+    }
     this.db.exec("BEGIN");
+    this.transactionDepth = 1;
     try {
       work();
       this.db.exec("COMMIT");
@@ -221,6 +431,8 @@ export class AgentStore {
         // Keep the error raised by the work itself.
       }
       throw error;
+    } finally {
+      this.transactionDepth = 0;
     }
   }
 
@@ -231,6 +443,10 @@ export class AgentStore {
 
   close(): void {
     this.db.close();
+  }
+
+  metaWithPrefix(prefix: string): Array<{ key: string; value: string }> {
+    return this.db.prepare(`SELECT key, value FROM meta WHERE key LIKE ?`).all(prefix + "%") as Array<{ key: string; value: string }>;
   }
 
   meta(key: string): string | null {
@@ -261,11 +477,12 @@ export class AgentStore {
     this.db.prepare(`
       INSERT INTO bubbles (
         id, role, kind, body, client_id, task_id, turn_state, note, client_request_id, steer_run_id,
-        start_request, seq, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        start_request, target_executor_id, target_chain_id, waiting_reason, seq, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       row.id, row.role, row.kind, row.body, row.client_id, row.task_id,
       row.turn_state, row.note, row.client_request_id, row.steer_run_id, row.start_request,
+      row.target_executor_id ?? null, row.target_chain_id ?? null, row.waiting_reason ?? null,
       row.seq, row.created_at,
     );
   }
@@ -275,19 +492,22 @@ export class AgentStore {
   }
 
   setTurn(id: string, turn: BubbleRecord["turn_state"]): void {
-    const note = turn === "running" || turn === "done" ? null : undefined;
-    this.updateBubble(id, { turn_state: turn, ...(note === null ? { note } : {}) });
+    const clear = turn === "running" || turn === "done" || turn === "cancelled";
+    this.updateBubble(id, {
+      turn_state: turn,
+      ...(clear ? { note: null, waiting_reason: null } : {}),
+    });
   }
 
   updateBubble(
     id: string,
-    patch: Partial<Pick<BubbleRecord, "role" | "kind" | "body" | "task_id" | "turn_state" | "note" | "client_request_id" | "steer_run_id" | "start_request" | "created_at">>,
+    patch: Partial<Pick<BubbleRecord, "role" | "kind" | "body" | "task_id" | "turn_state" | "note" | "waiting_reason" | "client_request_id" | "steer_run_id" | "start_request" | "target_executor_id" | "target_chain_id" | "created_at">>,
   ): void {
     const current = this.one<BubbleRecord>(`SELECT * FROM bubbles WHERE id = ?`, id);
     if (!current) return;
     this.db.prepare(`
       UPDATE bubbles
-      SET role = ?, kind = ?, body = ?, task_id = ?, turn_state = ?, note = ?, client_request_id = ?, steer_run_id = ?, start_request = ?, created_at = ?
+      SET role = ?, kind = ?, body = ?, task_id = ?, turn_state = ?, note = ?, waiting_reason = ?, client_request_id = ?, steer_run_id = ?, start_request = ?, target_executor_id = ?, target_chain_id = ?, created_at = ?
       WHERE id = ?
     `).run(
       patch.role ?? current.role,
@@ -296,12 +516,19 @@ export class AgentStore {
       patch.task_id === undefined ? current.task_id : patch.task_id,
       patch.turn_state ?? current.turn_state,
       patch.note === undefined ? current.note : patch.note,
+      patch.waiting_reason === undefined ? current.waiting_reason ?? null : patch.waiting_reason,
       patch.client_request_id === undefined ? current.client_request_id : patch.client_request_id,
       patch.steer_run_id === undefined ? current.steer_run_id : patch.steer_run_id,
       patch.start_request === undefined ? current.start_request : patch.start_request,
+      patch.target_executor_id === undefined ? current.target_executor_id ?? null : patch.target_executor_id,
+      patch.target_chain_id === undefined ? current.target_chain_id ?? null : patch.target_chain_id,
       patch.created_at ?? current.created_at,
       id,
     );
+    if (patch.waiting_reason !== undefined) {
+      const command = this.commandByBubble(id);
+      if (command) this.updateCommand(command.command_id, { waiting_reason: patch.waiting_reason });
+    }
   }
 
   /** The next user message that may run. A later sequence waits until every earlier one is stored. */
@@ -309,16 +536,23 @@ export class AgentStore {
     return this.pendingPlan().next;
   }
 
+  /** Pending user messages whose earlier sequence is already stored. */
+  runnablePending(): BubbleRecord[] {
+    return this.pendingPlan().runnable;
+  }
+
   /** Messages whose earlier sequence has not arrived yet. */
   blockedPending(): BubbleRecord[] {
     return this.pendingPlan().waiting;
   }
 
-  private pendingPlan(): { next: BubbleRecord | null; waiting: BubbleRecord[] } {
-    const pending = this.bubbles().filter((row) => row.role === "user" && row.turn_state === "pending");
-    const seqs = this.bubbles()
-      .filter((row) => row.role === "user" && row.seq != null)
-      .map((row) => row.seq!);
+  private pendingPlan(): { next: BubbleRecord | null; waiting: BubbleRecord[]; runnable: BubbleRecord[] } {
+    const pending = this.db.prepare(
+      `SELECT * FROM bubbles WHERE role = 'user' AND turn_state = 'pending'`,
+    ).all() as unknown as BubbleRecord[];
+    const seqs = (this.db.prepare(
+      `SELECT seq FROM bubbles WHERE role = 'user' AND seq IS NOT NULL`,
+    ).all() as Array<{ seq: number }>).map((row) => row.seq);
     let missing: number | null = null;
     if (seqs.length > 0) {
       const have = new Set(seqs);
@@ -336,7 +570,7 @@ export class AgentStore {
     const waitingIds = new Set(waiting.map((row) => row.id));
     const runnable = pending.filter((row) => !waitingIds.has(row.id));
     runnable.sort((left, right) => comparePending(left, right));
-    return { next: runnable[0] ?? null, waiting };
+    return { next: runnable[0] ?? null, waiting, runnable };
   }
 
   insertRun(row: RunRecord): void {
@@ -354,26 +588,79 @@ export class AgentStore {
     return this.db.prepare(`SELECT * FROM runs`).all() as unknown as RunRecord[];
   }
 
+  /** Runs that still need a status snapshot or an unfinished apply. */
+  openRuns(): RunRecord[] {
+    return this.db.prepare(`
+      SELECT * FROM runs
+      WHERE applied = 0 OR status NOT IN ('completed', 'failed', 'cancelled')
+    `).all() as unknown as RunRecord[];
+  }
+
+  /** Front runs that can still accept a steer or hold the chain. */
+  openFrontRuns(): RunRecord[] {
+    return this.db.prepare(`
+      SELECT * FROM runs
+      WHERE role = 'front' AND status NOT IN ('completed', 'failed', 'cancelled')
+    `).all() as unknown as RunRecord[];
+  }
+
+  run(runId: string): RunRecord | null {
+    return this.one<RunRecord>(`SELECT * FROM runs WHERE run_id = ?`, runId);
+  }
+
+  runByBubble(bubbleId: string): RunRecord | null {
+    return this.one<RunRecord>(`SELECT * FROM runs WHERE bubble_id = ?`, bubbleId);
+  }
+
   updateRun(
     runId: string,
-    patch: Partial<Pick<RunRecord, "status" | "applied" | "apply_cursor" | "activity_seen" | "activity_state" | "summary" | "source_thread_id" | "output_state" | "more_messages" | "last_item_at" | "items_cursor">>,
+    patch: Partial<Pick<RunRecord, "status" | "applied" | "apply_cursor" | "activity_seen" | "activity_state" | "summary" | "result_kind" | "source_thread_id" | "output_state" | "more_messages" | "last_item_at" | "items_cursor">>,
   ): void {
     const current = this.one<RunRecord>(`SELECT * FROM runs WHERE run_id = ?`, runId);
     if (!current) return;
+    const next = {
+      status: patch.status ?? current.status,
+      applied: patch.applied ?? current.applied,
+      apply_cursor: patch.apply_cursor ?? current.apply_cursor,
+      activity_seen: patch.activity_seen ?? current.activity_seen,
+      activity_state: patch.activity_state === undefined ? current.activity_state : patch.activity_state,
+      summary: patch.summary === undefined ? current.summary : patch.summary,
+      result_kind: patch.result_kind === undefined ? current.result_kind ?? null : patch.result_kind,
+      source_thread_id: patch.source_thread_id === undefined ? current.source_thread_id : patch.source_thread_id,
+      output_state: patch.output_state === undefined ? current.output_state : patch.output_state,
+      more_messages: patch.more_messages === undefined ? current.more_messages : patch.more_messages,
+      last_item_at: patch.last_item_at === undefined ? current.last_item_at : patch.last_item_at,
+      items_cursor: patch.items_cursor ?? current.items_cursor,
+    };
+    if (
+      next.status === current.status
+      && next.applied === current.applied
+      && next.apply_cursor === current.apply_cursor
+      && next.activity_seen === current.activity_seen
+      && next.activity_state === current.activity_state
+      && next.summary === current.summary
+      && next.result_kind === (current.result_kind ?? null)
+      && next.source_thread_id === current.source_thread_id
+      && next.output_state === current.output_state
+      && next.more_messages === current.more_messages
+      && next.last_item_at === current.last_item_at
+      && next.items_cursor === current.items_cursor
+    ) return;
     this.db.prepare(`
-      UPDATE runs SET status = ?, applied = ?, apply_cursor = ?, activity_seen = ?, activity_state = ?, summary = ?, source_thread_id = ?, output_state = ?, more_messages = ?, last_item_at = ?, items_cursor = ? WHERE run_id = ?
+      UPDATE runs SET status = ?, applied = ?, apply_cursor = ?, activity_seen = ?, activity_state = ?, summary = ?, result_kind = ?, source_thread_id = ?, output_state = ?, more_messages = ?, last_item_at = ?, items_cursor = ? WHERE run_id = ?
     `).run(
-      patch.status ?? current.status,
-      patch.applied ?? current.applied,
-      patch.apply_cursor ?? current.apply_cursor,
-      patch.activity_seen ?? current.activity_seen,
-      patch.activity_state === undefined ? current.activity_state : patch.activity_state,
-      patch.summary === undefined ? current.summary : patch.summary,
-      patch.source_thread_id === undefined ? current.source_thread_id : patch.source_thread_id,
-      patch.output_state === undefined ? current.output_state : patch.output_state,
-      patch.more_messages === undefined ? current.more_messages : patch.more_messages,
-      patch.last_item_at === undefined ? current.last_item_at : patch.last_item_at,
-      patch.items_cursor ?? current.items_cursor,
+      next.status,
+      next.applied,
+      next.apply_cursor,
+      next.activity_seen,
+      next.activity_state,
+      next.summary,
+      next.result_kind,
+      next.source_thread_id,
+      next.output_state,
+      next.more_messages,
+      next.last_item_at,
+      next.items_cursor,
       runId,
     );
   }
@@ -381,10 +668,10 @@ export class AgentStore {
   insertTask(row: TaskRecord): void {
     this.db.prepare(`
       INSERT INTO tasks (
-        id, title, chain_id, origin_bubble_id, status, status_line, run_id, start_request
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        id, title, chain_id, origin_bubble_id, parent_command_id, status, status_line, run_id, start_request
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      row.id, row.title, row.chain_id, row.origin_bubble_id,
+      row.id, row.title, row.chain_id, row.origin_bubble_id, row.parent_command_id ?? null,
       row.status, row.status_line, row.run_id, row.start_request,
     );
   }
@@ -402,23 +689,24 @@ export class AgentStore {
   }
 
   deliveries(): DeliveryRecord[] {
-    return this.db.prepare(`SELECT * FROM deliveries ORDER BY created_at, key`).all() as unknown as DeliveryRecord[];
+    return this.db.prepare(`SELECT * FROM deliveries ORDER BY feed_seq IS NULL, feed_seq, created_at, key`).all() as unknown as DeliveryRecord[];
   }
 
   updateDelivery(
     key: string,
-    patch: Partial<Pick<DeliveryRecord, "body" | "disposition" | "shown" | "revision" | "message_id">>,
+    patch: Partial<Pick<DeliveryRecord, "body" | "disposition" | "shown" | "revision" | "message_id" | "result_kind">>,
   ): void {
     const current = this.delivery(key);
     if (!current) return;
     this.db.prepare(`
-      UPDATE deliveries SET body = ?, disposition = ?, shown = ?, revision = ?, message_id = ? WHERE key = ?
+      UPDATE deliveries SET body = ?, disposition = ?, shown = ?, revision = ?, message_id = ?, result_kind = ? WHERE key = ?
     `).run(
       patch.body === undefined ? current.body : patch.body,
       patch.disposition ?? current.disposition,
       patch.shown === undefined ? current.shown : patch.shown,
       patch.revision === undefined ? current.revision ?? null : patch.revision,
       patch.message_id === undefined ? current.message_id ?? null : patch.message_id,
+      patch.result_kind === undefined ? current.result_kind ?? null : patch.result_kind,
       key,
     );
   }
@@ -427,13 +715,13 @@ export class AgentStore {
     this.db.prepare(`
       INSERT INTO deliveries (
         key, schedule_id, run_id, destination_id, app_id, request_id, message_id, revision,
-        occurrence_id, scope, body, disposition, shown, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        occurrence_id, scope, body, disposition, result_kind, feed_seq, shown, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       row.key, row.schedule_id, row.run_id, row.destination_id,
       row.app_id ?? null, row.request_id ?? null, row.message_id ?? null, row.revision ?? null,
       row.occurrence_id ?? null, row.scope ?? null,
-      row.body, row.disposition, row.shown, row.created_at,
+      row.body, row.disposition, row.result_kind ?? null, row.feed_seq ?? null, row.shown, row.created_at,
     );
   }
 
@@ -469,6 +757,10 @@ export class AgentStore {
     return this.db.prepare(`SELECT * FROM cards ORDER BY id`).all() as unknown as CardRecord[];
   }
 
+  cardsForRun(runId: string): CardRecord[] {
+    return this.db.prepare(`SELECT * FROM cards WHERE run_id = ? ORDER BY id`).all(runId) as unknown as CardRecord[];
+  }
+
   card(id: string): CardRecord | null {
     return this.one<CardRecord>(`SELECT * FROM cards WHERE id = ?`, id);
   }
@@ -499,8 +791,481 @@ export class AgentStore {
     );
   }
 
-  private one<T>(sql: string, ...params: string[]): T | null {
+  command(commandId: string): CommandRecord | null {
+    return this.one<CommandRecord>(`SELECT * FROM commands WHERE command_id = ?`, commandId);
+  }
+
+  commandByBubble(bubbleId: string): CommandRecord | null {
+    return this.one<CommandRecord>(`SELECT * FROM commands WHERE source_message_id = ?`, bubbleId);
+  }
+
+  commandByRequest(clientRequestId: string): CommandRecord | null {
+    return this.one<CommandRecord>(`SELECT * FROM commands WHERE client_request_id = ?`, clientRequestId);
+  }
+
+  commands(): CommandRecord[] {
+    return this.db.prepare(`SELECT * FROM commands ORDER BY seq IS NULL, seq, created_at, command_id`).all() as unknown as CommandRecord[];
+  }
+
+  commandsInState(state: CommandState, operation?: CommandOperation): CommandRecord[] {
+    if (operation) {
+      return this.db.prepare(`
+        SELECT * FROM commands
+        WHERE state = ? AND operation = ?
+        ORDER BY seq IS NULL, seq, created_at, command_id
+      `).all(state, operation) as unknown as CommandRecord[];
+    }
+    return this.db.prepare(`
+      SELECT * FROM commands
+      WHERE state = ?
+      ORDER BY seq IS NULL, seq, created_at, command_id
+    `).all(state) as unknown as CommandRecord[];
+  }
+
+  insertCommand(row: CommandRecord): void {
+    this.db.prepare(`
+      INSERT INTO commands (
+        command_id, client_request_id, source_message_id, executor_id, chain_id, operation, state,
+        payload, waiting_reason, attempt_count, next_check_at, run_id, seq, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      row.command_id, row.client_request_id, row.source_message_id, row.executor_id, row.chain_id,
+      row.operation, row.state, row.payload, row.waiting_reason, row.attempt_count, row.next_check_at,
+      row.run_id, row.seq, row.created_at,
+    );
+  }
+
+  updateCommand(
+    commandId: string,
+    patch: Partial<Pick<CommandRecord, "executor_id" | "chain_id" | "operation" | "state" | "payload" | "waiting_reason" | "attempt_count" | "next_check_at" | "run_id">>,
+  ): void {
+    const current = this.command(commandId);
+    if (!current) return;
+    this.db.prepare(`
+      UPDATE commands
+      SET executor_id = ?, chain_id = ?, operation = ?, state = ?, payload = ?, waiting_reason = ?, attempt_count = ?, next_check_at = ?, run_id = ?
+      WHERE command_id = ?
+    `).run(
+      patch.executor_id === undefined ? current.executor_id : patch.executor_id,
+      patch.chain_id === undefined ? current.chain_id : patch.chain_id,
+      patch.operation ?? current.operation,
+      patch.state ?? current.state,
+      patch.payload === undefined ? current.payload : patch.payload,
+      patch.waiting_reason === undefined ? current.waiting_reason : patch.waiting_reason,
+      patch.attempt_count ?? current.attempt_count,
+      patch.next_check_at === undefined ? current.next_check_at : patch.next_check_at,
+      patch.run_id === undefined ? current.run_id : patch.run_id,
+      commandId,
+    );
+  }
+
+  attempts(): AttemptRecord[] {
+    return this.db.prepare(`SELECT * FROM attempts ORDER BY created_at, attempt_id`).all() as unknown as AttemptRecord[];
+  }
+
+  attempt(attemptId: string): AttemptRecord | null {
+    return this.one<AttemptRecord>(`SELECT * FROM attempts WHERE attempt_id = ?`, attemptId);
+  }
+
+  attemptsFor(commandId: string): AttemptRecord[] {
+    return this.db.prepare(
+      `SELECT * FROM attempts WHERE command_id = ? ORDER BY created_at, attempt_id`,
+    ).all(commandId) as unknown as AttemptRecord[];
+  }
+
+  latestAttempt(commandId: string): AttemptRecord | null {
+    return this.one<AttemptRecord>(
+      `SELECT * FROM attempts WHERE command_id = ? ORDER BY created_at DESC, attempt_id DESC LIMIT 1`,
+      commandId,
+    );
+  }
+
+  unresolvedAttempt(commandId: string): AttemptRecord | null {
+    return this.one<AttemptRecord>(
+      `SELECT * FROM attempts WHERE command_id = ? AND state IN ('submitting', 'reconciling') LIMIT 1`,
+      commandId,
+    );
+  }
+
+  dueAttempts(nowIso: string): AttemptRecord[] {
+    return this.db.prepare(`
+      SELECT * FROM attempts
+      WHERE state IN ('submitting', 'reconciling')
+        AND (next_check_at IS NULL OR next_check_at <= ?)
+      ORDER BY CASE WHEN next_check_at IS NULL THEN 0 ELSE 1 END, next_check_at, check_count, attempt_id
+    `).all(nowIso) as unknown as AttemptRecord[];
+  }
+
+  insertAttempt(row: AttemptRecord): void {
+    this.db.prepare(`
+      INSERT INTO attempts (
+        attempt_id, command_id, predecessor_attempt_id, operation, executor_id, chain_id,
+        target_run_id, returned_run_id, client_request_id, payload, state, version,
+        check_count, next_check_at, waiting_reason, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      row.attempt_id, row.command_id, row.predecessor_attempt_id, row.operation, row.executor_id, row.chain_id,
+      row.target_run_id, row.returned_run_id, row.client_request_id, row.payload, row.state, row.version,
+      row.check_count, row.next_check_at, row.waiting_reason, row.created_at,
+    );
+  }
+
+  /** Commit a receipt only when this attempt is still the unresolved version that was checked. */
+  commitAttempt(
+    attemptId: string,
+    version: number,
+    patch: Partial<Pick<AttemptRecord, "state" | "returned_run_id" | "waiting_reason" | "next_check_at" | "check_count">>,
+  ): boolean {
+    const current = this.attempt(attemptId);
+    if (!current || current.version !== version) return false;
+    if (!isUnresolvedAttempt(current.state) && patch.state && patch.state !== current.state) return false;
+    const nextState = patch.state ?? current.state;
+    const result = this.db.prepare(`
+      UPDATE attempts
+      SET state = ?, returned_run_id = ?, waiting_reason = ?, next_check_at = ?, check_count = ?, version = version + 1
+      WHERE attempt_id = ? AND version = ?
+    `).run(
+      nextState,
+      patch.returned_run_id === undefined ? current.returned_run_id : patch.returned_run_id,
+      patch.waiting_reason === undefined ? current.waiting_reason : patch.waiting_reason,
+      patch.next_check_at === undefined ? current.next_check_at : patch.next_check_at,
+      patch.check_count ?? current.check_count,
+      attemptId,
+      version,
+    );
+    return result.changes === 1;
+  }
+
+  /** Claim a queued command before any network call. */
+  claimCommand(bubbleId: string, payload: string): boolean {
+    return this.claimStartAttempt(bubbleId, payload, this.startClaimMeta(bubbleId, payload));
+  }
+
+  /** Freeze a queued message as input to one running turn before the network call. */
+  claimSteerCommand(
+    bubbleId: string,
+    payload: string,
+    runId: string,
+    executorId: string,
+    chainId: string,
+  ): boolean {
+    return this.claimSteerAttempt(bubbleId, payload, runId, executorId, chainId);
+  }
+
+  claimStartAttempt(
+    bubbleId: string,
+    payload: string,
+    meta: { operation: CommandOperation; executorId: string | null; chainId: string | null; clientRequestId: string },
+  ): boolean {
+    this.backfillCommands();
+    const command = this.commandByBubble(bubbleId);
+    if (!command || command.state !== "queued") return false;
+    if (this.unresolvedAttempt(command.command_id)) return false;
+    const prior = this.latestAttempt(command.command_id);
+    if (prior && prior.state !== "rejected") return false;
+    const requestId = prior?.state === "rejected" && prior.operation === "steer"
+      ? successorRequestId(bubbleId, this.attemptsFor(command.command_id).length)
+      : prior?.state === "rejected"
+        ? prior.client_request_id
+        : meta.clientRequestId;
+    const frozen = rewritePayloadRequestId(payload, requestId);
+    try {
+      this.insertAttempt({
+        attempt_id: `att-${command.command_id}-${String(this.attemptsFor(command.command_id).length + 1).padStart(4, "0")}`,
+        command_id: command.command_id,
+        predecessor_attempt_id: prior?.attempt_id ?? null,
+        operation: command.operation === "daily-try" ? "daily-try" : meta.operation,
+        executor_id: meta.executorId,
+        chain_id: meta.chainId,
+        target_run_id: null,
+        returned_run_id: null,
+        client_request_id: requestId,
+        payload: frozen,
+        state: "submitting",
+        version: 1,
+        check_count: 0,
+        next_check_at: null,
+        waiting_reason: null,
+        created_at: command.created_at,
+      });
+    } catch {
+      return false;
+    }
+    const operation = command.operation === "daily-try" ? "daily-try" : meta.operation;
+    const result = this.db.prepare(`
+      UPDATE commands
+      SET state = 'submitting', operation = ?, payload = ?, client_request_id = ?, executor_id = ?, chain_id = ?,
+          run_id = NULL, attempt_count = attempt_count + 1, waiting_reason = NULL, next_check_at = NULL
+      WHERE command_id = ? AND state = 'queued'
+    `).run(operation, frozen, requestId, meta.executorId, meta.chainId, command.command_id);
+    return result.changes === 1;
+  }
+
+  claimSteerAttempt(
+    bubbleId: string,
+    payload: string,
+    runId: string,
+    executorId: string,
+    chainId: string,
+  ): boolean {
+    this.backfillCommands();
+    const command = this.commandByBubble(bubbleId);
+    if (!command || command.state !== "queued") return false;
+    if (this.unresolvedAttempt(command.command_id)) return false;
+    const prior = this.latestAttempt(command.command_id);
+    if (prior && prior.state !== "rejected") return false;
+    let requestId = command.client_request_id;
+    try {
+      const parsed = JSON.parse(payload) as { clientRequestId?: string };
+      if (parsed.clientRequestId) requestId = parsed.clientRequestId;
+    } catch {
+      requestId = command.client_request_id;
+    }
+    if (prior?.state === "rejected") requestId = successorRequestId(bubbleId, this.attemptsFor(command.command_id).length);
+    const frozen = rewritePayloadRequestId(payload, requestId);
+    try {
+      this.insertAttempt({
+        attempt_id: `att-${command.command_id}-${String(this.attemptsFor(command.command_id).length + 1).padStart(4, "0")}`,
+        command_id: command.command_id,
+        predecessor_attempt_id: prior?.attempt_id ?? null,
+        operation: "steer",
+        executor_id: executorId,
+        chain_id: chainId,
+        target_run_id: runId,
+        returned_run_id: null,
+        client_request_id: requestId,
+        payload: frozen,
+        state: "submitting",
+        version: 1,
+        check_count: 0,
+        next_check_at: null,
+        waiting_reason: null,
+        created_at: command.created_at,
+      });
+    } catch {
+      return false;
+    }
+    const result = this.db.prepare(`
+      UPDATE commands
+      SET state = 'submitting', operation = 'steer', payload = ?, client_request_id = ?, run_id = ?,
+          executor_id = ?, chain_id = ?, attempt_count = attempt_count + 1, waiting_reason = NULL, next_check_at = NULL
+      WHERE command_id = ? AND state = 'queued'
+    `).run(frozen, requestId, runId, executorId, chainId, command.command_id);
+    return result.changes === 1;
+  }
+
+  private startClaimMeta(bubbleId: string, payload: string): {
+    operation: CommandOperation;
+    executorId: string | null;
+    chainId: string | null;
+    clientRequestId: string;
+  } {
+    const command = this.commandByBubble(bubbleId);
+    let executorId = command?.executor_id ?? null;
+    let chainId = command?.chain_id ?? null;
+    let clientRequestId = command?.client_request_id ?? `turn-${bubbleId}`;
+    let operation: CommandOperation = command?.operation === "continue" ? "continue" : "start";
+    try {
+      const parsed = JSON.parse(payload) as { executorId?: string; chainId?: string; clientRequestId?: string; continue?: boolean };
+      executorId = parsed.executorId ?? executorId;
+      chainId = parsed.chainId ?? chainId;
+      clientRequestId = parsed.clientRequestId ?? clientRequestId;
+      if (parsed.continue) operation = "continue";
+    } catch {
+      // Keep the command identity when the payload is not a start request.
+    }
+    return { operation, executorId, chainId, clientRequestId };
+  }
+
+  /** Cancel only while the command is still queued. */
+  cancelCommand(bubbleId: string): boolean {
+    const result = this.db.prepare(`
+      UPDATE commands
+      SET state = 'cancelled', waiting_reason = NULL
+      WHERE source_message_id = ? AND state = 'queued'
+    `).run(bubbleId);
+    return result.changes === 1;
+  }
+
+  retryCommand(bubbleId: string): boolean {
+    const result = this.db.prepare(`
+      UPDATE commands
+      SET state = 'queued', waiting_reason = NULL, next_check_at = NULL
+      WHERE source_message_id = ? AND state = 'rejected'
+    `).run(bubbleId);
+    return result.changes === 1;
+  }
+
+  /** Import existing bubbles once. A second run leaves the first command identities. */
+  backfillCommands(): void {
+    const bubbles = this.bubbles().filter((row) => row.role === "user");
+    for (const bubble of bubbles) {
+      if (this.commandByBubble(bubble.id)) continue;
+      const run = this.runByBubble(bubble.id);
+      const saved = bubble.start_request;
+      let requestId = bubble.client_request_id;
+      if (!requestId && saved) {
+        try {
+          const parsed = JSON.parse(saved) as { clientRequestId?: string };
+          requestId = parsed.clientRequestId ?? null;
+        } catch {
+          requestId = null;
+        }
+      }
+      if (!requestId) requestId = bubble.client_id?.startsWith("continue-") ? bubble.client_id : `turn-${bubble.id}`;
+      if (this.commandByRequest(requestId)) continue;
+      const operation = bubble.client_id?.startsWith("continue-") || requestId.startsWith("continue-")
+        ? "continue"
+        : dailyRequest(bubble.body)
+          ? "daily"
+          : "start";
+      this.insertCommand({
+        command_id: `cmd-${bubble.id}`,
+        client_request_id: requestId,
+        source_message_id: bubble.id,
+        executor_id: bubble.target_executor_id ?? null,
+        chain_id: bubble.target_chain_id ?? null,
+        operation,
+        state: commandStateFromBubble(bubble, Boolean(run)),
+        payload: saved,
+        waiting_reason: bubble.waiting_reason ?? null,
+        attempt_count: saved ? 1 : 0,
+        next_check_at: null,
+        run_id: run?.run_id ?? null,
+        seq: bubble.seq,
+        created_at: bubble.created_at,
+      });
+      if (!bubble.client_request_id) {
+        this.updateBubble(bubble.id, { client_request_id: requestId });
+      }
+    }
+  }
+
+  recoverClaimedCommands(ready: (command: CommandRecord) => boolean = () => true): void {
+    const claimed = this.commands().filter((row) => row.state === "submitting" && ready(row));
+    if (claimed.length === 0) return;
+    this.transaction(() => {
+      for (const command of claimed) {
+        this.updateCommand(command.command_id, { state: "reconciling", waiting_reason: "reconciling" });
+        const bubble = this.bubble(command.source_message_id);
+        if (bubble && bubble.turn_state !== "cancelled") {
+          this.updateBubble(bubble.id, { turn_state: "reconciling", waiting_reason: "reconciling" });
+        }
+      }
+    });
+  }
+
+  /** An accepted start whose local run row is gone must be replayed from the frozen attempt. */
+  reopenAcceptedStartsWithoutRun(): void {
+    for (const attempt of this.attempts()) {
+      if (attempt.state !== "accepted") continue;
+      if (attempt.operation !== "start" && attempt.operation !== "continue") continue;
+      const command = this.command(attempt.command_id);
+      if (!command) continue;
+      const bubble = this.bubble(command.source_message_id);
+      if (!bubble?.start_request && !command.payload) continue;
+      if (attempt.returned_run_id && this.run(attempt.returned_run_id)) continue;
+      if (this.runByBubble(command.source_message_id)) continue;
+      if (command.run_id && this.run(command.run_id)) continue;
+      const task = this.task(command.source_message_id);
+      if (task?.run_id && this.run(task.run_id)) continue;
+      this.db.prepare(`
+        UPDATE attempts
+        SET state = 'reconciling', waiting_reason = 'reconciling', version = version + 1
+        WHERE attempt_id = ?
+      `).run(attempt.attempt_id);
+      this.updateCommand(command.command_id, { state: "reconciling", waiting_reason: "reconciling" });
+      if (bubble && bubble.turn_state !== "cancelled") {
+        this.updateBubble(bubble.id, { turn_state: "reconciling", waiting_reason: "reconciling" });
+      }
+    }
+  }
+
+  recoverClaimedAttempts(ready: (attempt: AttemptRecord) => boolean = () => true): void {
+    const claimed = this.attempts().filter((row) => row.state === "submitting" && ready(row));
+    if (claimed.length === 0) return;
+    this.transaction(() => {
+      for (const attempt of claimed) {
+        this.commitAttempt(attempt.attempt_id, attempt.version, {
+          state: "reconciling",
+          waiting_reason: "reconciling",
+        });
+      }
+    });
+  }
+
+  /** Import command rows into attempts. A second run leaves the first attempt identities. */
+  backfillAttempts(): void {
+    for (const command of this.commands()) {
+      if (this.latestAttempt(command.command_id)) continue;
+      if (command.state === "queued" || command.state === "cancelled") continue;
+      const run = command.run_id ? this.run(command.run_id) : this.runByBubble(command.source_message_id);
+      const startBound = command.operation === "steer"
+        && Boolean(run)
+        && run!.bubble_id === command.source_message_id;
+      const state: AttemptState = startBound
+        ? "isolated"
+        : command.state === "accepted" || command.state === "rejected"
+          ? command.state
+          : "reconciling";
+      this.insertAttempt({
+        attempt_id: `att-${command.command_id}-0001`,
+        command_id: command.command_id,
+        predecessor_attempt_id: null,
+        operation: startBound ? "steer" : command.operation,
+        executor_id: command.executor_id,
+        chain_id: command.chain_id,
+        target_run_id: command.operation === "steer" && !startBound ? command.run_id : null,
+        returned_run_id: command.operation === "steer" && !startBound ? command.run_id : run?.run_id ?? command.run_id,
+        client_request_id: command.client_request_id,
+        payload: command.payload ?? "",
+        state,
+        version: 1,
+        check_count: command.attempt_count,
+        next_check_at: command.next_check_at,
+        waiting_reason: startBound ? "checking" : command.waiting_reason,
+        created_at: command.created_at,
+      });
+      if (startBound) {
+        this.updateCommand(command.command_id, {
+          state: "reconciling",
+          waiting_reason: "checking",
+        });
+        const bubble = this.bubble(command.source_message_id);
+        if (bubble && bubble.turn_state !== "cancelled" && bubble.turn_state !== "done") {
+          this.updateBubble(bubble.id, {
+            turn_state: "held",
+            waiting_reason: "checking",
+          });
+        }
+      } else if (command.state === "submitting") {
+        this.updateCommand(command.command_id, { state: commandStateFromAttempt("reconciling") });
+      }
+    }
+  }
+
+  private one<T>(sql: string, ...params: Array<string | number | null>): T | null {
     return (this.db.prepare(sql).get(...params) as T | undefined) ?? null;
+  }
+}
+
+function commandStateFromBubble(bubble: BubbleRecord, hasRun: boolean): CommandState {
+  if (bubble.turn_state === "cancelled") return "cancelled";
+  if (hasRun) return "accepted";
+  if (bubble.turn_state === "running" && bubble.start_request) return "reconciling";
+  if (bubble.turn_state === "reconciling") return "reconciling";
+  if (bubble.turn_state === "done" && bubble.start_request && !hasRun) return "rejected";
+  if (bubble.turn_state === "done") return "accepted";
+  return "queued";
+}
+
+function rewritePayloadRequestId(payload: string, requestId: string): string {
+  try {
+    const parsed = JSON.parse(payload) as Record<string, unknown>;
+    parsed.clientRequestId = requestId;
+    return JSON.stringify(parsed);
+  } catch {
+    return payload;
   }
 }
 
