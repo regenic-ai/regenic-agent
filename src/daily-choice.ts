@@ -6,6 +6,7 @@ export interface DailyChoice {
   origin_bubble_id: string;
   chain_id: string;
   executor_id: string;
+  task_executor_id?: string;
   time: string;
   topic: string;
   similar_id: string;
@@ -13,7 +14,7 @@ export interface DailyChoice {
   schedule?: string;
   enabled?: boolean;
   flow: DailyOperation["flow"];
-  original_report_to?: DailyOperation["flow"]["config"]["report_to"];
+  original_report_to?: DailyOperation["flow"]["config"]["report_to"] | null;
   card_id?: string;
 }
 
@@ -47,6 +48,7 @@ export function parseDailyChoice(raw: string | null): DailyChoice | null {
       origin_bubble_id: parsed.origin_bubble_id ?? "",
       chain_id: parsed.chain_id,
       executor_id: parsed.executor_id,
+      ...(parsed.task_executor_id ? { task_executor_id: parsed.task_executor_id } : {}),
       time: parsed.time,
       topic: parsed.topic,
       similar_id: similarId,
@@ -54,7 +56,7 @@ export function parseDailyChoice(raw: string | null): DailyChoice | null {
       ...(parsed.schedule ? { schedule: parsed.schedule } : {}),
       ...(parsed.enabled === false ? { enabled: false } : parsed.enabled === true ? { enabled: true } : {}),
       flow: parsed.flow,
-      ...(parsed.original_report_to ? { original_report_to: parsed.original_report_to } : {}),
+      ...("original_report_to" in parsed ? { original_report_to: parsed.original_report_to ?? null } : {}),
       ...(parsed.card_id ? { card_id: parsed.card_id } : {}),
     };
   } catch {

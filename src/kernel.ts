@@ -293,6 +293,7 @@ export function createHttpKernel(options: {
           schedule: scheduleOf(similar),
           report_to: reportAddressOf(similar),
           enabled: dailyEnabled(similar),
+          executor: handlerExecutor(similar),
         };
       }
       const period = choice?.create ? undefined : existing.find(row => differentDailyPeriod(row, flow));
@@ -303,6 +304,7 @@ export function createHttpKernel(options: {
           schedule: scheduleOf(period),
           report_to: reportAddressOf(period),
           enabled: dailyEnabled(period),
+          executor: handlerExecutor(period),
         };
       }
       const saved = await call(request, origin, options.personalKey, "POST", "/v1/me/flows", flow);
@@ -311,6 +313,7 @@ export function createHttpKernel(options: {
     },
     retargetDailyFlow: async (id, flow, original) => {
       if (!id) throw new Error("原来的定时任务没有编号，没有改投");
+      if (original === undefined) throw dailyAddressConflict();
       const readCurrent = async () => {
         const existing = await call(request, origin, options.personalKey, "GET", "/v1/me/flows");
         if (!Array.isArray(existing)) throw new Error("无法读取自动化列表");
@@ -320,10 +323,10 @@ export function createHttpKernel(options: {
       };
       const assertRetargetable = (current: unknown) => {
         if (sameRetargetReceipt(current, flow)) return "done" as const;
-        if (original && !sameReportAddress(current, original) && !sameDailyAddress(current, flow)) {
+        if (!sameFrozenReportAddress(reportAddressOf(current), original) && !sameDailyAddress(current, flow)) {
           throw dailyAddressConflict();
         }
-        if (!sameDailyIdentity(current, flow)) {
+        if (!sameDailyTask(current, flow)) {
           throw new Error("原来的定时任务已变化，没有改投");
         }
         return "post" as const;
@@ -340,7 +343,7 @@ export function createHttpKernel(options: {
           "PATCH",
           `/v1/me/flows/${encodeURIComponent(id)}/report-target`,
           {
-            expected_report_to: original ?? reportAddressOf(current) ?? null,
+            expected_report_to: original,
             report_to: flow.config.report_to,
           },
         );
@@ -372,6 +375,7 @@ export function createHttpKernel(options: {
         id,
         schedule: scheduleOf(current),
         enabled: dailyEnabled(current),
+        executor: handlerExecutor(current),
         report_to: reportAddressOf(current),
       };
     },
@@ -944,13 +948,26 @@ function retargetResult(row: unknown): { schedule: string; enabled: boolean } {
   return { schedule: scheduleOf(row), enabled: dailyEnabled(row) };
 }
 
-function reportAddressOf(row: unknown): { app_id: string; session_id: string; request_id: string } | undefined {
+function reportAddressOf(row: unknown): { app_id: string; session_id: string; request_id: string } | null {
   const target = asRecord(asRecord(asRecord(row).config).report_to);
   const appId = stringField(target.app_id);
   const sessionId = stringField(target.session_id);
   const requestId = stringField(target.request_id);
-  if (!appId || !sessionId) return undefined;
+  if (!appId || !sessionId) return null;
   return { app_id: appId, session_id: sessionId, request_id: requestId };
+}
+
+function handlerExecutor(row: unknown): string | undefined {
+  return stringField(asRecord(asRecord(asRecord(row).config).handler).executor_type) || undefined;
+}
+
+function sameFrozenReportAddress(
+  current: { app_id: string; session_id: string; request_id?: string } | null,
+  expected: { app_id: string; session_id: string; request_id?: string } | null,
+): boolean {
+  if (current === null && expected === null) return true;
+  if (!current || !expected) return false;
+  return sameReportTarget(current, expected);
 }
 
 function integerList(value: unknown): number[] {
@@ -1002,12 +1019,16 @@ function sameDailyReceipt(row: unknown, flow: ReturnType<typeof import("./daily"
 }
 
 function sameDailyIdentity(row: unknown, flow: ReturnType<typeof import("./daily").dailyFlow>): boolean {
+  return asRecord(asRecord(asRecord(row).config).report_to).app_id === flow.config.report_to.app_id
+    && sameDailyTask(row, flow);
+}
+
+function sameDailyTask(row: unknown, flow: ReturnType<typeof import("./daily").dailyFlow>): boolean {
   const config = asRecord(asRecord(row).config);
   const trigger = asRecord(config.trigger);
   const handler = asRecord(config.handler);
   const wanted = flow.config.trigger as typeof flow.config.trigger & { weekdays?: unknown; monthdays?: unknown };
-  return asRecord(config.report_to).app_id === flow.config.report_to.app_id
-    && trigger.kind === wanted.kind
+  return trigger.kind === wanted.kind
     && trigger.interval_ms === wanted.interval_ms
     && trigger.at_minute === wanted.at_minute
     && trigger.timezone === wanted.timezone
@@ -1018,7 +1039,7 @@ function sameDailyIdentity(row: unknown, flow: ReturnType<typeof import("./daily
 }
 
 function sameRetargetReceipt(row: unknown, flow: ReturnType<typeof import("./daily").dailyFlow>): boolean {
-  return sameDailyAddress(row, flow) && sameDailyIdentity(row, flow);
+  return sameDailyAddress(row, flow) && sameDailyTask(row, flow);
 }
 
 /** Same clock, topic and app, addressed somewhere else. A paused row still matches. */

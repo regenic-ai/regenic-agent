@@ -161,8 +161,8 @@ export type DailyReportAddress = { app_id: string; session_id: string; request_i
 export type DailyFlowResult =
   | { outcome: "confirmed"; id?: string; schedule?: string; enabled?: boolean }
   | { outcome: "paused"; id: string; schedule?: string; enabled: false }
-  | { outcome: "similar"; id: string; schedule?: string; report_to?: DailyReportAddress; enabled?: boolean }
-  | { outcome: "period"; id: string; schedule: string; report_to?: DailyReportAddress; enabled?: boolean };
+  | { outcome: "similar"; id: string; schedule?: string; report_to?: DailyReportAddress | null; enabled?: boolean; executor?: string }
+  | { outcome: "period"; id: string; schedule: string; report_to?: DailyReportAddress | null; enabled?: boolean; executor?: string };
 
 export interface DailyTryResult {
   run_id?: string;
@@ -267,14 +267,15 @@ export interface KernelPort {
   retargetDailyFlow?(
     id: string,
     flow: ReturnType<typeof import("./daily").dailyFlow>,
-    original?: { app_id: string; session_id: string; request_id?: string },
+    original?: { app_id: string; session_id: string; request_id?: string } | null,
   ): Promise<{ schedule: string; enabled?: boolean } | void>;
   /** Current saved receipt address. Used to refresh a confirmation after a conflict. */
   readDailyFlow?(id: string): Promise<{
     id: string;
     schedule?: string;
     enabled?: boolean;
-    report_to?: { app_id: string; session_id: string; request_id?: string };
+    executor?: string;
+    report_to?: { app_id: string; session_id: string; request_id?: string } | null;
   } | null>;
   /** Run one new execution. The report target is the one this execution froze. */
   tryDailyFlow?(id: string, input?: { command_id?: string }): Promise<DailyTryResult | void>;

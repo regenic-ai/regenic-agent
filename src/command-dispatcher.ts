@@ -53,7 +53,7 @@ export interface DailyAttemptPayload {
   flowId?: string;
   commandId?: string;
   reportTo?: DailyOperation["flow"]["config"]["report_to"];
-  originalReportTo?: DailyOperation["flow"]["config"]["report_to"];
+  originalReportTo?: DailyOperation["flow"]["config"]["report_to"] | null;
   choiceId?: string;
   origin_bubble_id?: string;
 }

@@ -882,6 +882,7 @@ export class PersonalAgent {
         kind: "period",
         schedule: result.schedule,
         originalReportTo: result.report_to,
+        taskExecutorId: result.executor,
         enabled: result.enabled,
         prompt: this.dailyChoicePrompt(operation, {
           kind: "period",
@@ -898,6 +899,7 @@ export class PersonalAgent {
         kind: "similar",
         schedule: result.schedule ?? `每天 ${operation.time}`,
         originalReportTo: result.report_to,
+        taskExecutorId: result.executor,
         enabled: result.enabled,
         prompt: this.dailyChoicePrompt(operation, {
           kind: "similar",
@@ -928,7 +930,7 @@ export class PersonalAgent {
       kind: "similar" | "period";
       schedule?: string;
       enabled?: boolean;
-      reportTo?: DailyOperation["flow"]["config"]["report_to"];
+      reportTo?: DailyOperation["flow"]["config"]["report_to"] | null;
     },
   ): string {
     const zone = operation.flow.config.trigger.timezone;
@@ -945,7 +947,7 @@ export class PersonalAgent {
     input: {
       schedule?: string;
       enabled?: boolean;
-      reportTo?: DailyOperation["flow"]["config"]["report_to"];
+      reportTo?: DailyOperation["flow"]["config"]["report_to"] | null;
     },
   ): string {
     if (!input.reportTo) return "原来的定时任务已被其他操作改过，请重新确认。";
@@ -996,9 +998,10 @@ export class PersonalAgent {
     const latest = this.store.attempt(attempt.attempt_id) ?? attempt;
     if (latest.state !== "submitting" && latest.state !== "reconciling") return;
     const choice = this.choiceForConfirmation(bubbleId);
-    let currentAddress: DailyOperation["flow"]["config"]["report_to"] | undefined;
+    let currentAddress: DailyOperation["flow"]["config"]["report_to"] | null | undefined;
     let currentEnabled: boolean | undefined;
     let currentSchedule: string | undefined;
+    let currentExecutor: string | undefined;
     if (choice?.similar_id && this.kernel.readDailyFlow) {
       let current: Awaited<ReturnType<NonNullable<KernelPort["readDailyFlow"]>>> | undefined;
       try {
@@ -1012,15 +1015,16 @@ export class PersonalAgent {
       }
       currentEnabled = current.enabled;
       currentSchedule = current.schedule;
-      if (current.report_to) {
-        currentAddress = {
+      currentExecutor = current.executor;
+      currentAddress = current.report_to
+        ? {
           app_id: current.report_to.app_id,
           session_id: current.report_to.session_id,
           request_id: current.report_to.request_id ?? "",
-        };
-      }
+        }
+        : null;
     }
-    const proposed = choice?.flow?.config?.report_to;
+    const proposed = frozenDailyTarget(latest);
     if (currentAddress && proposed && sameReportTarget(currentAddress, proposed)) {
       const operation = this.commands.dailyOperationFromBubble(bubbleId);
       if (operation) {
@@ -1053,6 +1057,7 @@ export class PersonalAgent {
           kind: choice.kind,
           schedule: choice.schedule,
           originalReportTo: currentAddress,
+          taskExecutorId: currentExecutor ?? choice.task_executor_id,
           prompt: this.dailyConflictPrompt({
             id: choice.origin_bubble_id,
             time: choice.time,
@@ -1092,7 +1097,7 @@ export class PersonalAgent {
 
   private saveDailyChoice(
     operation: DailyOperation,
-    input: { similarId: string; kind: "similar" | "period"; schedule?: string; enabled?: boolean; originalReportTo?: DailyOperation["flow"]["config"]["report_to"]; prompt?: string; notice?: string },
+    input: { similarId: string; kind: "similar" | "period"; schedule?: string; enabled?: boolean; originalReportTo?: DailyOperation["flow"]["config"]["report_to"] | null; taskExecutorId?: string; prompt?: string; notice?: string },
   ): void {
     const origin = this.store.bubble(operation.id);
     const command = this.store.commandByBubble(operation.id);
@@ -1104,6 +1109,7 @@ export class PersonalAgent {
       origin_bubble_id: operation.id,
       chain_id: chainId,
       executor_id: operation.executorId,
+      ...(input.taskExecutorId ? { task_executor_id: input.taskExecutorId } : {}),
       time: operation.time,
       topic: operation.topic,
       similar_id: input.similarId,
@@ -1111,13 +1117,13 @@ export class PersonalAgent {
       ...(input.schedule ? { schedule: input.schedule } : {}),
       ...(input.enabled === false ? { enabled: false } : input.enabled === true ? { enabled: true } : {}),
       flow: operation.flow,
-      ...(input.originalReportTo ? { original_report_to: input.originalReportTo } : {}),
+      ...(input.originalReportTo !== undefined ? { original_report_to: input.originalReportTo } : {}),
     };
     const prompt = input.prompt ?? this.dailyChoicePrompt(operation, {
       kind: input.kind,
       schedule: input.schedule,
       enabled: input.enabled,
-      reportTo: input.originalReportTo,
+      reportTo: input.originalReportTo ?? undefined,
     });
     const bubble = this.system("card", prompt, null);
     const cardId = `card-${this.createId()}`;
@@ -1233,9 +1239,10 @@ export class PersonalAgent {
       return true;
     }
     const operation = this.commands.dailyOperationFor(daily, bubble.id, choice.executor_id);
+    const taskExecutorId = choice.task_executor_id ?? choice.executor_id;
     const flow = phrase === "另建一条"
       ? dailyFlow(daily, bubble.id, choice.executor_id)
-      : dailyFlow(daily, bubble.id, choice.executor_id);
+      : dailyFlow(daily, bubble.id, taskExecutorId);
     const attempt = claimDaily(this.store, bubble, { ...operation, flow, executorId: choice.executor_id, chainId: choice.chain_id }, {
       kind: phrase === "另建一条" ? "recreate" : "retarget",
       flow,
@@ -3575,6 +3582,15 @@ function progressLine(items: RunItemView[]): string | undefined {
   if (transcript.body.activity === "working") return "进行中";
   if (transcript.body.activity === "awaiting_user") return "等你回复";
   return undefined;
+}
+
+function frozenDailyTarget(attempt: AttemptRecord): DailyOperation["flow"]["config"]["report_to"] | undefined {
+  try {
+    const payload = JSON.parse(attempt.payload) as { flow?: DailyOperation["flow"] };
+    return payload.flow?.config?.report_to;
+  } catch {
+    return undefined;
+  }
 }
 
 function sameReportAddress(
