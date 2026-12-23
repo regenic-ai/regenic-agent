@@ -8,7 +8,7 @@ import { commitCheckingBackoff } from "./command-commit";
 import { dispatchDaily, startDispatch, steerDispatch, type DailyAttemptPayload } from "./command-dispatcher";
 import type { DailyOperation } from "./daily";
 import type { ExecutionRuntime } from "./execution-runtime";
-import { isDailyAddressConflict, type DailyFlowResult, type DailyTryResult, type InputReceipt, type KernelPort, type StartRunInput } from "./kernel";
+import { isDailyAddressConflict, isDefiniteDailyFailure, type DailyFlowResult, type DailyTryResult, type InputReceipt, type KernelPort, type StartRunInput } from "./kernel";
 import { parseStartRequest } from "./start-request";
 import type { AgentStore } from "./store";
 
@@ -26,6 +26,7 @@ export interface ReceiptReconcilerHost {
   commitDailyTry: (bubbleId: string, payload: DailyAttemptPayload, result: DailyTryResult | void, attempt: AttemptRecord, error?: unknown) => Promise<void>;
   holdDaily: (bubbleId: string, attempt: AttemptRecord, error: unknown) => void;
   conflictDaily: (bubbleId: string, attempt: AttemptRecord) => Promise<void>;
+  failDaily: (bubbleId: string, attempt: AttemptRecord, error: unknown) => Promise<void>;
   dailyOperationFor: (bubbleId: string) => DailyOperation | null;
   timeoutMs?: number;
   concurrency?: number;
@@ -168,6 +169,10 @@ export class ReceiptReconciler {
     } catch (error) {
       if (isDailyAddressConflict(error)) {
         await this.host.conflictDaily(bubbleId, attempt);
+        return;
+      }
+      if (isDefiniteDailyFailure(error)) {
+        await this.host.failDaily(bubbleId, attempt, error);
         return;
       }
       await this.host.commit(() => this.host.holdDaily(bubbleId, attempt, error));

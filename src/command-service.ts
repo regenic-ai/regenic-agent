@@ -136,15 +136,19 @@ export class CommandService {
     }
     const chainId = bubble.target_chain_id ?? this.store.commandByBubble(bubble.id)?.chain_id ?? null;
     if (chainId) {
-      const current = this.latestChoice(chainId);
-      if (current) return current;
+      const open = this.choicesOnChain(chainId);
+      if (open.length === 1) return open[0]!;
+      if (open.length > 1) return null;
     }
     const executorId = bubble.target_executor_id ?? this.store.commandByBubble(bubble.id)?.executor_id ?? null;
-    if (!executorId) return null;
-    const pending = this.store.metaWithPrefix("daily-choice-id:")
-      .map((row) => parseDailyChoice(row.value))
-      .filter((choice): choice is DailyChoice => Boolean(choice && choice.executor_id === executorId));
-    return pending.at(-1) ?? null;
+    const pending = this.choicesForExecutor(executorId);
+    return pending.length === 1 ? pending[0]! : null;
+  }
+
+  choiceCount(chainId: string | null | undefined, executorId?: string | null): number {
+    const onChain = chainId ? this.choicesOnChain(chainId).length : 0;
+    if (onChain > 0) return onChain;
+    return this.choicesForExecutor(executorId).length;
   }
 
   choiceForCard(choiceId: string | null | undefined, chainId: string | null | undefined): DailyChoice | null {
@@ -208,6 +212,23 @@ export class CommandService {
       if (choice) return choice;
     }
     return parseDailyChoice(this.store.meta(dailyChoiceLegacyKey(chainId)));
+  }
+
+  private choicesForExecutor(executorId: string | null | undefined): DailyChoice[] {
+    if (!executorId) return [];
+    return this.store.metaWithPrefix("daily-choice-id:")
+      .map((row) => parseDailyChoice(row.value))
+      .filter((choice): choice is DailyChoice => Boolean(choice && choice.executor_id === executorId));
+  }
+
+  private choicesOnChain(chainId: string): DailyChoice[] {
+    const open = this.choiceIds(chainId).flatMap((id) => {
+      const choice = parseDailyChoice(this.store.meta(dailyChoiceKey(id)));
+      return choice ? [choice] : [];
+    });
+    if (open.length > 0) return open;
+    const legacy = parseDailyChoice(this.store.meta(dailyChoiceLegacyKey(chainId)));
+    return legacy ? [legacy] : [];
   }
 
   private choiceIds(chainId: string): string[] {

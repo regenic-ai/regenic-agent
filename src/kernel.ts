@@ -27,7 +27,7 @@ import type {
   ThreadActivityPage,
   ThreadSourceMessage,
 } from "./kernel-port";
-import { isDailyAddressConflict, KernelRequestError, threadIdOf } from "./kernel-port";
+import { isDailyAddressConflict, KernelRequestError, sameReportTarget, threadIdOf } from "./kernel-port";
 export * from "./kernel-port";
 
 const APP_ID = "regenic.agent";
@@ -299,19 +299,19 @@ export function createHttpKernel(options: {
         return current;
       };
       const assertRetargetable = (current: unknown) => {
-        if (sameDailyReceipt(current, flow)) return "done" as const;
+        if (sameRetargetReceipt(current, flow)) return "done" as const;
         if (original && !sameReportAddress(current, original) && !sameDailyAddress(current, flow)) {
           throw dailyAddressConflict();
         }
-        if (!similarDailyTask(current, flow) || !sameDailyShape(current, flow, true)) {
+        if (!sameDailyIdentity(current, flow)) {
           throw new Error("原来的定时任务已变化，没有改投");
         }
         return "post" as const;
       };
       let current = await readCurrent();
-      if (assertRetargetable(current) === "done") return { schedule: scheduleOf(current) };
+      if (assertRetargetable(current) === "done") return retargetResult(current);
       current = await readCurrent();
-      if (assertRetargetable(current) === "done") return { schedule: scheduleOf(current) };
+      if (assertRetargetable(current) === "done") return retargetResult(current);
       try {
         const saved = await call(
           request,
@@ -324,16 +324,20 @@ export function createHttpKernel(options: {
             report_to: flow.config.report_to,
           },
         );
-        if (!sameDailyAddress(saved, flow) || !sameDailyShape(saved, flow, true)) {
+        if (!sameRetargetReceipt(saved, flow)) {
           throw new Error("核心未确认改投后的地址");
         }
-        return { schedule: scheduleOf(saved) };
+        return retargetResult(saved);
       } catch (error) {
         if (isDailyAddressConflict(error) || (error instanceof KernelRequestError && error.httpStatus === 409 && /改过|conflict/i.test(error.message))) {
           throw dailyAddressConflict();
         }
-        if (error instanceof KernelRequestError && (error.httpStatus === 404 || error.httpStatus === 405)) {
-          throw new Error("核心不支持安全改投，没有改投");
+        if (error instanceof KernelRequestError && error.httpStatus === 405) {
+          throw dailyRetargetUnsupported();
+        }
+        if (error instanceof KernelRequestError && error.httpStatus === 404) {
+          await readCurrent();
+          throw dailyRetargetUnsupported();
         }
         throw error;
       }
@@ -347,6 +351,7 @@ export function createHttpKernel(options: {
       return {
         id,
         schedule: scheduleOf(current),
+        enabled: dailyEnabled(current),
         report_to: reportAddressOf(current),
       };
     },
@@ -891,15 +896,32 @@ function dailyAddressConflict(): KernelRequestError {
   return new KernelRequestError(409, "daily_address_conflict", "原来的定时任务已被其他操作改过，没有改投");
 }
 
+function dailyRetargetUnsupported(): KernelRequestError {
+  return new KernelRequestError(404, "daily_retarget_unsupported", "核心不支持安全改投，没有改投。请升级核心后再试。");
+}
+
 function sameDailyAddress(row: unknown, flow: { config: { report_to: { app_id: string; session_id: string; request_id: string } } }): boolean {
   return sameReportAddress(row, flow.config.report_to);
 }
 
 function sameReportAddress(row: unknown, address: { app_id: string; session_id: string; request_id?: string }): boolean {
   const target = asRecord(asRecord(asRecord(row).config).report_to);
-  return target.app_id === address.app_id
-    && target.session_id === address.session_id
-    && (!address.request_id || target.request_id === address.request_id);
+  return sameReportTarget(
+    {
+      app_id: stringField(target.app_id),
+      session_id: stringField(target.session_id),
+      request_id: stringField(target.request_id) || undefined,
+    },
+    address,
+  );
+}
+
+function dailyEnabled(row: unknown): boolean {
+  return asRecord(asRecord(row).config).enabled === true;
+}
+
+function retargetResult(row: unknown): { schedule: string; enabled: boolean } {
+  return { schedule: scheduleOf(row), enabled: dailyEnabled(row) };
 }
 
 function reportAddressOf(row: unknown): { app_id: string; session_id: string; request_id: string } | undefined {
@@ -959,6 +981,26 @@ function scheduleOf(row: unknown): string {
 
 function sameDailyReceipt(row: unknown, flow: ReturnType<typeof import("./daily").dailyFlow>): boolean {
   return sameDailyAddress(row, flow) && sameDailyShape(row, flow, true);
+}
+
+function sameDailyIdentity(row: unknown, flow: ReturnType<typeof import("./daily").dailyFlow>): boolean {
+  const config = asRecord(asRecord(row).config);
+  const trigger = asRecord(config.trigger);
+  const handler = asRecord(config.handler);
+  const wanted = flow.config.trigger as typeof flow.config.trigger & { weekdays?: unknown; monthdays?: unknown };
+  return asRecord(config.report_to).app_id === flow.config.report_to.app_id
+    && trigger.kind === wanted.kind
+    && trigger.interval_ms === wanted.interval_ms
+    && trigger.at_minute === wanted.at_minute
+    && trigger.timezone === wanted.timezone
+    && integerList(trigger.weekdays).join(",") === integerList(wanted.weekdays).join(",")
+    && integerList(trigger.monthdays).join(",") === integerList(wanted.monthdays).join(",")
+    && handler.task === flow.config.handler.task
+    && handler.executor_type === flow.config.handler.executor_type;
+}
+
+function sameRetargetReceipt(row: unknown, flow: ReturnType<typeof import("./daily").dailyFlow>): boolean {
+  return sameDailyAddress(row, flow) && sameDailyIdentity(row, flow);
 }
 
 /** Same clock, topic and app, addressed somewhere else. A paused or deleted row does not match. */

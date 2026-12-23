@@ -267,11 +267,12 @@ export interface KernelPort {
     id: string,
     flow: ReturnType<typeof import("./daily").dailyFlow>,
     original?: { app_id: string; session_id: string; request_id?: string },
-  ): Promise<{ schedule: string } | void>;
+  ): Promise<{ schedule: string; enabled?: boolean } | void>;
   /** Current saved receipt address. Used to refresh a confirmation after a conflict. */
   readDailyFlow?(id: string): Promise<{
     id: string;
     schedule?: string;
+    enabled?: boolean;
     report_to?: { app_id: string; session_id: string; request_id?: string };
   } | null>;
   /** Run one new execution. The report target is the one this execution froze. */
@@ -336,4 +337,32 @@ export class KernelRequestError extends Error {
 
 export function isDailyAddressConflict(error: unknown): boolean {
   return error instanceof KernelRequestError && error.code === "daily_address_conflict";
+}
+
+export function isDailyRetargetUnsupported(error: unknown): boolean {
+  return error instanceof KernelRequestError && error.code === "daily_retarget_unsupported";
+}
+
+/** Stored receipt identity. `request_id` is part of the address, not only a citation. */
+export function sameReportTarget(
+  left?: { app_id?: string; session_id?: string; request_id?: string } | null,
+  right?: { app_id?: string; session_id?: string; request_id?: string } | null,
+): boolean {
+  if (!left || !right) return false;
+  return left.app_id === right.app_id
+    && left.session_id === right.session_id
+    && reportRequestId(left.request_id) === reportRequestId(right.request_id);
+}
+
+export function isDefiniteDailyFailure(error: unknown): boolean {
+  if (isDailyAddressConflict(error) || isDailyRetargetUnsupported(error)) return true;
+  if (error instanceof KernelRequestError) {
+    return error.httpStatus >= 400 && error.httpStatus < 500 && error.httpStatus !== 409;
+  }
+  const message = error instanceof Error ? error.message : "";
+  return /没有改投|没有编号|已变化|未确认改投|不支持安全改投|不支持改投/.test(message);
+}
+
+function reportRequestId(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
 }

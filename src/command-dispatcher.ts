@@ -1,7 +1,7 @@
 import type { AttemptRecord } from "./command-attempt";
 import type { DailyOperation } from "./daily";
 import type { ExecutionRuntime, RuntimeLane } from "./execution-runtime";
-import type { DailyFlowResult, InputReceipt, KernelPort, RunSnapshot, StartRunInput } from "./kernel";
+import { KernelRequestError, type DailyFlowResult, type InputReceipt, type KernelPort, type RunSnapshot, type StartRunInput } from "./kernel";
 import { serializeStartRequest } from "./start-request";
 import type { AgentStore, BubbleRecord, RunRecord } from "./store";
 
@@ -97,7 +97,7 @@ export function claimDaily(
     if (operationName === "daily-try") return;
     store.updateBubble(bubble.id, {
       turn_state: "reconciling",
-      note: "正在创建",
+      note: extra.kind === "retarget" ? "正在改投" : "正在创建",
       waiting_reason: "reconciling",
       client_request_id: bubble.client_request_id ?? `turn-${bubble.id}`,
       target_executor_id: operation.executorId,
@@ -163,7 +163,9 @@ export function steerDispatch(host: DispatchHost, attempt: AttemptRecord, lane: 
 export function dispatchDaily(host: DispatchHost, attempt: AttemptRecord, lane: RuntimeLane = "interactive"): Promise<unknown> {
   const payload = JSON.parse(attempt.payload) as DailyAttemptPayload;
   if (payload.kind === "retarget") {
-    if (!host.kernel.retargetDailyFlow) throw new Error("核心不支持改投");
+    if (!host.kernel.retargetDailyFlow) {
+      throw new KernelRequestError(404, "daily_retarget_unsupported", "核心不支持安全改投，没有改投。请升级核心后再试。");
+    }
     if (!payload.similarId) throw new Error("原来的定时任务没有编号，没有改投");
     return host.runtime.invoke(`daily:${attempt.attempt_id}`, () => host.kernel.retargetDailyFlow!(payload.similarId!, payload.flow, payload.originalReportTo), lane, payload.executorId);
   }
