@@ -76,9 +76,9 @@ describe("personal agent", () => {
       },
     });
     await assert.rejects(kernel.ensureDailyFlow(flow), /lost response/);
-    assert.deepEqual(await kernel.ensureDailyFlow(flow), { outcome: "confirmed", id: "", schedule: "每天 09:00" });
+    assert.deepEqual(await kernel.ensureDailyFlow(flow), { outcome: "confirmed", id: "", schedule: "每天 09:00", enabled: true });
     const resent = dailyFlow(dailyRequest("每天 09:00 调研项目"), "b2", "dsh");
-    assert.deepEqual(await kernel.ensureDailyFlow(resent), { outcome: "similar", id: "", schedule: "每天 09:00", report_to: flow.config.report_to });
+    assert.deepEqual(await kernel.ensureDailyFlow(resent), { outcome: "similar", id: "", schedule: "每天 09:00", report_to: flow.config.report_to, enabled: true, executor: "dsh" });
     assert.equal(saved.length, 1);
   });
 
@@ -114,12 +114,101 @@ describe("personal agent", () => {
       ["month", monthday, "每月15日 09:00"],
     ]) {
       rows = [{ id, ...row }];
-      assert.deepEqual(await kernel.ensureDailyFlow(requested), { outcome: "period", id, schedule, report_to: row.config.report_to });
+      assert.deepEqual(await kernel.ensureDailyFlow(requested), { outcome: "period", id, schedule, report_to: row.config.report_to, enabled: true, executor: "dsh" });
     }
     assert.equal(posts.length, 0);
     const elsewhere = dailyFlow(dailyRequest("每天 09:00 调研项目"), "other", "dsh");
     rows = [{ id: "daily", ...elsewhere }];
-    assert.deepEqual(await kernel.ensureDailyFlow(requested), { outcome: "similar", id: "daily", schedule: "每天 09:00", report_to: elsewhere.config.report_to });
+    assert.deepEqual(await kernel.ensureDailyFlow(requested), { outcome: "similar", id: "daily", schedule: "每天 09:00", report_to: elsewhere.config.report_to, enabled: true, executor: "dsh" });
+  });
+
+  it("treats a paused daily task as existing instead of creating another one", async () => {
+    const { dailyRequest, dailyFlow } = require("../dist/daily");
+    const paused = dailyFlow(dailyRequest("每天 09:00 调研项目"), "origin", "dsh");
+    paused.config.enabled = false;
+    const requested = dailyFlow(dailyRequest("每天 09:00 调研项目"), "here", "dsh");
+    const same = dailyFlow(dailyRequest("每天 09:00 调研项目"), "origin", "dsh");
+    const posts = [];
+    const kernel = createHttpKernel({
+      origin: "http://core",
+      personalKey: "k",
+      fetch: async (_url, init = {}) => {
+        if ((init.method ?? "GET") === "POST") {
+          posts.push(JSON.parse(init.body));
+          return Response.json({ id: "posted" });
+        }
+        return Response.json([{ id: "paused", ...paused }]);
+      },
+    });
+    assert.deepEqual(await kernel.ensureDailyFlow(requested), {
+      outcome: "similar",
+      id: "paused",
+      schedule: "每天 09:00",
+      report_to: paused.config.report_to,
+      enabled: false,
+      executor: "dsh",
+    });
+    assert.deepEqual(await kernel.ensureDailyFlow(same), {
+      outcome: "paused",
+      id: "paused",
+      schedule: "每天 09:00",
+      enabled: false,
+    });
+    assert.equal(posts.length, 0);
+  });
+
+  it("treats a daily task with a cleared address as existing instead of creating another one", async () => {
+    const { dailyRequest, dailyFlow } = require("../dist/daily");
+    const cleared = dailyFlow(dailyRequest("每天 09:00 调研项目"), "origin", "dsh");
+    delete cleared.config.report_to;
+    const paused = dailyFlow(dailyRequest("每天 09:00 调研项目"), "origin", "dsh");
+    delete paused.config.report_to;
+    paused.config.enabled = false;
+    const monday = dailyFlow(dailyRequest("每天 09:00 调研项目"), "origin", "dsh");
+    delete monday.config.report_to;
+    monday.config.trigger.weekdays = [1];
+    const requested = dailyFlow(dailyRequest("每天 09:00 调研项目"), "here", "dsh");
+    const posts = [];
+    let rows = [];
+    const kernel = createHttpKernel({
+      origin: "http://core",
+      personalKey: "k",
+      fetch: async (_url, init = {}) => {
+        if ((init.method ?? "GET") === "POST") {
+          posts.push(JSON.parse(init.body));
+          return Response.json({ id: "posted" });
+        }
+        return Response.json(rows);
+      },
+    });
+    rows = [{ id: "cleared", ...cleared }];
+    assert.deepEqual(await kernel.ensureDailyFlow(requested), {
+      outcome: "similar",
+      id: "cleared",
+      schedule: "每天 09:00",
+      report_to: null,
+      enabled: true,
+      executor: "dsh",
+    });
+    rows = [{ id: "paused-cleared", ...paused }];
+    assert.deepEqual(await kernel.ensureDailyFlow(requested), {
+      outcome: "similar",
+      id: "paused-cleared",
+      schedule: "每天 09:00",
+      report_to: null,
+      enabled: false,
+      executor: "dsh",
+    });
+    rows = [{ id: "monday-cleared", ...monday }];
+    assert.deepEqual(await kernel.ensureDailyFlow(requested), {
+      outcome: "period",
+      id: "monday-cleared",
+      schedule: "每周一 09:00",
+      report_to: null,
+      enabled: true,
+      executor: "dsh",
+    });
+    assert.equal(posts.length, 0);
   });
 
   it("reuses the pending daily operation after a restart", async () => {
@@ -158,6 +247,11 @@ describe("personal agent", () => {
         saved.push(row);
         return Response.json(row);
       }
+      const tryMatch = path.match(/^\/v1\/me\/flows\/([^/]+)\/try$/);
+      if (method === "POST" && tryMatch) {
+        const row = saved.find((item) => item.id === decodeURIComponent(tryMatch[1]));
+        return Response.json({ run: { id: "run-try" }, work_item: { id: "work-try" }, report_to: row?.config.report_to ?? null });
+      }
       if (method === "GET" && path === "/v1/me/executors") {
         return Response.json([
           { id: "inst-a", label: "DSH", capabilities: { interactive: true, steer: true, continue: true, cancel: true, prompts: true } },
@@ -192,18 +286,22 @@ describe("personal agent", () => {
       assert.equal(saved.length, 1);
       assert.equal(saved[0].config.report_to.session_id, origin);
       assert.equal(second.snapshot().bubbles.some((bubble) => bubble.body.includes("报告会发回这里")), false);
+      await second.postMessage("保留原任务", "b-keep-2");
       saved[0].config.enabled = false;
       await second.postMessage("每天 09:00 调研 消息可靠性", "b-3");
-      assert.equal(saved.length, 2);
+      assert.equal(saved.length, 1);
       assert.equal(saved[0].config.report_to.session_id, origin);
+      assert.equal(second.snapshot().bubbles.some((bubble) => bubble.body.includes("目前已暂停")), true);
+      await second.postMessage("另建一条", "b-create");
+      assert.equal(saved.length, 2);
       assert.equal(saved[1].config.handler.executor_type, "inst-b");
       assert.equal(saved[1].config.enabled, true);
-      assert.ok(second.snapshot().bubbles.some((bubble) => bubble.body.startsWith("已设置每天 09:00")));
+      assert.ok(second.snapshot().bubbles.some((bubble) => bubble.body.includes("已另建每天 09:00")));
       saved.splice(1, 1);
       await second.postMessage("每天 09:00 调研 消息可靠性", "b-4");
-      assert.equal(saved.length, 2);
-      assert.equal(saved[1].config.handler.executor_type, "inst-b");
-      assert.notEqual(saved[1].config.report_to.session_id, origin);
+      assert.equal(saved.length, 1);
+      assert.equal(saved[0].config.enabled, false);
+      assert.equal(second.snapshot().cards.some((card) => card.status === "open" && String(card.payload.prompt).includes("目前已暂停")), true);
     } finally {
       first.close();
       second.close();
@@ -320,6 +418,133 @@ describe("personal agent", () => {
       assert.equal(created.includes("这次执行没有发往这里"), true);
       assert.equal(created.includes("这次执行的报告会发往这里"), false);
     } finally { agent.close(); }
+  });
+
+  it("asks once on the confirmation card and keeps a paused task from being created again", async () => {
+    const { dailyRequest, dailyFlow } = require("../dist/daily");
+    const { mkdtemp } = require("node:fs/promises");
+    const paused = dailyFlow(dailyRequest("每天 09:00 调研 苹果"), "origin-session", "inst-a");
+    paused.config.enabled = false;
+    const flows = [{ id: "flow-paused", ...paused }];
+    const posts = [];
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = createHttpKernel({
+      origin: "http://core",
+      personalKey: "k",
+      fetch: async (url, init = {}) => {
+        const path = String(url).replace("http://core", "");
+        const method = init.method ?? "GET";
+        if (path === "/v1/me/executors") {
+          return Response.json([{ executor_type: "inst-a", label: "DSH", capabilities: { interactive: true, prompts: true } }]);
+        }
+        if (path.startsWith("/v1/me/inbox")) return Response.json([]);
+        if (path === "/v1/me/flows" && method === "GET") return Response.json(flows);
+        if (path === "/v1/me/flows" && method === "POST") {
+          const body = JSON.parse(init.body);
+          posts.push(body);
+          const row = { id: "flow-new", ...body };
+          flows.push(row);
+          return Response.json(row);
+        }
+        if (path.startsWith("/v1/me/schedule-deliveries")) return Response.json({ deliveries: [], cursor: "0" });
+        return Response.json({ error: path }, { status: 404 });
+      },
+    });
+    const agent = new PersonalAgent({ dataDir, kernel, now: () => new Date("2026-12-16T07:00:00.000Z") });
+    await agent.start();
+    try {
+      await agent.postMessage("每天 09:00 调研 苹果", "paused-again");
+      const snap = agent.snapshot();
+      const asked = snap.bubbles.map((bubble) => bubble.body).join("\n");
+      const cards = snap.cards.filter((card) => card.type === "question" && card.payload.source === "daily");
+      assert.equal(posts.length, 0);
+      assert.equal(flows.length, 1);
+      assert.equal(cards.length, 1);
+      assert.equal(cards[0].payload.prompt.includes("Asia/Shanghai") || cards[0].payload.prompt.includes(Intl.DateTimeFormat().resolvedOptions().timeZone), true);
+      assert.equal(cards[0].payload.prompt.includes("目前已暂停"), true);
+      assert.equal(asked.split("目前已暂停").length - 1, 1);
+      assert.equal(asked.includes("已设置每天"), false);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("names this conversation after a retarget instead of calling it the original session", async () => {
+    const { mkdtemp } = require("node:fs/promises");
+    const flows = [];
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = createHttpKernel({
+      origin: "http://core",
+      personalKey: "k",
+      fetch: async (url, init = {}) => {
+        const path = String(url).replace("http://core", "");
+        const method = init.method ?? "GET";
+        if (path === "/v1/me/executors") {
+          return Response.json([{ executor_type: "inst-a", label: "DSH", capabilities: { interactive: true, prompts: true } }]);
+        }
+        if (path.startsWith("/v1/me/inbox")) return Response.json([]);
+        if (path === "/v1/me/flows" && method === "GET") return Response.json(flows);
+        if (path === "/v1/me/flows" && method === "POST") {
+          const row = { id: "flow-" + (flows.length + 1), ...JSON.parse(init.body) };
+          flows.push(row);
+          return Response.json(row);
+        }
+        const patch = path.match(/^\/v1\/me\/flows\/([^/]+)\/report-target$/);
+        if (patch && method === "PATCH") {
+          const row = flows.find((item) => item.id === decodeURIComponent(patch[1]));
+          row.config.report_to = JSON.parse(init.body).report_to;
+          return Response.json(row);
+        }
+        const tryMatch = path.match(/^\/v1\/me\/flows\/([^/]+)\/try$/);
+        if (tryMatch && method === "POST") {
+          const row = flows.find((item) => item.id === decodeURIComponent(tryMatch[1]));
+          return Response.json({ run: { id: "run-try" }, work_item: { id: "work-try" }, report_to: row?.config.report_to ?? null });
+        }
+        if (path.startsWith("/v1/me/schedule-deliveries")) return Response.json({ deliveries: [], cursor: "0" });
+        return Response.json({ error: path }, { status: 404 });
+      },
+    });
+    const agent = new PersonalAgent({ dataDir, kernel, now: () => new Date("2026-12-16T07:00:00.000Z") });
+    await agent.start();
+    try {
+      await agent.postMessage("每天 09:00 调研 苹果", "create-apple");
+      await agent.postMessage("每天 09:00 调研 苹果", "ask-again");
+      const firstCard = agent.snapshot().cards.find((card) => card.type === "question" && card.payload.source === "daily" && card.status === "open");
+      assert.equal(String(firstCard.payload.prompt).includes("「每天 09:00 调研 苹果」"), true);
+      await agent.postMessage("改投到这里", "retarget-here");
+      await agent.poll();
+      await agent.postMessage("每天 09:00 调研 苹果", "ask-after-retarget");
+      const nextCard = agent.snapshot().cards.find((card) => card.type === "question" && card.payload.source === "daily" && card.status === "open");
+      assert.equal(String(nextCard.payload.prompt).includes("报告仍发回这里"), true);
+      assert.equal(String(nextCard.payload.prompt).includes("原来的会话"), false);
+      await agent.postMessage("保留原任务", "keep-here");
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body === "原来的定时调研保持不变，报告仍发回这里。"), true);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("cites a first daily report by the creating request", async () => {
+    const { agent, kernel } = await openAgent();
+    kernel.ensureDailyFlow = async () => ({ outcome: "confirmed", id: "flow-apple", schedule: "每天 09:00" });
+    try {
+      await agent.postMessage("每天 09:00 调研 苹果", "apple-create");
+      const destination = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "apple-create").id;
+      kernel.pushDelivery({
+        key: "flow-apple/1",
+        schedule_id: "flow-apple",
+        run_id: "run-apple",
+        destination_id: destination,
+        request_id: destination,
+        app_id: "regenic.agent",
+        body: "今日结论",
+        disposition: "notify",
+      });
+      await agent.poll();
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body === "今日结论\n\n关于「每天 09:00 调研 苹果」"), true);
+    } finally {
+      agent.close();
+    }
   });
 
   it("cites each retargeted report by its research topic", async () => {
@@ -986,13 +1211,14 @@ describe("personal agent", () => {
     await agent.poll();
     const noted = agent.snapshot().bubbles.find((bubble) => bubble.id === destination);
     assert.match(noted.note, /定时任务 失败：failed/);
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body.includes("定时任务 失败：failed")).length, 1);
     assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("连续失败")), false);
     assert.equal(kernel.starts.length, 1);
     agent.close();
     const restarted = new PersonalAgent({ dataDir, kernel });
     await restarted.start();
     assert.match(restarted.snapshot().bubbles.find((bubble) => bubble.id === destination).note, /定时任务 失败：failed/);
-    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body.includes("定时任务 失败")).length, 0);
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body.includes("定时任务 失败")).length, 1);
     kernel.pushDelivery({
       key: "daily/item-1/run-fail-1",
       schedule_id: "daily",

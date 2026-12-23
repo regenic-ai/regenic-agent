@@ -974,10 +974,10 @@ describe("command lifecycle", () => {
         throw new Error("lost retarget receipt");
       },
     });
-    await assert.rejects(kernel.retargetDailyFlow("flow-1", flow), /lost retarget receipt/);
+    await assert.rejects(kernel.retargetDailyFlow("flow-1", flow, original.config.report_to), /lost retarget receipt/);
     assert.equal(posts, 1);
     assert.equal(rows[0].config.report_to.session_id, "dest-1");
-    const recovered = await kernel.retargetDailyFlow("flow-1", flow);
+    const recovered = await kernel.retargetDailyFlow("flow-1", flow, original.config.report_to);
     assert.equal(recovered.schedule, "每天 09:00");
     assert.equal(recovered.enabled, true);
     assert.equal(posts, 1);
@@ -1403,6 +1403,90 @@ describe("command lifecycle", () => {
     assert.equal(live.config.report_to.session_id, "third-1");
   });
 
+  it("does not overwrite a later address after the confirmed address was empty", async () => {
+    const { dailyRequest, dailyFlow } = require("../dist/daily");
+    const { createHttpKernel } = require("../dist/kernel");
+    const flow = dailyFlow(dailyRequest("每天 09:00 调研 空地址改投"), "dest-1", "inst-a");
+    const cleared = {
+      id: "flow-1",
+      ...dailyFlow(dailyRequest("每天 09:00 调研 空地址改投"), "origin-1", "inst-a"),
+    };
+    delete cleared.config.report_to;
+    const third = {
+      ...cleared,
+      config: {
+        ...cleared.config,
+        report_to: { app_id: "regenic.agent", session_id: "third-1", request_id: "third-1" },
+      },
+    };
+    let live = cleared;
+    let posts = 0;
+    const kernel = createHttpKernel({
+      origin: "http://core",
+      personalKey: "k",
+      fetch: async (_url, init = {}) => {
+        const method = init.method ?? "GET";
+        if (method === "GET") {
+          const snapshot = [live];
+          live = third;
+          return Response.json(snapshot);
+        }
+        posts += 1;
+        const body = JSON.parse(init.body);
+        const expected = body.expected_report_to;
+        const current = live.config.report_to ?? null;
+        const next = body.report_to;
+        const same = (left, right) => {
+          if (left == null && right == null) return true;
+          return left && right
+            && left.app_id === right.app_id
+            && left.session_id === right.session_id
+            && String(left.request_id ?? "") === String(right.request_id ?? "");
+        };
+        if (!same(current, expected) && !same(current, next)) {
+          return Response.json({ error: { code: "daily_address_conflict", message: "原来的定时任务已被其他操作改过，没有改投" } }, { status: 409 });
+        }
+        live = { ...live, config: { ...live.config, report_to: next } };
+        return Response.json(live);
+      },
+    });
+    await assert.rejects(
+      () => kernel.retargetDailyFlow("flow-1", flow, null),
+      /已变化|冲突|改过/,
+    );
+    assert.equal(posts, 0);
+    assert.equal(live.config.report_to.session_id, "third-1");
+  });
+
+  it("retargets from a confirmed empty address when that address is still empty", async () => {
+    const { dailyRequest, dailyFlow } = require("../dist/daily");
+    const { createHttpKernel } = require("../dist/kernel");
+    const flow = dailyFlow(dailyRequest("每天 09:00 调研 空地址写入"), "dest-1", "inst-a");
+    const cleared = {
+      id: "flow-1",
+      ...dailyFlow(dailyRequest("每天 09:00 调研 空地址写入"), "origin-1", "inst-a"),
+    };
+    delete cleared.config.report_to;
+    let live = cleared;
+    let expected;
+    const kernel = createHttpKernel({
+      origin: "http://core",
+      personalKey: "k",
+      fetch: async (_url, init = {}) => {
+        const method = init.method ?? "GET";
+        if (method === "GET") return Response.json([live]);
+        const body = JSON.parse(init.body);
+        expected = body.expected_report_to;
+        live = { ...live, config: { ...live.config, report_to: body.report_to } };
+        return Response.json(live);
+      },
+    });
+    const saved = await kernel.retargetDailyFlow("flow-1", flow, null);
+    assert.equal(expected, null);
+    assert.equal(saved.schedule, "每天 09:00");
+    assert.equal(live.config.report_to.session_id, "dest-1");
+  });
+
   it("refuses retarget when the core has no field-level report-target API", async () => {
     const { dailyRequest, dailyFlow } = require("../dist/daily");
     const { createHttpKernel } = require("../dist/kernel");
@@ -1669,7 +1753,7 @@ describe("command lifecycle", () => {
   });
 
   it("reopens the daily confirmation after a third-party retarget conflict", async () => {
-    const { agent, kernel } = await openAgent();
+    const { agent, kernel, dataDir } = await openAgent();
     let retargets = 0;
     kernel.ensureDailyFlow = async (_flow, options) => {
       if (!options?.create) {
@@ -1706,12 +1790,22 @@ describe("command lifecycle", () => {
     assert.equal(String(bubble.note ?? "").includes("正在创建"), false);
     const openCards = agent.snapshot().cards.filter((card) => card.type === "question" && card.payload.source === "daily" && card.status === "open");
     assert.equal(openCards.length, 1);
-    assert.equal(String(openCards[0].payload.notice ?? "").includes("重新确认"), true);
+    assert.equal(String(openCards[0].payload.prompt).includes("已被其他操作改过"), true);
+    assert.equal(String(openCards[0].payload.notice ?? "").includes("重新确认"), false);
+    assert.deepEqual(bubble.allowed_actions ?? [], []);
+    await assert.rejects(() => agent.retryQueued(bubble.id), /不能重试/);
     kernel.tryDailyFlow = async () => ({ report_to: null });
     await agent.answer(openCards[0].id, [{ id: "choice", selected: ["改投到这里"] }]);
     await agent.poll();
     assert.equal(retargets, 2);
     agent.close();
+    const { AgentStore } = require("../dist/store");
+    const store = new AgentStore(join(dataDir, "agent.db"));
+    const command = store.commandByBubble(bubble.id);
+    assert.equal(command.state, "rejected");
+    assert.equal(command.waiting_reason, "conflict");
+    assert.equal(store.latestAttempt(command.command_id).state, "rejected");
+    store.close();
   });
 
   it("keeps the first daily confirmation card usable after a second card on the same session", async () => {
@@ -1882,8 +1976,9 @@ describe("command lifecycle", () => {
     await agent.acceptMessage("冲突后还能发", "recover-conflict-next");
     await agent.switchExecutor("inst-b");
     await agent.poll();
-    const conflicts = agent.snapshot().bubbles.filter((bubble) => String(bubble.body).includes("没有改投"));
+    const conflicts = agent.snapshot().cards.filter((card) => card.type === "question" && card.payload.source === "daily" && card.status === "open" && String(card.payload.prompt).includes("已被其他操作改过"));
     assert.equal(conflicts.length, 1);
+    assert.equal(agent.snapshot().bubbles.some((bubble) => String(bubble.body).includes("请重新确认")), false);
     assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.client_id === "recover-conflict-next"), true);
     agent.close();
   });
@@ -1920,7 +2015,10 @@ describe("command lifecycle", () => {
     assert.equal(writes, 0);
     const openCards = agent.snapshot().cards.filter((card) => card.type === "question" && card.payload.source === "daily" && card.status === "open");
     assert.equal(openCards.length, 1);
-    assert.equal(String(openCards[0].payload.prompt).includes("third-1"), true);
+    assert.equal(String(openCards[0].payload.prompt).includes("third-1"), false);
+    assert.equal(String(openCards[0].payload.prompt).includes("另一段对话"), true);
+    assert.equal(String(openCards[0].payload.prompt).includes("Asia/Shanghai") || String(openCards[0].payload.prompt).includes(Intl.DateTimeFormat().resolvedOptions().timeZone), true);
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => String(bubble.body).includes("请重新确认")).length, 0);
     await agent.answer(openCards[0].id, [{ id: "choice", selected: ["改投到这里"] }]);
     await agent.poll();
     assert.equal(writes, 1);
@@ -2004,6 +2102,88 @@ describe("command lifecycle", () => {
     agent.close();
   });
 
+  it("asks before creating another daily task after the saved address was cleared", async () => {
+    const { createHttpKernel } = require("../dist/kernel");
+    const { agent, kernel } = await openAgent();
+    const saved = [];
+    const http = createHttpKernel({
+      origin: "http://core",
+      personalKey: "k",
+      fetch: async (url, init = {}) => {
+        const method = init.method ?? "GET";
+        const path = new URL(url).pathname;
+        if (method === "GET") return Response.json(saved);
+        if (method === "PATCH") {
+          const id = decodeURIComponent(path.split("/").at(-2) ?? "");
+          const row = saved.find((item) => item.id === id);
+          const body = JSON.parse(init.body);
+          row.config = { ...row.config, report_to: body.report_to };
+          return Response.json(row);
+        }
+        const row = { id: `flow-${saved.length + 1}`, ...JSON.parse(init.body) };
+        saved.push(row);
+        return Response.json(row);
+      },
+    });
+    kernel.ensureDailyFlow = (flow, options) => http.ensureDailyFlow(flow, options);
+    kernel.retargetDailyFlow = (id, flow, expected) => http.retargetDailyFlow(id, flow, expected);
+    kernel.readDailyFlow = (id) => http.readDailyFlow(id);
+    kernel.tryDailyFlow = async () => ({ report_to: saved[0]?.config.report_to ?? null });
+    await agent.postMessage("每天 09:00 调研 清空后再发", "cleared-create");
+    await agent.poll();
+    assert.equal(saved.length, 1);
+    delete saved[0].config.report_to;
+    await agent.postMessage("每天 09:00 调研 清空后再发", "cleared-again");
+    assert.equal(saved.length, 1);
+    const openCards = agent.snapshot().cards.filter((card) => card.type === "question" && card.payload.source === "daily" && card.status === "open");
+    assert.equal(openCards.length, 1);
+    await agent.answer(openCards[0].id, [{ id: "choice", selected: ["改投到这里"] }]);
+    await agent.poll();
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].config.report_to.app_id, "regenic.agent");
+    assert.equal(Boolean(saved[0].config.report_to.session_id), true);
+    agent.close();
+  });
+
+  it("submits a confirmed empty address as the retarget compare value", async () => {
+    const { agent, kernel } = await openAgent();
+    let expected = "unset";
+    kernel.ensureDailyFlow = async (_flow, options) => {
+      if (!options?.create) {
+        return {
+          outcome: "similar",
+          id: "flow-similar",
+          schedule: "每天 09:00",
+          report_to: { app_id: "regenic.agent", session_id: "origin-1", request_id: "origin-1" },
+        };
+      }
+      return { outcome: "confirmed", id: "flow-new", schedule: "每天 09:00" };
+    };
+    kernel.retargetDailyFlow = async (_id, _flow, original) => {
+      expected = original;
+      if (original !== null) {
+        throw new KernelRequestError(409, "daily_address_conflict", "原来的定时任务已被其他操作改过，没有改投");
+      }
+      return { schedule: "每天 09:00", enabled: true };
+    };
+    kernel.readDailyFlow = async () => ({
+      id: "flow-similar",
+      schedule: "每天 09:00",
+      enabled: true,
+      report_to: null,
+    });
+    kernel.tryDailyFlow = async () => ({ report_to: null });
+    await agent.postMessage("每天 09:00 调研 确认空地址", "empty-cas");
+    await agent.postMessage("改投到这里", "empty-cas-first");
+    const openCards = agent.snapshot().cards.filter((card) => card.type === "question" && card.payload.source === "daily" && card.status === "open");
+    assert.equal(openCards.length, 1);
+    await agent.answer(openCards[0].id, [{ id: "choice", selected: ["改投到这里"] }]);
+    await agent.poll();
+    assert.equal(expected, null);
+    assert.equal(agent.snapshot().bubbles.some((item) => String(item.body).includes("已改投到这里")), true);
+    agent.close();
+  });
+
   it("reports pause when a conflict finds the destination already saved", async () => {
     const { agent, kernel } = await openAgent();
     let dest;
@@ -2020,7 +2200,8 @@ describe("command lifecycle", () => {
       }
       return { outcome: "confirmed", id: "flow-new", schedule: "每天 09:00" };
     };
-    kernel.retargetDailyFlow = async () => {
+    kernel.retargetDailyFlow = async (_id, flow) => {
+      dest = flow.config.report_to;
       throw new KernelRequestError(409, "daily_address_conflict", "原来的定时任务已被其他操作改过，没有改投");
     };
     kernel.readDailyFlow = async () => ({
@@ -2038,6 +2219,68 @@ describe("command lifecycle", () => {
     await agent.poll();
     assert.equal(agent.snapshot().bubbles.some((item) => String(item.body).includes("该任务目前已暂停")), true);
     assert.equal(tries, 0);
+    agent.close();
+  });
+
+  it("treats a conflict as success when the saved address is the frozen retarget target", async () => {
+    const { agent, kernel } = await openAgent();
+    let dest;
+    kernel.ensureDailyFlow = async (_flow, options) => {
+      if (!options?.create) {
+        return {
+          outcome: "similar",
+          id: "flow-similar",
+          schedule: "每天 09:00",
+          report_to: { app_id: "regenic.agent", session_id: "origin-1", request_id: "origin-1" },
+        };
+      }
+      return { outcome: "confirmed", id: "flow-new", schedule: "每天 09:00" };
+    };
+    kernel.retargetDailyFlow = async (_id, flow) => {
+      dest = flow.config.report_to;
+      throw new KernelRequestError(409, "daily_address_conflict", "原来的定时任务已被其他操作改过，没有改投");
+    };
+    kernel.readDailyFlow = async () => ({
+      id: "flow-similar",
+      schedule: "每天 09:00",
+      enabled: true,
+      report_to: dest,
+    });
+    kernel.tryDailyFlow = async () => ({ report_to: dest });
+    await agent.postMessage("每天 09:00 调研 冲突已到冻结目标", "conflict-frozen");
+    await agent.postMessage("改投到这里", "conflict-frozen-retarget");
+    await agent.poll();
+    assert.equal(agent.snapshot().cards.some((card) => card.type === "question" && card.payload.source === "daily" && card.status === "open"), false);
+    assert.equal(agent.snapshot().bubbles.some((item) => String(item.body).includes("已改投到这里")), true);
+    agent.close();
+  });
+
+  it("retargets a similar task from another executor without changing that executor", async () => {
+    const { agent, kernel } = await openAgent();
+    let seen;
+    kernel.ensureDailyFlow = async (_flow, options) => {
+      if (!options?.create) {
+        return {
+          outcome: "similar",
+          id: "flow-similar",
+          schedule: "每天 09:00",
+          report_to: { app_id: "regenic.agent", session_id: "origin-1", request_id: "origin-1" },
+          executor: "inst-a",
+        };
+      }
+      return { outcome: "confirmed", id: "flow-new", schedule: "每天 09:00" };
+    };
+    kernel.retargetDailyFlow = async (_id, flow) => {
+      seen = flow.config.handler.executor_type;
+      return { schedule: "每天 09:00", enabled: true };
+    };
+    kernel.tryDailyFlow = async () => ({ report_to: null });
+    await agent.switchExecutor("inst-b");
+    await agent.postMessage("每天 09:00 调研 跨执行器改投", "cross-exec");
+    await agent.postMessage("改投到这里", "cross-exec-retarget");
+    await agent.poll();
+    assert.equal(seen, "inst-a");
+    assert.equal(agent.snapshot().bubbles.some((item) => String(item.body).includes("没有改投")), false);
     agent.close();
   });
 
@@ -2178,7 +2421,9 @@ describe("command lifecycle", () => {
     assert.equal(writes, 0);
     const openCards = agent.snapshot().cards.filter((card) => card.type === "question" && card.payload.source === "daily" && card.status === "open");
     assert.equal(openCards.length, 1);
-    assert.equal(String(openCards[0].payload.prompt).includes("third-1"), true);
+    assert.equal(String(openCards[0].payload.prompt).includes("third-1"), false);
+    assert.equal(String(openCards[0].payload.prompt).includes("另一段对话"), true);
+    assert.equal(String(openCards[0].payload.prompt).includes("已被其他操作改过"), true);
     await agent.answer(openCards[0].id, [{ id: "choice", selected: ["改投到这里"] }]);
     await agent.poll();
     assert.equal(writes, 1);
@@ -2631,7 +2876,13 @@ class FakeKernel {
   async readDailyFlow(id) {
     const row = (this.dailyRows ?? []).find((item) => item.id === id);
     if (!row) return null;
-    return { id, schedule: row.schedule, enabled: row.config.enabled !== false, report_to: row.config.report_to };
+    return {
+      id,
+      schedule: row.schedule,
+      enabled: row.config.enabled !== false,
+      executor: row.config.handler?.executor_type,
+      report_to: row.config.report_to ?? null,
+    };
   }
 
   complete(runId, summary) {

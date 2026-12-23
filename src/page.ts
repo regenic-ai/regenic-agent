@@ -738,8 +738,10 @@ ${AGENT_PAGE_CSS}  </style>
         const field = custom
           ? '<input data-custom type="text" value="" placeholder="' + (options.length ? "其他" : "填写回答") + '">'
           : "";
-        return '<div data-question="' + escapeAttr(item.id) + '"><div>' + escapeText(item.prompt || "")
-          + "</div>" + choices + field + "</div>";
+        const prompt = item.prompt
+          ? "<div>" + escapeText(item.prompt) + "</div>"
+          : "";
+        return '<div data-question="' + escapeAttr(item.id) + '">' + prompt + choices + field + "</div>";
       }).join("");
       const answerable = items.some((item) => item.id && item.read_only !== true);
       const answer = answerable ? '<button data-act="answer" type="button">回答</button>' : "";

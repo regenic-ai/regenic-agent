@@ -1,4 +1,4 @@
-import { dailyTitleKey } from "./daily";
+import { dailyRequest, dailyTitleKey } from "./daily";
 import type { ScheduleDelivery } from "./kernel";
 import { displayReply } from "./protocol";
 import type { AgentStore, BubbleRecord } from "./store";
@@ -123,9 +123,10 @@ export class DeliverySync {
       const target = this.resolve(row.destination_id, row.schedule_id);
       if (!target.known) continue;
       const title = this.store.meta(dailyTitleKey(row.schedule_id))?.trim() || "";
+      const citation = deliveryCitation(title, row.request_id, target.bubble);
       const text = row.result_kind === "truncated"
-        ? cited(`${visible}\n回答已截断`, title || verifiedRequest(row.request_id, target.bubble))
-        : cited(visible, title || verifiedRequest(row.request_id, target.bubble));
+        ? cited(`${visible}\n回答已截断`, citation)
+        : cited(visible, citation);
       this.store.transaction(() => {
         const current = this.store.delivery(row.key);
         if (!current || current.shown || current.disposition !== "notify" || this.held(current)) return;
@@ -154,8 +155,8 @@ export class DeliverySync {
       const current = this.store.delivery(row.key);
       if (!current || current.shown || current.disposition !== "failed") return;
       this.store.updateDelivery(row.key, { shown: 1 });
-      if (earlier) this.show(body, `b-del-${row.key}`);
-      else if (target.bubble) this.store.updateBubble(target.bubble.id, { note: body });
+      this.show(body, `b-del-${row.key}`);
+      if (!earlier && target.bubble) this.store.updateBubble(target.bubble.id, { note: body });
     });
   }
 
@@ -236,6 +237,12 @@ function holdKey(row: {
     row.schedule_id,
     occurrence,
   ])}`;
+}
+
+function deliveryCitation(title: string, requestId: string | null | undefined, bubble: BubbleRecord | null): string | null {
+  const request = bubble?.body.trim() ?? "";
+  if (request && dailyRequest(request)) return request;
+  return title || verifiedRequest(requestId, bubble);
 }
 
 function verifiedRequest(requestId: string | null | undefined, bubble: BubbleRecord | null): string | null {

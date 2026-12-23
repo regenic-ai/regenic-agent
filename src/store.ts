@@ -527,7 +527,9 @@ export class AgentStore {
     );
     if (patch.waiting_reason !== undefined) {
       const command = this.commandByBubble(id);
-      if (command) this.updateCommand(command.command_id, { waiting_reason: patch.waiting_reason });
+      if (command && command.state !== "accepted" && command.state !== "rejected" && command.state !== "cancelled") {
+        this.updateCommand(command.command_id, { waiting_reason: patch.waiting_reason });
+      }
     }
   }
 
@@ -1091,7 +1093,7 @@ export class AgentStore {
     const result = this.db.prepare(`
       UPDATE commands
       SET state = 'queued', waiting_reason = NULL, next_check_at = NULL
-      WHERE source_message_id = ? AND state = 'rejected'
+      WHERE source_message_id = ? AND state = 'rejected' AND IFNULL(waiting_reason, '') != 'conflict'
     `).run(bubbleId);
     return result.changes === 1;
   }

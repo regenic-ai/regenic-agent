@@ -549,6 +549,9 @@ export class PersonalAgent {
       if (!bubble || bubble.role !== "user") throw new AgentError("这条消息已经不在等待中");
       this.store.backfillCommands();
       const command = this.store.commandByBubble(bubble.id);
+      if (command?.waiting_reason === "conflict") {
+        throw new AgentError("这条现在不能重试");
+      }
       if (command && command.state !== "rejected") {
         if (command.state === "queued" || command.state === "submitting" || command.state === "reconciling" || command.state === "accepted") {
           this.markFollowUp();
@@ -676,6 +679,7 @@ export class PersonalAgent {
           waitingReason: bubble.waiting_reason,
           startRequest: bubble.start_request,
           commandState: command?.state,
+          commandWaitingReason: command?.waiting_reason,
         });
         return {
           ...bubble,
@@ -867,14 +871,27 @@ export class PersonalAgent {
     result: DailyFlowResult | void,
   ): string {
     const zone = operation.flow.config.trigger.timezone;
+    if (result && result.outcome === "paused") {
+      this.rememberDailyTitle(result.id, operation);
+      const schedule = result.schedule ?? `每天 ${operation.time}`;
+      return `已有${schedule}（${zone}）调研，目前已暂停。可在自动化中恢复。`;
+    }
     if (result && result.outcome === "period") {
       this.saveDailyChoice(operation, {
         similarId: result.id,
         kind: "period",
         schedule: result.schedule,
         originalReportTo: result.report_to,
+        taskExecutorId: result.executor,
+        enabled: result.enabled,
+        prompt: this.dailyChoicePrompt(operation, {
+          kind: "period",
+          schedule: result.schedule,
+          enabled: result.enabled,
+          reportTo: result.report_to,
+        }),
       });
-      return `已有${result.schedule}（${zone}）的调研，这和每天 ${operation.time} 不是同一周期，没有改成每天。回复「保留原任务」或「另建一条」。`;
+      return "";
     }
     if (result && result.outcome === "similar") {
       this.saveDailyChoice(operation, {
@@ -882,8 +899,16 @@ export class PersonalAgent {
         kind: "similar",
         schedule: result.schedule ?? `每天 ${operation.time}`,
         originalReportTo: result.report_to,
+        taskExecutorId: result.executor,
+        enabled: result.enabled,
+        prompt: this.dailyChoicePrompt(operation, {
+          kind: "similar",
+          schedule: result.schedule ?? `每天 ${operation.time}`,
+          enabled: result.enabled,
+          reportTo: result.report_to,
+        }),
       });
-      return `已有${result.schedule ?? `每天 ${operation.time}`}（${zone}）的调研，报告仍发回原来的会话。回复「保留原任务」「改投到这里」或「另建一条」。`;
+      return "";
     }
     const confirmed: DailyOperation = {
       ...operation,
@@ -897,6 +922,48 @@ export class PersonalAgent {
       ? result.schedule
       : `每天 ${operation.time}`;
     return `已设置${schedule}（${zone}）调研，配置已保存。可在自动化中管理。`;
+  }
+
+  private dailyChoicePrompt(
+    operation: DailyOperation,
+    input: {
+      kind: "similar" | "period";
+      schedule?: string;
+      enabled?: boolean;
+      reportTo?: DailyOperation["flow"]["config"]["report_to"] | null;
+    },
+  ): string {
+    const zone = operation.flow.config.trigger.timezone;
+    const schedule = input.schedule ?? `每天 ${operation.time}`;
+    const paused = input.enabled === false ? "，目前已暂停" : "";
+    if (input.kind === "period") {
+      return `已有${schedule}（${zone}）的调研${paused}，这和每天 ${operation.time} 不是同一周期，没有改成每天。请选择「保留原任务」或「另建一条」。`;
+    }
+    return `已有${schedule}（${zone}）的调研${paused}，报告仍发回${this.dailyDestinationLabel(input.reportTo?.session_id, "原来的会话", operation.chainId)}。请选择「保留原任务」「改投到这里」或「另建一条」。`;
+  }
+
+  private dailyConflictPrompt(
+    operation: DailyOperation,
+    input: {
+      schedule?: string;
+      enabled?: boolean;
+      reportTo?: DailyOperation["flow"]["config"]["report_to"] | null;
+    },
+  ): string {
+    if (!input.reportTo) return "原来的定时任务已被其他操作改过，请重新确认。";
+    const zone = operation.flow.config.trigger.timezone;
+    const schedule = input.schedule ?? `每天 ${operation.time}`;
+    const paused = input.enabled === false ? "，目前已暂停" : "";
+    const destination = this.dailyDestinationLabel(input.reportTo.session_id, "另一段对话", operation.chainId);
+    return `原来的定时任务已被其他操作改过。已有${schedule}（${zone}）的调研${paused}，报告现在发往${destination}。确认后才会改投到这里。`;
+  }
+
+  private dailyDestinationLabel(sessionId: string | undefined, fallback: string, chainId?: string | null): string {
+    const bubble = sessionId ? this.store.bubble(sessionId) : null;
+    const text = bubble?.body.trim() ?? "";
+    if (text && dailyRequest(text)) return `「${text}」`;
+    if (bubble && chainId && bubble.target_chain_id === chainId) return "这里";
+    return fallback;
   }
 
   private rememberDaily(operation: DailyOperation, flowId?: string, bubbleId?: string): void {
@@ -931,9 +998,10 @@ export class PersonalAgent {
     const latest = this.store.attempt(attempt.attempt_id) ?? attempt;
     if (latest.state !== "submitting" && latest.state !== "reconciling") return;
     const choice = this.choiceForConfirmation(bubbleId);
-    let currentAddress: DailyOperation["flow"]["config"]["report_to"] | undefined;
+    let currentAddress: DailyOperation["flow"]["config"]["report_to"] | null | undefined;
     let currentEnabled: boolean | undefined;
     let currentSchedule: string | undefined;
+    let currentExecutor: string | undefined;
     if (choice?.similar_id && this.kernel.readDailyFlow) {
       let current: Awaited<ReturnType<NonNullable<KernelPort["readDailyFlow"]>>> | undefined;
       try {
@@ -947,15 +1015,16 @@ export class PersonalAgent {
       }
       currentEnabled = current.enabled;
       currentSchedule = current.schedule;
-      if (current.report_to) {
-        currentAddress = {
+      currentExecutor = current.executor;
+      currentAddress = current.report_to
+        ? {
           app_id: current.report_to.app_id,
           session_id: current.report_to.session_id,
           request_id: current.report_to.request_id ?? "",
-        };
-      }
+        }
+        : null;
     }
-    const proposed = choice?.flow?.config?.report_to;
+    const proposed = frozenDailyTarget(latest);
     if (currentAddress && proposed && sameReportTarget(currentAddress, proposed)) {
       const operation = this.commands.dailyOperationFromBubble(bubbleId);
       if (operation) {
@@ -969,8 +1038,9 @@ export class PersonalAgent {
     await this.commitWork(() => {
       const again = this.store.attempt(attempt.attempt_id) ?? latest;
       if (again.state !== "submitting" && again.state !== "reconciling") return;
-      this.committer.rejectDaily(bubbleId, again);
-      if (choice) {
+      this.store.transaction(() => {
+        this.committer.closeDailyConflict(bubbleId, again);
+        if (!choice) return;
         this.commands.clearChoice(choice.choice_id);
         if (choice.card_id) this.store.updateCard(choice.card_id, { status: "expired" });
         const operation = {
@@ -987,13 +1057,23 @@ export class PersonalAgent {
           kind: choice.kind,
           schedule: choice.schedule,
           originalReportTo: currentAddress,
-          prompt: currentAddress
-            ? `报告现在发往 ${currentAddress.session_id}。确认后才会改投到这里。`
-            : "原来的定时任务已被其他操作改过，请重新确认。",
-          notice: "原来的定时任务已被其他操作改过，请重新确认。",
+          taskExecutorId: currentExecutor ?? choice.task_executor_id,
+          prompt: this.dailyConflictPrompt({
+            id: choice.origin_bubble_id,
+            time: choice.time,
+            topic: choice.topic,
+            executorId: choice.executor_id,
+            chainId: choice.chain_id,
+            flow: choice.flow,
+            status: "pending",
+          }, {
+            schedule: currentSchedule ?? choice.schedule,
+            enabled: currentEnabled,
+            reportTo: currentAddress,
+          }),
+          enabled: currentEnabled,
         });
-      }
-      this.system("text", "原来的定时任务已被其他操作改过，没有改投。请重新确认。", null, "daily-conflict-" + attempt.attempt_id);
+      });
     });
   }
 
@@ -1017,7 +1097,7 @@ export class PersonalAgent {
 
   private saveDailyChoice(
     operation: DailyOperation,
-    input: { similarId: string; kind: "similar" | "period"; schedule?: string; originalReportTo?: DailyOperation["flow"]["config"]["report_to"]; prompt?: string; notice?: string },
+    input: { similarId: string; kind: "similar" | "period"; schedule?: string; enabled?: boolean; originalReportTo?: DailyOperation["flow"]["config"]["report_to"] | null; taskExecutorId?: string; prompt?: string; notice?: string },
   ): void {
     const origin = this.store.bubble(operation.id);
     const command = this.store.commandByBubble(operation.id);
@@ -1029,17 +1109,22 @@ export class PersonalAgent {
       origin_bubble_id: operation.id,
       chain_id: chainId,
       executor_id: operation.executorId,
+      ...(input.taskExecutorId ? { task_executor_id: input.taskExecutorId } : {}),
       time: operation.time,
       topic: operation.topic,
       similar_id: input.similarId,
       kind: input.kind,
       ...(input.schedule ? { schedule: input.schedule } : {}),
+      ...(input.enabled === false ? { enabled: false } : input.enabled === true ? { enabled: true } : {}),
       flow: operation.flow,
-      ...(input.originalReportTo ? { original_report_to: input.originalReportTo } : {}),
+      ...(input.originalReportTo !== undefined ? { original_report_to: input.originalReportTo } : {}),
     };
-    const prompt = input.prompt ?? (input.kind === "period"
-      ? `已有${input.schedule}的调研，这和每天 ${operation.time} 不是同一周期。`
-      : `已有${input.schedule ?? `每天 ${operation.time}`}的调研，报告仍发回原来的会话。`);
+    const prompt = input.prompt ?? this.dailyChoicePrompt(operation, {
+      kind: input.kind,
+      schedule: input.schedule,
+      enabled: input.enabled,
+      reportTo: input.originalReportTo ?? undefined,
+    });
     const bubble = this.system("card", prompt, null);
     const cardId = `card-${this.createId()}`;
     choice.card_id = cardId;
@@ -1061,7 +1146,7 @@ export class PersonalAgent {
         options: dailyChoiceOptions(input.kind),
         items: [{
           id: "choice",
-          prompt,
+          prompt: "",
           options: dailyChoiceOptions(input.kind),
           multi: false,
           custom: false,
@@ -1139,8 +1224,11 @@ export class PersonalAgent {
     const executor = selectExecutor(this.executors, choice.executor_id);
     if (!daily || !executor) return false;
     if (phrase === "保留原任务" || (phrase === "改投到这里" && choice.kind === "period")) {
+      const destination = this.dailyDestinationLabel(choice.original_report_to?.session_id, "原来的会话", choice.chain_id);
       const reply = phrase === "保留原任务"
-        ? "原来的定时调研保持不变，报告仍发回原来的会话。"
+        ? (choice.enabled === false
+          ? `原来的定时调研保持暂停，报告仍发回${destination}。`
+          : `原来的定时调研保持不变，报告仍发回${destination}。`)
         : `这个任务是${choice.schedule ?? "另一个周期"}，和每天 ${choice.time} 不是同一周期，没有改投。`;
       if (phrase === "保留原任务") this.clearDailyChoice(choice);
       this.store.transaction(() => {
@@ -1151,9 +1239,10 @@ export class PersonalAgent {
       return true;
     }
     const operation = this.commands.dailyOperationFor(daily, bubble.id, choice.executor_id);
+    const taskExecutorId = choice.task_executor_id ?? choice.executor_id;
     const flow = phrase === "另建一条"
       ? dailyFlow(daily, bubble.id, choice.executor_id)
-      : dailyFlow(daily, bubble.id, choice.executor_id);
+      : dailyFlow(daily, bubble.id, taskExecutorId);
     const attempt = claimDaily(this.store, bubble, { ...operation, flow, executorId: choice.executor_id, chainId: choice.chain_id }, {
       kind: phrase === "另建一条" ? "recreate" : "retarget",
       flow,
@@ -1195,7 +1284,7 @@ export class PersonalAgent {
     if (saved && "enabled" in saved && saved.enabled === false) {
       return "已将报告改投到这里。该任务目前已暂停，恢复运行后才会发送报告。";
     }
-    return `配置已保存。${schedule} 的任务已改投到这里。`;
+    return `配置已保存。${schedule}（${operation.flow.config.trigger.timezone}）的任务已改投到这里。`;
   }
 
   private queueDailyTry(bubbleId: string, operation: DailyOperation, flowId: string): void {
@@ -1210,7 +1299,9 @@ export class PersonalAgent {
     const expected = payload.reportTo ?? payload.flow.config.report_to;
     const report = result?.report_to;
     if (!report) return "";
-    return sameReportTarget(report, expected) ? "这次执行的报告会发往这里。" : "这次执行没有发往这里。";
+    return sameReportTarget(report, expected)
+      ? "已马上试跑一次。这次执行的报告会发往这里。"
+      : "已马上试跑一次。这次执行没有发往这里。";
   }
 
   private async pump(): Promise<void> {
@@ -3491,6 +3582,15 @@ function progressLine(items: RunItemView[]): string | undefined {
   if (transcript.body.activity === "working") return "进行中";
   if (transcript.body.activity === "awaiting_user") return "等你回复";
   return undefined;
+}
+
+function frozenDailyTarget(attempt: AttemptRecord): DailyOperation["flow"]["config"]["report_to"] | undefined {
+  try {
+    const payload = JSON.parse(attempt.payload) as { flow?: DailyOperation["flow"] };
+    return payload.flow?.config?.report_to;
+  } catch {
+    return undefined;
+  }
 }
 
 function sameReportAddress(
