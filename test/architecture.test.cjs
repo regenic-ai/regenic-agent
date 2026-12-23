@@ -117,6 +117,10 @@ describe("architecture boundaries", () => {
 
   it("observes each run independently and keeps the origin message on a try-run", () => {
     assert.equal(source("agent.ts").includes("observeOneRun"), true);
+    assert.equal(source("agent.ts").includes("startObserveRun"), true);
+    assert.equal(source("agent.ts").includes("waitForObserves"), true);
+    assert.equal(source("kernel.ts").includes("/report-target"), true);
+    assert.equal(source("kernel.ts").includes("PATCH"), true);
     assert.equal(source("command-dispatcher.ts").includes("origin_bubble_id"), true);
     assert.equal(source("receipt-reconciler.ts").includes("origin_bubble_id"), true);
   });

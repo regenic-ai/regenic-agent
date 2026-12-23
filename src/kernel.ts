@@ -312,13 +312,18 @@ export function createHttpKernel(options: {
       if (assertRetargetable(current) === "done") return { schedule: scheduleOf(current) };
       current = await readCurrent();
       if (assertRetargetable(current) === "done") return { schedule: scheduleOf(current) };
-      const config = asRecord(asRecord(current).config);
       try {
-        const saved = await call(request, origin, options.personalKey, "POST", `/v1/me/flows/${encodeURIComponent(id)}`, {
-          name: stringField(asRecord(current).name) || flow.name,
-          config: { ...config, report_to: flow.config.report_to },
-          ...(original ? { expected_report_to: original } : {}),
-        });
+        const saved = await call(
+          request,
+          origin,
+          options.personalKey,
+          "PATCH",
+          `/v1/me/flows/${encodeURIComponent(id)}/report-target`,
+          {
+            expected_report_to: original ?? reportAddressOf(current) ?? null,
+            report_to: flow.config.report_to,
+          },
+        );
         if (!sameDailyAddress(saved, flow) || !sameDailyShape(saved, flow, true)) {
           throw new Error("核心未确认改投后的地址");
         }
@@ -326,6 +331,9 @@ export function createHttpKernel(options: {
       } catch (error) {
         if (isDailyAddressConflict(error) || (error instanceof KernelRequestError && error.httpStatus === 409 && /改过|conflict/i.test(error.message))) {
           throw dailyAddressConflict();
+        }
+        if (error instanceof KernelRequestError && (error.httpStatus === 404 || error.httpStatus === 405)) {
+          throw new Error("核心不支持安全改投，没有改投");
         }
         throw error;
       }
@@ -550,7 +558,7 @@ async function call(
   request: typeof fetch,
   origin: string,
   personalKey: string,
-  method: "GET" | "POST",
+  method: "GET" | "POST" | "PATCH",
   path: string,
   payload?: unknown,
 ): Promise<unknown> {

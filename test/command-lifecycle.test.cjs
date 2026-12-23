@@ -967,7 +967,10 @@ describe("command lifecycle", () => {
         if (method === "GET") return Response.json(rows);
         posts += 1;
         const body = JSON.parse(init.body);
-        rows = [{ id: "flow-1", name: body.name, config: body.config }];
+        rows = [{
+          ...rows[0],
+          config: { ...rows[0].config, report_to: body.report_to },
+        }];
         throw new Error("lost retarget receipt");
       },
     });
@@ -1184,6 +1187,33 @@ describe("command lifecycle", () => {
     agent.close();
   });
 
+  it("shows a later answer on another session while a run read stays hung", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.switchExecutor("inst-b");
+    await agent.postMessage("A 正在执行", "hang-later-a");
+    const runA = kernel.starts.find((item) => item.task.includes("A 正在执行")).returned.run_id;
+    await agent.switchExecutor("inst-a");
+    await agent.postMessage("B 正在执行", "hang-later-b");
+    const runB = kernel.starts.find((item) => item.task.includes("B 正在执行")).returned.run_id;
+    let release;
+    kernel.holdGetRun = new Promise((resolve) => { release = resolve; });
+    kernel.holdGetRunId = runA;
+    const observing = agent.poll();
+    try {
+      await waitFor(() => kernel.getRunHeld);
+      kernel.complete(runB, "SAY\nB 稍后的回答");
+      await agent.poll();
+      await waitFor(() => agent.snapshot().bubbles.some((bubble) => bubble.body === "B 稍后的回答"));
+      assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "hang-later-b")?.turn_state, "done");
+    } finally {
+      release();
+      kernel.holdGetRun = null;
+      kernel.holdGetRunId = null;
+      await observing;
+      agent.close();
+    }
+  });
+
   it("starts another session while an item read is still hanging", async () => {
     const { agent, kernel } = await openAgent();
     await agent.switchExecutor("inst-b");
@@ -1315,12 +1345,12 @@ describe("command lifecycle", () => {
         const body = JSON.parse(init.body);
         const expected = body.expected_report_to;
         const current = live.config.report_to;
-        const next = body.config.report_to;
+        const next = body.report_to;
         const same = (left, right) => left && right && left.app_id === right.app_id && left.session_id === right.session_id;
         if (!same(current, expected) && !same(current, next)) {
           return Response.json({ error: { code: "daily_address_conflict", message: "原来的定时任务已被其他操作改过，没有改投" } }, { status: 409 });
         }
-        live = { id: "flow-1", name: body.name, config: body.config };
+        live = { ...live, config: { ...live.config, report_to: next } };
         return Response.json(live);
       },
     });
@@ -1330,6 +1360,32 @@ describe("command lifecycle", () => {
     );
     assert.equal(posts, 1);
     assert.equal(live.config.report_to.session_id, "third-1");
+  });
+
+  it("refuses retarget when the core has no field-level report-target API", async () => {
+    const { dailyRequest, dailyFlow } = require("../dist/daily");
+    const { createHttpKernel } = require("../dist/kernel");
+    const flow = dailyFlow(dailyRequest("每天 09:00 调研 改投旧核"), "dest-1", "inst-a");
+    const original = {
+      id: "flow-1",
+      ...dailyFlow(dailyRequest("每天 09:00 调研 改投旧核"), "origin-1", "inst-a"),
+    };
+    let posts = 0;
+    const kernel = createHttpKernel({
+      origin: "http://core",
+      personalKey: "k",
+      fetch: async (url, init = {}) => {
+        const method = init.method ?? "GET";
+        if (method === "GET") return Response.json([original]);
+        posts += 1;
+        return Response.json({ error: { code: "not_found", message: "missing" } }, { status: 404 });
+      },
+    });
+    await assert.rejects(
+      () => kernel.retargetDailyFlow("flow-1", flow, original.config.report_to),
+      /不支持安全改投/,
+    );
+    assert.equal(posts, 1);
   });
 
   it("reopens the daily confirmation after a third-party retarget conflict", async () => {

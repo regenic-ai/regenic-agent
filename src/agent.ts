@@ -114,6 +114,7 @@ export class PersonalAgent {
   private readonly reconcileLoop: IndependentLoop;
   private readonly deliveryLoop: IndependentLoop;
   private observeBlocked = 0;
+  private readonly observingRuns = new Map<string, Promise<void>>();
   private followUp = false;
   private followSeq = 0;
   private waitedFollow = 0;
@@ -335,16 +336,18 @@ export class PersonalAgent {
   }
 
   async poll(): Promise<void> {
-    const observeHung = this.observeBlocked > 0;
     if (!this.holdReceiptHorizon) {
       this.receiptHorizon = this.pendingReceiptIds();
       this.knownAttempts = this.knownAttemptIds();
     }
+    const observeInFlight = this.observeLoop.current;
     this.kick();
     await this.waitLoop(this.dispatchLoop);
     await this.waitLoop(this.reconcileLoop);
     await this.waitLoop(this.deliveryLoop);
-    if (!observeHung) await this.waitLoop(this.observeLoop);
+    if (observeInFlight) await observeInFlight;
+    await this.waitLoop(this.observeLoop, false);
+    await this.waitForObserves();
     this.includeRecoveredReceipts();
     this.reconcileLoop.kick();
     await this.waitLoop(this.reconcileLoop);
@@ -725,12 +728,9 @@ export class PersonalAgent {
     }
     const openRuns = this.store.openRuns();
     const snapshotRuns = await this.liveRunsToSnapshot(openRuns);
-    await Promise.all(snapshotRuns.map((run) => this.observeOneRun(run)));
+    for (const run of snapshotRuns) this.startObserveRun(run);
     this.recoverIdleClaims();
     this.store.reopenAcceptedStartsWithoutRun();
-    await this.syncMovedItems();
-    await this.projectSourceActivities();
-    await this.continueProtocolAnswers();
   }
 
   /**
@@ -1340,6 +1340,40 @@ export class PersonalAgent {
    * share this plan. A quiet notice is not a completion boundary.
    */
   /**
+   * Start one run's observe without waiting for sibling runs. A hung read stays
+   * in flight on this run so the next poll can still refresh the others.
+   */
+  private startObserveRun(run: RunRecord): void {
+    if (this.observingRuns.has(run.run_id) || this.closed) return;
+    const work = this.enqueue(async () => {
+      if (this.closed) return;
+      await this.observeOneRun(run);
+    }).finally(() => {
+      if (this.observingRuns.get(run.run_id) === work) this.observingRuns.delete(run.run_id);
+    });
+    this.observingRuns.set(run.run_id, work);
+  }
+
+  private async waitForObserves(): Promise<void> {
+    while (this.observingRuns.size > 0) {
+      const waiting = [...this.observingRuns.entries()]
+        .filter(([runId]) => !this.runReadInFlight(runId))
+        .map(([, work]) => work);
+      if (waiting.length === 0) return;
+      await Promise.race([
+        ...waiting,
+        new Promise<void>((resolve) => { setTimeout(resolve, 10); }),
+      ]);
+    }
+  }
+
+  private runReadInFlight(runId: string): boolean {
+    if (this.runtime.busy(`getRun:${runId}`)) return true;
+    const run = this.store.run(runId);
+    return !!run && this.runtime.busy(`listItems:${runId}:${run.items_cursor}`);
+  }
+
+  /**
    * Snapshot, item page, and projection for one run. A hung read stays on this
    * run. Sibling runs commit as soon as their own replies arrive.
    */
@@ -1348,20 +1382,25 @@ export class PersonalAgent {
     try {
       snapshot = await this.io(`getRun:${run.run_id}`, () => this.kernel.getRun(run.run_id));
     } catch (error) {
+      if (this.closed) return;
       await this.settleObserveError(run, error);
       return;
     }
+    if (this.closed) return;
     const local = this.store.run(run.run_id) ?? run;
     const status = snapshot.status ?? local.status;
     try {
       const readable = await this.liveRunsToRead([{ ...local, status }]);
+      if (this.closed) return;
       await this.observe(snapshot, readable.has(run.run_id));
     } catch (error) {
+      if (this.closed) return;
       await this.settleObserveError(this.store.run(run.run_id) ?? run, error);
     }
   }
 
   private async settleObserveError(run: RunRecord, error: unknown): Promise<void> {
+    if (this.closed) return;
     const current = this.store.run(run.run_id) ?? run;
     if (error instanceof KernelRequestError && error.httpStatus === 404 && !current.applied) {
       if (current.summary && mayExecute(resolveOutcome(current))) await this.applyText(current, current.summary);
@@ -3155,6 +3194,14 @@ export class PersonalAgent {
         this.followUp = false;
         await this.refreshOpenRuns();
       } while (this.followUp && !this.closed);
+    });
+    await this.waitForObserves();
+    if (this.closed) return;
+    await this.enqueue(async () => {
+      if (this.closed) return;
+      await this.syncMovedItems();
+      await this.projectSourceActivities();
+      await this.continueProtocolAnswers();
     });
     if (!this.closed) this.dispatchLoop.kick();
   }
