@@ -142,14 +142,14 @@ export class ConversationLoop {
       if (command.waiting_reason === "verify") continue;
       const payload = command.payload ? JSON.parse(command.payload) as DailyAttemptPayload : null;
       if (!payload?.bubbleId || !payload.flow) continue;
-      const origin = this.host.store.bubble(payload.bubbleId);
+      const origin = this.host.store.bubble(payload.origin_bubble_id ?? payload.bubbleId);
       if (!origin || origin.turn_state === "cancelled") continue;
       const attempt = claimDaily(this.host.store, {
         ...origin,
         id: command.source_message_id,
         client_request_id: command.client_request_id,
       }, {
-        id: payload.bubbleId,
+        id: payload.origin_bubble_id ?? payload.bubbleId,
         time: payload.time,
         topic: payload.topic,
         executorId: payload.executorId,
@@ -157,7 +157,7 @@ export class ConversationLoop {
         status: "confirmed",
       }, payload);
       if (!attempt) continue;
-      this.launchDailyTry(payload.bubbleId, payload, attempt);
+      this.launchDailyTry(payload.origin_bubble_id ?? payload.bubbleId, payload, attempt);
     }
   }
 

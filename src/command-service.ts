@@ -175,6 +175,7 @@ export class CommandService {
       flow: operation.flow,
       executorId: operation.executorId,
       bubbleId,
+      origin_bubble_id: bubbleId,
       clientRequestId: commandId,
       time: operation.time,
       topic: operation.topic,

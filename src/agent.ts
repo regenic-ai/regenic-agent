@@ -725,36 +725,7 @@ export class PersonalAgent {
     }
     const openRuns = this.store.openRuns();
     const snapshotRuns = await this.liveRunsToSnapshot(openRuns);
-    const observed = await Promise.all(snapshotRuns.map(async (run) => {
-      try {
-        return { run, snapshot: await this.io(`getRun:${run.run_id}`, () => this.kernel.getRun(run.run_id)) };
-      } catch (error) {
-        return { run, error };
-      }
-    }));
-    const readable = await this.liveRunsToRead(observed.map((item) => {
-      const local = this.store.run(item.run.run_id) ?? item.run;
-      if ("snapshot" in item && item.snapshot) return { ...local, status: item.snapshot.status };
-      return local;
-    }));
-    for (const item of observed) {
-      try {
-        if ("snapshot" in item && item.snapshot) {
-          await this.observe(item.snapshot, readable.has(item.run.run_id));
-          continue;
-        }
-        throw "error" in item ? item.error : new Error("运行快照缺失");
-      } catch (error) {
-        const current = this.store.run(item.run.run_id) ?? item.run;
-        if (error instanceof KernelRequestError && error.httpStatus === 404 && !current.applied) {
-          if (current.summary && mayExecute(resolveOutcome(current))) await this.applyText(current, current.summary);
-          this.finishRun(current);
-          this.store.updateRun(current.run_id, { status: "failed", applied: 1 });
-        } else if (TERMINAL.has(current.status) && !current.applied) {
-          this.noteApplyWait(current, error);
-        }
-      }
-    }
+    await Promise.all(snapshotRuns.map((run) => this.observeOneRun(run)));
     this.recoverIdleClaims();
     this.store.reopenAcceptedStartsWithoutRun();
     await this.syncMovedItems();
@@ -1368,6 +1339,39 @@ export class PersonalAgent {
    * Empty recovery, wakes, unfinished pages, retries, and the quiet rotation
    * share this plan. A quiet notice is not a completion boundary.
    */
+  /**
+   * Snapshot, item page, and projection for one run. A hung read stays on this
+   * run. Sibling runs commit as soon as their own replies arrive.
+   */
+  private async observeOneRun(run: RunRecord): Promise<void> {
+    let snapshot: RunSnapshot | undefined;
+    try {
+      snapshot = await this.io(`getRun:${run.run_id}`, () => this.kernel.getRun(run.run_id));
+    } catch (error) {
+      await this.settleObserveError(run, error);
+      return;
+    }
+    const local = this.store.run(run.run_id) ?? run;
+    const status = snapshot.status ?? local.status;
+    try {
+      const readable = await this.liveRunsToRead([{ ...local, status }]);
+      await this.observe(snapshot, readable.has(run.run_id));
+    } catch (error) {
+      await this.settleObserveError(this.store.run(run.run_id) ?? run, error);
+    }
+  }
+
+  private async settleObserveError(run: RunRecord, error: unknown): Promise<void> {
+    const current = this.store.run(run.run_id) ?? run;
+    if (error instanceof KernelRequestError && error.httpStatus === 404 && !current.applied) {
+      if (current.summary && mayExecute(resolveOutcome(current))) await this.applyText(current, current.summary);
+      this.finishRun(current);
+      this.store.updateRun(current.run_id, { status: "failed", applied: 1 });
+      return;
+    }
+    if (TERMINAL.has(current.status) && !current.applied) this.noteApplyWait(current, error);
+  }
+
   /**
    * Choose which live snapshots to refresh this poll.
    * A first snapshot, a terminal apply, a wake, and the quiet rotation share

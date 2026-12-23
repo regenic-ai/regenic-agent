@@ -1070,6 +1070,14 @@ describe("command lifecycle", () => {
     const after = readCommands(dataDir);
     assert.equal(after.find((row) => String(row.source_message_id).startsWith("try:"))?.operation, "daily-try");
     assert.equal(after.find((row) => String(row.source_message_id).startsWith("try:"))?.state, "accepted");
+    const origin = restarted.snapshot().bubbles.find((bubble) => bubble.client_id === "daily-try-id-create");
+    assert.equal(origin.turn_state, "done");
+    const attempts = readAttempts(dataDir);
+    const tryAttempt = attempts.find((row) => row.operation === "daily-try");
+    const payload = JSON.parse(tryAttempt.payload);
+    assert.equal(payload.bubbleId, origin.id);
+    assert.equal(payload.origin_bubble_id, origin.id);
+    assert.equal(String(payload.bubbleId).startsWith("try:"), false);
     restarted.close();
   });
 
@@ -1148,6 +1156,31 @@ describe("command lifecycle", () => {
     kernel.holdGetRunId = null;
     await observing;
     await pumping;
+    agent.close();
+  });
+
+  it("shows another session's answer while a run read is still hanging", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.switchExecutor("inst-b");
+    await agent.postMessage("A 正在执行", "hang-answer-a");
+    const runA = kernel.starts.find((item) => item.task.includes("A 正在执行")).returned.run_id;
+    await agent.switchExecutor("inst-a");
+    await agent.postMessage("B 正在执行", "hang-answer-b");
+    const runB = kernel.starts.find((item) => item.task.includes("B 正在执行")).returned.run_id;
+    kernel.complete(runB, "SAY\nB 的回答");
+    let release;
+    kernel.holdGetRun = new Promise((resolve) => { release = resolve; });
+    kernel.holdGetRunId = runA;
+    const observing = agent.poll();
+    await waitFor(() => kernel.getRunHeld);
+    await waitFor(() => agent.snapshot().bubbles.some((bubble) => bubble.body === "B 的回答"));
+    assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "hang-answer-b")?.turn_state, "done");
+    await agent.postMessage("C 新消息", "hang-answer-c");
+    assert.equal(kernel.starts.some((item) => item.task.includes("C 新消息")), true);
+    release();
+    kernel.holdGetRun = null;
+    kernel.holdGetRunId = null;
+    await observing;
     agent.close();
   });
 
@@ -1699,6 +1732,14 @@ function readCommands(dataDir) {
   const db = new DatabaseSync(join(dataDir, "agent.db"));
   db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
   const rows = db.prepare("SELECT operation, state, source_message_id FROM commands").all();
+  db.close();
+  return rows;
+}
+
+function readAttempts(dataDir) {
+  const db = new DatabaseSync(join(dataDir, "agent.db"));
+  db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  const rows = db.prepare("SELECT operation, state, payload FROM attempts").all();
   db.close();
   return rows;
 }

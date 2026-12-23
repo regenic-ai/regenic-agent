@@ -337,25 +337,55 @@ export class AgentStore {
     this.transaction(() => {
       for (const command of this.commands()) {
         const trySource = command.source_message_id.startsWith("try:");
-        let payload: { kind?: string; flowId?: string; commandId?: string } | null = null;
+        const originFromSource = trySource ? command.source_message_id.slice("try:".length) : "";
+        let payload: { kind?: string; flowId?: string; commandId?: string; bubbleId?: string; origin_bubble_id?: string } | null = null;
         if (command.payload) {
           try {
-            payload = JSON.parse(command.payload) as { kind?: string; flowId?: string; commandId?: string };
+            payload = JSON.parse(command.payload) as { kind?: string; flowId?: string; commandId?: string; bubbleId?: string; origin_bubble_id?: string };
           } catch {
             payload = null;
           }
         }
+        const originId = payload?.origin_bubble_id
+          || (payload?.bubbleId && !payload.bubbleId.startsWith("try:") ? payload.bubbleId : "")
+          || originFromSource;
+        const origin = originId ? this.bubble(originId) : null;
         const tryPayload = payload?.kind === "try";
         if (!trySource && !tryPayload && command.operation !== "daily-try") continue;
         const complete = trySource
           && tryPayload
           && Boolean(payload?.flowId)
-          && Boolean(command.client_request_id);
+          && Boolean(command.client_request_id)
+          && Boolean(origin);
         if (complete) {
           if (command.operation !== "daily-try") {
             this.updateCommand(command.command_id, { operation: "daily-try", waiting_reason: command.waiting_reason === "verify" ? null : command.waiting_reason });
           }
+          const repaired = {
+            ...payload,
+            bubbleId: originId,
+            origin_bubble_id: originId,
+          };
+          this.updateCommand(command.command_id, { payload: JSON.stringify(repaired) });
           this.db.prepare(`UPDATE attempts SET operation = 'daily-try' WHERE command_id = ? AND operation != 'daily-try'`).run(command.command_id);
+          for (const attempt of this.attempts().filter((row) => row.command_id === command.command_id)) {
+            let attemptPayload: { kind?: string; bubbleId?: string; origin_bubble_id?: string } | null = null;
+            try {
+              attemptPayload = JSON.parse(attempt.payload) as { kind?: string; bubbleId?: string; origin_bubble_id?: string };
+            } catch {
+              attemptPayload = null;
+            }
+            if (!attemptPayload) continue;
+            if (attemptPayload.bubbleId === originId && attemptPayload.origin_bubble_id === originId) continue;
+            this.db.prepare(`UPDATE attempts SET payload = ? WHERE attempt_id = ?`).run(JSON.stringify({
+              ...attemptPayload,
+              bubbleId: originId,
+              origin_bubble_id: originId,
+            }), attempt.attempt_id);
+          }
+          if (command.state === "accepted" && origin && origin.turn_state !== "cancelled" && origin.turn_state !== "done") {
+            this.setTurn(originId, "done");
+          }
           continue;
         }
         if (command.state === "accepted" || command.state === "cancelled" || command.state === "rejected") continue;

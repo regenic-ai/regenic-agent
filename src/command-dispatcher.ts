@@ -55,6 +55,7 @@ export interface DailyAttemptPayload {
   reportTo?: DailyOperation["flow"]["config"]["report_to"];
   originalReportTo?: DailyOperation["flow"]["config"]["report_to"];
   choiceId?: string;
+  origin_bubble_id?: string;
 }
 
 /** Persist the daily-create claim and frozen flow before the kernel call. */
@@ -64,12 +65,14 @@ export function claimDaily(
   operation: DailyOperation,
   extra: Partial<DailyAttemptPayload> = {},
 ): AttemptRecord | null {
+  const originBubbleId = extra.origin_bubble_id ?? extra.bubbleId ?? bubble.id;
   const payload = JSON.stringify({
     kind: extra.kind ?? "create",
     flow: extra.flow ?? operation.flow,
     executorId: operation.executorId,
-    bubbleId: bubble.id,
-    clientRequestId: bubble.client_request_id ?? `turn-${bubble.id}`,
+    bubbleId: originBubbleId,
+    origin_bubble_id: originBubbleId,
+    clientRequestId: extra.clientRequestId ?? bubble.client_request_id ?? `turn-${bubble.id}`,
     time: operation.time,
     topic: operation.topic,
     similarId: extra.similarId,

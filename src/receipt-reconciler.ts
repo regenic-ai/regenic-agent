@@ -203,7 +203,8 @@ export class ReceiptReconciler {
 
   private async checkDailyTry(attempt: AttemptRecord): Promise<void> {
     const payload = JSON.parse(attempt.payload) as DailyAttemptPayload;
-    if (!payload.bubbleId || !payload.flowId) {
+    const originId = payload.origin_bubble_id ?? payload.bubbleId;
+    if (!originId || !payload.flowId) {
       await this.host.commit(() => this.backoff(attempt));
       return;
     }
@@ -214,14 +215,14 @@ export class ReceiptReconciler {
         dispatchDaily(this.dispatchHost(), attempt, "background"),
         timeoutMs,
       ));
-      await this.host.commit(() => this.host.commitDailyTry(payload.bubbleId, payload, result as DailyTryResult | void, attempt));
+      await this.host.commit(() => this.host.commitDailyTry(originId, payload, result as DailyTryResult | void, attempt));
     } catch (error) {
       const timeout = error instanceof Error && error.message === "receipt timeout";
       if (!timeout) {
-        await this.host.commit(() => this.host.commitDailyTry(payload.bubbleId, payload, undefined, attempt, error));
+        await this.host.commit(() => this.host.commitDailyTry(originId, payload, undefined, attempt, error));
         return;
       }
-      await this.host.commit(() => this.host.holdDaily(payload.bubbleId, attempt, error));
+      await this.host.commit(() => this.host.holdDaily(originId, attempt, error));
     }
   }
 
