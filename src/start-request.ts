@@ -27,5 +27,8 @@ export function parseStartRequest(raw: string): StartRunInput | null {
     clientRequestId: parsed.clientRequestId,
     ...(context ? { context } : {}),
     ...(parsed.continue ? { continue: true } : {}),
+    ...(parsed.origin?.session_id
+      ? { origin: { session_id: parsed.origin.session_id, ...(parsed.origin.request_id ? { request_id: parsed.origin.request_id } : {}) } }
+      : {}),
   };
 }

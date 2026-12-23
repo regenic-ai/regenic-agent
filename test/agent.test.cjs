@@ -14,6 +14,28 @@ const { validateAnswers } = require("../dist/questions");
 const { startAgentServer } = require("../dist/server");
 
 describe("personal agent", () => {
+  it("sends a spoken daily request through a normal run when schedule tools are available", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    const flows = [];
+    kernel.scheduleTools = async () => true;
+    kernel.ensureDailyFlow = async (flow) => { flows.push(flow); };
+    kernel.listScheduleOperations = async () => [];
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await agent.start();
+    try {
+      await agent.postMessage("每天早上九点帮我调研 Regenic", "spoken-daily");
+      assert.equal(flows.length, 0);
+      assert.equal(kernel.starts.length, 1);
+      assert.match(kernel.starts[0].task, /每天早上九点帮我调研 Regenic/);
+      assert.equal(kernel.starts[0].origin.session_id, agent.snapshot().bubbles.find((bubble) => bubble.client_id === "spoken-daily").id);
+    } finally { agent.close(); }
+  });
+
   it("creates one local-time research flow addressed to the original message", async () => {
     const { agent, kernel } = await openAgent();
     const flows = [];

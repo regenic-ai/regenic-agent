@@ -17,7 +17,9 @@ export interface QuestionAnswer {
 }
 
 export interface QuestionPayload {
-  source: "run" | "protocol" | "daily";
+  source: "run" | "protocol" | "daily" | "schedule";
+  proposal_id?: string;
+  version?: number;
   choice_id?: string;
   task_id: string | null;
   chain_id: string | null;

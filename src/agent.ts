@@ -12,7 +12,7 @@ import { adoptExecutor, chainDay, openFrontChain } from "./conversation-router";
 import { liveItemCursors, openItemCursors, runsToRead, type ItemCursor } from "./conversation-sync";
 import { DELIVERY_READ_LIMIT, DeliverySync } from "./delivery-sync";
 import { deliveryFeedAction, nextDeliveryDelay } from "./delivery-state";
-import { KernelRequestError, sameReportTarget, sourceClaim, sourceOutputUnresolved, sourceRequestId, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type DailyFlowResult, type DailyTryResult, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type StartRunInput } from "./kernel";
+import { KernelRequestError, sameReportTarget, sourceClaim, sourceOutputUnresolved, sourceRequestId, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type DailyFlowResult, type DailyTryResult, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type ScheduleToolReceipt, type StartRunInput } from "./kernel";
 import type { EntryProjection } from "./projection";
 import { MessageProjector, collectResults } from "./message-projector";
 import { nextTaskFace } from "./task-state";
@@ -109,6 +109,7 @@ export class PersonalAgent {
   private knownAttempts = new Set<string>();
   private holdReceiptHorizon = false;
   private closed = false;
+  private scheduleTools = false;
   private readonly dispatchLoop: IndependentLoop;
   private readonly observeLoop: IndependentLoop;
   private readonly reconcileLoop: IndependentLoop;
@@ -216,6 +217,7 @@ export class PersonalAgent {
       system: (kind, body, taskId, id) => this.system(kind, body, taskId, id),
       acceptLocalCommand: (bubbleId) => this.acceptLocalCommand(bubbleId),
       currentRoute: () => this.currentRoute(),
+      scheduleTools: () => this.scheduleTools,
       now: () => this.now(),
     });
   }
@@ -236,6 +238,7 @@ export class PersonalAgent {
     this.recoverUnresolved();
     this.recoverLaterMessages();
     this.recoverClosedContinues();
+    await this.refreshScheduleTools();
     await this.poll();
   }
 
@@ -340,6 +343,7 @@ export class PersonalAgent {
   }
 
   async poll(): Promise<void> {
+    await this.refreshScheduleTools();
     if (!this.holdReceiptHorizon) {
       this.receiptHorizon = this.pendingReceiptIds();
       this.knownAttempts = this.knownAttemptIds();
@@ -352,6 +356,7 @@ export class PersonalAgent {
     if (observeInFlight) await observeInFlight;
     await this.waitLoop(this.observeLoop, false);
     await this.waitForObserves();
+    await this.projectFinishedScheduleReceipts();
     this.includeRecoveredReceipts();
     this.reconcileLoop.kick();
     await this.waitLoop(this.reconcileLoop);
@@ -398,6 +403,10 @@ export class PersonalAgent {
       const combined = group.flatMap((item) => item.id === card.id ? clean : (this.readQuestion(item).answer ?? []));
       if (payload.source === "daily") {
         await this.applyDailyChoiceCard(card, payload, clean);
+        return;
+      }
+      if (payload.source === "schedule") {
+        await this.applyScheduleChoiceCard(card, payload, clean);
         return;
       }
       if (payload.source === "protocol") {
@@ -1202,6 +1211,35 @@ export class PersonalAgent {
     this.dispatchLoop.kick();
   }
 
+  private async applyScheduleChoiceCard(
+    card: CardRecord,
+    payload: QuestionPayload,
+    answers: QuestionAnswer[],
+  ): Promise<void> {
+    const selected = answers[0]?.selected[0]?.trim() || answers[0]?.custom?.trim() || "";
+    this.store.updateCard(card.id, { status: "done" });
+    if (!selected) return;
+    const proposalId = payload.proposal_id ?? card.question_id;
+    if (proposalId && this.kernel.resolveScheduleProposal && payload.items[0]?.custom !== true) {
+      const decision = selected.includes("另") || selected.toLowerCase().includes("create")
+        ? "create"
+        : selected.includes("取消") || selected.toLowerCase().includes("cancel")
+          ? "cancel"
+          : "keep";
+      const receipt = await this.kernel.resolveScheduleProposal(proposalId, {
+        decision,
+        ...(payload.version ? { version: payload.version } : {}),
+      });
+      const run = card.run_id ? this.store.run(card.run_id) : undefined;
+      if (run) this.showScheduleReceipt(run, receipt);
+      return;
+    }
+    const bubble = this.userBubble(selected, `schedule-answer-${card.id}`, this.nextUserSeq());
+    this.insertUserTurn(bubble);
+    this.markFollowUp();
+    this.dispatchLoop.kick();
+  }
+
   /** A similar task is a question, not a receipt. Only the bound choice can change it. */
   private async consumeDailyChoice(bubble: BubbleRecord): Promise<boolean> {
     const phrase = bubble.body.trim();
@@ -1369,6 +1407,7 @@ export class PersonalAgent {
         envelope,
       }),
       clientRequestId: bubble.client_request_id ?? startRequestId(bubble.id, bubble.client_id),
+      origin: { session_id: bubble.id, request_id: bubble.id },
       ...(context ? { context } : {}),
       ...(turn.resume ? { continue: true } : {}),
     };
@@ -2899,8 +2938,85 @@ export class PersonalAgent {
     if (pulled.progress) this.store.updateTask(pulled.progress.taskId, { status_line: pulled.progress.line });
   }
 
+  private async refreshScheduleTools(): Promise<void> {
+    if (!this.kernel.scheduleTools) {
+      this.scheduleTools = this.store.meta("schedule_tools_v1") === "1";
+      return;
+    }
+    try {
+      this.scheduleTools = await this.kernel.scheduleTools();
+      this.store.setMeta("schedule_tools_v1", this.scheduleTools ? "1" : "0");
+    } catch {
+      this.scheduleTools = this.store.meta("schedule_tools_v1") === "1";
+    }
+  }
+
+  private async projectFinishedScheduleReceipts(): Promise<void> {
+    if (!this.scheduleTools) return;
+    for (const run of this.store.runs()) {
+      if (run.role === "front" && run.bubble_id) await this.projectScheduleReceipts(run);
+    }
+  }
+
+  private async projectScheduleReceipts(run: RunRecord): Promise<void> {
+    if (!this.scheduleTools || !this.kernel.listScheduleOperations || !run.bubble_id) return;
+    let receipts: ScheduleToolReceipt[] = [];
+    try {
+      receipts = await this.kernel.listScheduleOperations(run.run_id);
+    } catch {
+      return;
+    }
+    for (const receipt of receipts) this.showScheduleReceipt(run, receipt);
+  }
+
+  private showScheduleReceipt(run: RunRecord, receipt: ScheduleToolReceipt): void {
+    const key = `schedule-op:${receipt.operation_id}`;
+    if (this.store.meta(key) === receipt.status) return;
+    this.store.setMeta(key, receipt.status);
+    if (receipt.status === "needs_input" || receipt.status === "needs_confirmation") {
+      const prompt = receipt.question || receipt.message || "需要确认这项定时任务";
+      const bubble = this.system("card", prompt);
+      const cardId = `card-${randomUUID()}`;
+      this.store.insertCard({
+        id: cardId,
+        bubble_id: bubble.id,
+        type: "question",
+        status: "open",
+        run_id: run.run_id,
+        question_id: receipt.proposal_id ?? receipt.operation_id,
+        client_request_id: null,
+        payload: JSON.stringify({
+          source: "schedule",
+          proposal_id: receipt.proposal_id,
+          version: receipt.version,
+          task_id: null,
+          chain_id: run.chain_id,
+          notice: null,
+          items: [{
+            id: "decision",
+            prompt,
+            options: (receipt.choices ?? []).map((choice) => choice.label),
+            multi: false,
+            custom: receipt.status === "needs_input",
+          }],
+        }),
+      });
+      return;
+    }
+    if (receipt.status === "committed") {
+      const when = receipt.next_run_at ? `，下次 ${receipt.next_run_at}` : "";
+      const zone = receipt.timezone ? `（${receipt.timezone}）` : "";
+      this.system("text", receipt.tool === "run_schedule"
+        ? "已单独试跑，不影响下次定时。"
+        : `已保存定时任务${zone}${when}。报告会回到当前对话。`);
+      return;
+    }
+    if (receipt.message) this.system("text", receipt.message);
+  }
+
   private finishRun(run: RunRecord): void {
     if (run.bubble_id) this.committer.finishTurn(run.bubble_id);
+    void this.projectScheduleReceipts(run);
     if (!run.task_id) return;
     const task = this.store.tasks().find((item) => item.id === run.task_id);
     if (!task || (task.status !== "running" && task.status !== "stopping")) return;
@@ -3200,7 +3316,11 @@ export class PersonalAgent {
       options?: string[];
     };
     return {
-      source: parsed.source === "protocol" || parsed.source === "daily" ? parsed.source : "run",
+      source: parsed.source === "protocol" || parsed.source === "daily" || parsed.source === "schedule"
+        ? parsed.source
+        : "run",
+      ...(typeof parsed.proposal_id === "string" ? { proposal_id: parsed.proposal_id } : {}),
+      ...(typeof parsed.version === "number" ? { version: parsed.version } : {}),
       task_id: parsed.task_id ?? null,
       chain_id: parsed.chain_id ?? null,
       notice: parsed.notice ?? null,
@@ -3261,7 +3381,7 @@ export class PersonalAgent {
       chain_id: bubble.target_chain_id ?? null,
       operation: bubble.client_id?.startsWith("continue-")
         ? "continue"
-        : dailyRequest(bubble.body)
+        : !this.scheduleTools && dailyRequest(bubble.body)
           ? "daily"
           : operation,
       state: "queued",
