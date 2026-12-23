@@ -159,9 +159,10 @@ export function threadIdOf(value: unknown): string | undefined {
 export type DailyReportAddress = { app_id: string; session_id: string; request_id: string };
 
 export type DailyFlowResult =
-  | { outcome: "confirmed"; id?: string; schedule?: string }
-  | { outcome: "similar"; id: string; schedule?: string; report_to?: DailyReportAddress }
-  | { outcome: "period"; id: string; schedule: string; report_to?: DailyReportAddress };
+  | { outcome: "confirmed"; id?: string; schedule?: string; enabled?: boolean }
+  | { outcome: "paused"; id: string; schedule?: string; enabled: false }
+  | { outcome: "similar"; id: string; schedule?: string; report_to?: DailyReportAddress; enabled?: boolean }
+  | { outcome: "period"; id: string; schedule: string; report_to?: DailyReportAddress; enabled?: boolean };
 
 export interface DailyTryResult {
   run_id?: string;

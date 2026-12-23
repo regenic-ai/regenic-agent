@@ -11,6 +11,7 @@ export interface DailyChoice {
   similar_id: string;
   kind: "similar" | "period";
   schedule?: string;
+  enabled?: boolean;
   flow: DailyOperation["flow"];
   original_report_to?: DailyOperation["flow"]["config"]["report_to"];
   card_id?: string;
@@ -51,6 +52,7 @@ export function parseDailyChoice(raw: string | null): DailyChoice | null {
       similar_id: similarId,
       kind: parsed.kind === "period" ? "period" : "similar",
       ...(parsed.schedule ? { schedule: parsed.schedule } : {}),
+      ...(parsed.enabled === false ? { enabled: false } : parsed.enabled === true ? { enabled: true } : {}),
       flow: parsed.flow,
       ...(parsed.original_report_to ? { original_report_to: parsed.original_report_to } : {}),
       ...(parsed.card_id ? { card_id: parsed.card_id } : {}),

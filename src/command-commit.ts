@@ -311,6 +311,25 @@ export class CommandCommitter {
     });
   }
 
+  /** A conflicted confirmation is finished. The next step is the new card, not a retry of the stale address. */
+  closeDailyConflict(bubbleId: string, attempt: AttemptRecord): void {
+    this.store.transaction(() => {
+      const command = this.store.commandByBubble(bubbleId);
+      const current = this.store.attempt(attempt.attempt_id) ?? attempt;
+      if (current.state === "submitting" || current.state === "reconciling") {
+        this.store.commitAttempt(current.attempt_id, current.version, {
+          state: "rejected",
+          waiting_reason: null,
+          next_check_at: null,
+        });
+      }
+      if (command && command.state !== "cancelled") {
+        this.store.updateCommand(command.command_id, { state: "accepted", waiting_reason: null });
+      }
+      this.store.setTurn(bubbleId, "done");
+    });
+  }
+
   requeueDaily(bubbleId: string, phrase: string): void {
     this.store.transaction(() => {
       const command = this.store.commandByBubble(bubbleId);

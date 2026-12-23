@@ -277,7 +277,7 @@ export class ConversationLoop {
       accepted = this.committer.acceptDaily(bubbleId, attempt, Boolean(needsTry && flowId), flowId);
       if (!accepted) return;
       if (needsTry && flowId) this.host.queueDailyTry(bubbleId, operation, flowId);
-      this.host.system("text", reply, null, "daily-" + bubbleId);
+      if (reply) this.host.system("text", reply, null, "daily-" + bubbleId);
     });
     if (!accepted) return;
     if (needsTry) this.dispatchReadyTries();

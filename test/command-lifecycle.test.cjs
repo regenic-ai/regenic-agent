@@ -1706,7 +1706,9 @@ describe("command lifecycle", () => {
     assert.equal(String(bubble.note ?? "").includes("正在创建"), false);
     const openCards = agent.snapshot().cards.filter((card) => card.type === "question" && card.payload.source === "daily" && card.status === "open");
     assert.equal(openCards.length, 1);
-    assert.equal(String(openCards[0].payload.notice ?? "").includes("重新确认"), true);
+    assert.equal(String(openCards[0].payload.prompt).includes("已被其他操作改过"), true);
+    assert.equal(String(openCards[0].payload.notice ?? "").includes("重新确认"), false);
+    assert.deepEqual(bubble.allowed_actions ?? [], []);
     kernel.tryDailyFlow = async () => ({ report_to: null });
     await agent.answer(openCards[0].id, [{ id: "choice", selected: ["改投到这里"] }]);
     await agent.poll();
@@ -1882,8 +1884,9 @@ describe("command lifecycle", () => {
     await agent.acceptMessage("冲突后还能发", "recover-conflict-next");
     await agent.switchExecutor("inst-b");
     await agent.poll();
-    const conflicts = agent.snapshot().bubbles.filter((bubble) => String(bubble.body).includes("没有改投"));
+    const conflicts = agent.snapshot().cards.filter((card) => card.type === "question" && card.payload.source === "daily" && card.status === "open" && String(card.payload.prompt).includes("已被其他操作改过"));
     assert.equal(conflicts.length, 1);
+    assert.equal(agent.snapshot().bubbles.some((bubble) => String(bubble.body).includes("请重新确认")), false);
     assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.client_id === "recover-conflict-next"), true);
     agent.close();
   });
@@ -1920,7 +1923,10 @@ describe("command lifecycle", () => {
     assert.equal(writes, 0);
     const openCards = agent.snapshot().cards.filter((card) => card.type === "question" && card.payload.source === "daily" && card.status === "open");
     assert.equal(openCards.length, 1);
-    assert.equal(String(openCards[0].payload.prompt).includes("third-1"), true);
+    assert.equal(String(openCards[0].payload.prompt).includes("third-1"), false);
+    assert.equal(String(openCards[0].payload.prompt).includes("另一段对话"), true);
+    assert.equal(String(openCards[0].payload.prompt).includes("Asia/Shanghai") || String(openCards[0].payload.prompt).includes(Intl.DateTimeFormat().resolvedOptions().timeZone), true);
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => String(bubble.body).includes("请重新确认")).length, 0);
     await agent.answer(openCards[0].id, [{ id: "choice", selected: ["改投到这里"] }]);
     await agent.poll();
     assert.equal(writes, 1);
@@ -2178,7 +2184,9 @@ describe("command lifecycle", () => {
     assert.equal(writes, 0);
     const openCards = agent.snapshot().cards.filter((card) => card.type === "question" && card.payload.source === "daily" && card.status === "open");
     assert.equal(openCards.length, 1);
-    assert.equal(String(openCards[0].payload.prompt).includes("third-1"), true);
+    assert.equal(String(openCards[0].payload.prompt).includes("third-1"), false);
+    assert.equal(String(openCards[0].payload.prompt).includes("另一段对话"), true);
+    assert.equal(String(openCards[0].payload.prompt).includes("已被其他操作改过"), true);
     await agent.answer(openCards[0].id, [{ id: "choice", selected: ["改投到这里"] }]);
     await agent.poll();
     assert.equal(writes, 1);
