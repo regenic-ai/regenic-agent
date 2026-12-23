@@ -6,7 +6,8 @@ import {
   withTimeout,
   type AttemptRecord,
 } from "./command-attempt";
-import type { InputReceipt, KernelPort, StartRunInput } from "./kernel";
+import type { DailyOperation } from "./daily";
+import type { DailyFlowResult, InputReceipt, KernelPort, StartRunInput } from "./kernel";
 import { parseStartRequest } from "./start-request";
 import type { AgentStore } from "./store";
 
@@ -18,6 +19,9 @@ export interface ReceiptReconcilerHost {
   applySteer: (bubbleId: string, receipt: InputReceipt, attempt: AttemptRecord) => void;
   commitStart: (bubbleId: string, run: Awaited<ReturnType<KernelPort["startRun"]>>, attempt: AttemptRecord) => Promise<void>;
   settleStartError: (bubbleId: string, request: StartRunInput, error: unknown) => void;
+  commitDaily: (bubbleId: string, operation: DailyOperation, result: DailyFlowResult | void, attempt: AttemptRecord) => Promise<void>;
+  holdDaily: (bubbleId: string, attempt: AttemptRecord, error: unknown) => void;
+  dailyOperationFor: (bubbleId: string) => DailyOperation | null;
   timeoutMs?: number;
   concurrency?: number;
 }
@@ -67,6 +71,10 @@ export class ReceiptReconciler {
         await this.checkSteer(current, bubble.id);
         return;
       }
+      if (current.operation === "daily") {
+        await this.checkDaily(current, bubble.id);
+        return;
+      }
       await this.checkStart(current, bubble.id);
     } catch {
       this.backoff(current);
@@ -92,6 +100,8 @@ export class ReceiptReconciler {
     }
     if (receipt) {
       this.host.applySteer(bubbleId, receipt, attempt);
+      const latest = this.host.store.attempt(attempt.attempt_id);
+      if (latest && (latest.state === "submitting" || latest.state === "reconciling")) this.backoff(latest);
       return;
     }
     const run = this.host.store.run(runId);
@@ -108,8 +118,30 @@ export class ReceiptReconciler {
         timeoutMs,
       );
       this.host.applySteer(bubbleId, replayed, attempt);
+      const latest = this.host.store.attempt(attempt.attempt_id);
+      if (latest && (latest.state === "submitting" || latest.state === "reconciling")) this.backoff(latest);
     } catch {
       this.backoff(attempt);
+    }
+  }
+
+  private async checkDaily(attempt: AttemptRecord, bubbleId: string): Promise<void> {
+    const operation = this.host.dailyOperationFor(bubbleId);
+    if (!operation) {
+      this.backoff(attempt);
+      return;
+    }
+    const timeoutMs = this.host.timeoutMs ?? RECEIPT_TIMEOUT_MS;
+    try {
+      if (!this.host.kernel.ensureDailyFlow) throw new Error("核心不支持定时调研");
+      const payload = JSON.parse(attempt.payload) as { flow: DailyOperation["flow"] };
+      const result = await withTimeout(
+        this.host.step(() => this.host.kernel.ensureDailyFlow!(payload.flow)),
+        timeoutMs,
+      );
+      await this.host.commitDaily(bubbleId, operation, result, attempt);
+    } catch (error) {
+      this.host.holdDaily(bubbleId, attempt, error);
     }
   }
 

@@ -29,6 +29,7 @@ export interface AttemptRecord {
 
 export const UNRESOLVED_ATTEMPT = new Set<AttemptState>(["submitting", "reconciling"]);
 export const RECEIPT_TIMEOUT_MS = 2_000;
+export const DISPATCH_TIMEOUT_MS = 2_000;
 export const RECEIPT_CONCURRENCY = 4;
 export const ISOLATED_NOTE = "无法证明这次追加属于哪次运行，先停在这里";
 

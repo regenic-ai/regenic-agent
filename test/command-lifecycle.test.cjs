@@ -300,7 +300,15 @@ describe("command lifecycle", () => {
   });
 
   it("T08 recovers a lost steer receipt by input id and does not start another run", async () => {
-    const { agent, kernel } = await openAgent();
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-cmd-"));
+    const kernel = new FakeKernel();
+    let clock = new Date("2026-12-16T07:00:00.000Z");
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => clock,
+    });
+    await agent.start();
     await agent.switchExecutor("inst-b");
     await agent.postMessage("B 在跑", "t08-live");
     const liveId = kernel.starts[0].returned.run_id;
@@ -310,6 +318,7 @@ describe("command lifecycle", () => {
     assert.equal(held.turn_state, "held");
     assert.deepEqual(held.allowed_actions, ["check"]);
     const requestId = held.client_request_id;
+    clock = new Date(clock.getTime() + 60_000);
     await agent.poll();
     await agent.poll();
     assert.equal(kernel.starts.length, 1);
@@ -494,7 +503,15 @@ describe("command lifecycle", () => {
   });
 
   it("T05c keeps a later input queued until the earlier checking input settles", async () => {
-    const { agent, kernel, dataDir } = await openAgent();
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-cmd-"));
+    const kernel = new FakeKernel();
+    let clock = new Date("2026-12-16T07:00:00.000Z");
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => clock,
+    });
+    await agent.start();
     await agent.switchExecutor("inst-b");
     await agent.postMessage("在跑", "t05c-live");
     const liveId = kernel.starts[0].returned.run_id;
@@ -510,6 +527,7 @@ describe("command lifecycle", () => {
     assert.equal(kernel.starts.some((item) => item.task.includes("另一条链")), true);
     kernel.steerStatus = "delivered";
     kernel.inputs.find((item) => item.text === "第二条").status = "delivered";
+    clock = new Date(clock.getTime() + 60_000);
     await agent.poll();
     assert.equal(kernel.inputs.filter((item) => item.text === "第二条").length, 1);
     assert.equal(kernel.inputs.filter((item) => item.text === "第三条").length, 1);
@@ -520,7 +538,7 @@ describe("command lifecycle", () => {
     const restarted = new PersonalAgent({
       dataDir,
       kernel,
-      now: () => new Date("2026-12-16T07:00:00.000Z"),
+      now: () => clock,
     });
     await restarted.start();
     assert.equal(kernel.inputs.filter((item) => item.text === "第三条").length, 1);
@@ -608,6 +626,154 @@ describe("command lifecycle", () => {
     store.close();
     agent.close();
   });
+
+  it("daily cancel wins before create, and a claimed create cannot be cancelled", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    let releaseList;
+    kernel.holdListExecutors = new Promise((resolve) => { releaseList = resolve; });
+    await agent.acceptMessage("每天 09:00 调研 取消竞态", "daily-race");
+    await waitFor(() => kernel.listHeld);
+    const queued = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "daily-race");
+    assert.equal(Boolean(queued), true);
+    const cancelling = agent.cancelQueued(queued.id);
+    await waitFor(() => agent.snapshot().bubbles.find((bubble) => bubble.client_id === "daily-race")?.turn_state === "cancelled");
+    releaseList();
+    kernel.holdListExecutors = null;
+    await cancelling;
+    await agent.poll();
+    const cancelled = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "daily-race");
+    assert.equal(cancelled.turn_state, "cancelled");
+    assert.equal(agent.snapshot().bubbles.some((bubble) => String(bubble.body).includes("已设置")), false);
+    assert.equal(kernel.dailyCalls, 0);
+    const { AgentStore } = require("../dist/store");
+    const store = new AgentStore(join(dataDir, "agent.db"));
+    assert.equal(store.commandByBubble(cancelled.id).state, "cancelled");
+    store.close();
+    agent.close();
+
+    const claimed = await openAgent();
+    let releaseClaimed;
+    claimed.kernel.holdDaily = new Promise((resolve) => { releaseClaimed = resolve; });
+    const creating = claimed.agent.postMessage("每天 09:00 调研 提交先赢", "daily-claim");
+    await waitFor(() => claimed.kernel.dailyStarted);
+    const creatingBubble = claimed.agent.snapshot().bubbles.find((bubble) => bubble.client_id === "daily-claim");
+    await assert.rejects(() => claimed.agent.cancelQueued(creatingBubble.id), /已经不在等待中|已经开始|不能取消/);
+    releaseClaimed({ outcome: "confirmed", id: "flow-daily", schedule: "每天 09:00" });
+    claimed.kernel.holdDaily = null;
+    await creating;
+    const done = claimed.agent.snapshot().bubbles.find((bubble) => bubble.client_id === "daily-claim");
+    assert.equal(done.turn_state, "done");
+    assert.equal(claimed.agent.snapshot().bubbles.some((bubble) => String(bubble.body).includes("已设置")), true);
+    assert.equal(claimed.kernel.dailyCalls, 1);
+    claimed.agent.close();
+
+    const recovered = await openAgent();
+    recovered.kernel.loseNextDaily = true;
+    await recovered.agent.postMessage("每天 09:00 调研 回执丢失", "daily-lost");
+    const lost = recovered.agent.snapshot().bubbles.find((bubble) => bubble.client_id === "daily-lost");
+    assert.notEqual(lost.turn_state, "done");
+    assert.notEqual(lost.turn_state, "cancelled");
+    recovered.agent.close();
+    const restarted = new PersonalAgent({
+      dataDir: recovered.dataDir,
+      kernel: recovered.kernel,
+      now: () => new Date("2026-12-16T07:01:00.000Z"),
+    });
+    await restarted.start();
+    await restarted.poll();
+    assert.equal(restarted.snapshot().bubbles.find((bubble) => bubble.client_id === "daily-lost").turn_state, "done");
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => String(bubble.body).includes("已设置")).length, 1);
+    assert.equal(recovered.kernel.dailyCalls, 2);
+    restarted.close();
+  });
+
+  it("lets a fifth checking receipt finish while the first four stay checking", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-cmd-"));
+    const kernel = new FakeKernel();
+    kernel.extraExecutors = ["inst-c", "inst-d", "inst-e", "inst-f"];
+    let clock = new Date("2026-12-16T07:00:00.000Z");
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => clock,
+    });
+    await agent.start();
+    const executors = ["inst-b", "inst-c", "inst-d", "inst-e", "inst-f"];
+    kernel.steerStatus = "checking";
+    for (const [index, executorId] of executors.entries()) {
+      await agent.switchExecutor(executorId);
+      await agent.postMessage(`会话 ${index + 1} 在跑`, `fair-live-${index + 1}`);
+      await agent.postMessage(`会话 ${index + 1} 追加`, `fair-steer-${index + 1}`);
+    }
+    const fifth = kernel.inputs.find((item) => item.text === "会话 5 追加");
+    assert.equal(Boolean(fifth), true);
+    fifth.status = "delivered";
+    for (let round = 0; round < 6; round += 1) {
+      clock = new Date(clock.getTime() + 60_000);
+      await agent.poll();
+    }
+    assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "fair-steer-5").turn_state, "done");
+    assert.equal(kernel.inputChecks.filter((item) => item.clientRequestId === fifth.clientRequestId).length > 0, true);
+    for (let index = 1; index <= 4; index += 1) {
+      assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === `fair-steer-${index}`).turn_state, "held");
+    }
+    agent.close();
+
+    const restarted = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => clock,
+    });
+    await restarted.start();
+    assert.equal(restarted.snapshot().bubbles.find((bubble) => bubble.client_id === "fair-steer-5").turn_state, "done");
+    restarted.close();
+  });
+
+  it("lets B start while A's first start is still hanging", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.switchExecutor("inst-b");
+    let release;
+    kernel.holdStart = new Promise((resolve) => { release = resolve; });
+    kernel.holdStartExecutor = "inst-b";
+    const first = agent.acceptMessage("A 先启动", "hang-start-a").then(() => agent.poll());
+    await waitFor(() => kernel.holdStarted);
+    await agent.acceptMessage("A 同链下一条", "hang-start-a2");
+    await agent.switchExecutor("inst-a");
+    await agent.acceptMessage("B 随后启动", "hang-start-b");
+    const pumping = agent.poll();
+    await new Promise((resolve) => setTimeout(resolve, 2300));
+    assert.equal(kernel.starts.some((item) => item.task.includes("B 随后启动")), true);
+    assert.equal(kernel.starts.filter((item) => item.task.includes("A 同链下一条")).length, 0);
+    release();
+    kernel.holdStart = null;
+    kernel.holdStartExecutor = null;
+    await first;
+    await pumping;
+    assert.equal(kernel.starts.filter((item) => item.task.includes("A 先启动")).length, 1);
+    assert.equal(kernel.starts.filter((item) => item.task.includes("B 随后启动")).length, 1);
+    agent.close();
+
+    const steered = await openAgent();
+    await steered.agent.switchExecutor("inst-b");
+    await steered.agent.postMessage("A 在跑", "hang-steer-live");
+    let releaseSteer;
+    steered.kernel.holdSteer = new Promise((resolve) => { releaseSteer = resolve; });
+    const hanging = steered.agent.acceptMessage("A 追加悬挂", "hang-steer-a").then(() => steered.agent.poll());
+    await waitFor(() => steered.kernel.holdSteerStarted);
+    await steered.agent.acceptMessage("A 同链下一条", "hang-steer-a2");
+    await steered.agent.switchExecutor("inst-a");
+    await steered.agent.acceptMessage("B 随后启动", "hang-steer-b");
+    const steerPump = steered.agent.poll();
+    await new Promise((resolve) => setTimeout(resolve, 2300));
+    assert.equal(steered.kernel.starts.some((item) => item.task.includes("B 随后启动")), true);
+    assert.equal(steered.kernel.inputs.filter((item) => item.text === "A 同链下一条").length, 0);
+    releaseSteer();
+    steered.kernel.holdSteer = null;
+    await hanging;
+    await steerPump;
+    assert.equal(steered.kernel.inputs.filter((item) => item.text === "A 追加悬挂").length, 1);
+    steered.agent.close();
+  });
 });
 
 async function openAgent() {
@@ -684,18 +850,30 @@ class FakeKernel {
     this.sequence = 0;
     this.offline = new Set();
     this.inputs = [];
+    this.inputChecks = [];
     this.uncertainRequestIds = new Set();
+    this.dailyCalls = 0;
+    this.extraExecutors = [];
   }
 
   async listExecutors() {
+    if (this.holdListExecutors) {
+      this.listHeld = true;
+      await this.holdListExecutors;
+      this.holdListExecutors = null;
+      this.listHeld = false;
+    }
     return [
       { id: "inst-a", label: "DSH", interactive: true, steer: false, continue: false, cancel: false, prompts: true },
       { id: "inst-b", label: "Cursor", interactive: true, steer: true, continue: true, cancel: true, prompts: true },
+      ...this.extraExecutors.map((id) => (
+        { id, label: id, interactive: true, steer: true, continue: true, cancel: true, prompts: true }
+      )),
     ].filter((item) => !this.offline.has(item.id));
   }
 
   async startRun(input) {
-    if (this.holdStart) {
+    if (this.holdStart && (!this.holdStartExecutor || this.holdStartExecutor === input.executorId)) {
       this.holdStarted = true;
       await this.holdStart;
       this.holdStart = null;
@@ -768,6 +946,11 @@ class FakeKernel {
   }
 
   async steerRun(runId, input) {
+    if (this.holdSteer) {
+      this.holdSteerStarted = true;
+      await this.holdSteer;
+      this.holdSteer = null;
+    }
     const prior = this.inputs.find((item) => item.runId === runId && item.clientRequestId === input.clientRequestId);
     if (prior) return { status: prior.status ?? "delivered" };
     if (this.rejectNextSteer) {
@@ -787,15 +970,28 @@ class FakeKernel {
   }
 
   async getInput(runId, clientRequestId) {
+    this.inputChecks.push({ runId, clientRequestId });
     if (this.hangGetInput) return this.hangGetInput;
     if (this.getInputError) throw this.getInputError;
     const found = this.inputs.find((item) => item.runId === runId && item.clientRequestId === clientRequestId);
     return found ? { status: found.status ?? "delivered" } : null;
   }
 
-  async ensureDailyFlow(flow) {
+  ensureDailyFlow = async (flow) => {
+    this.dailyStarted = true;
+    if (this.holdDaily) {
+      const held = await this.holdDaily;
+      this.holdDaily = null;
+      this.dailyCalls += 1;
+      return held ?? { outcome: "confirmed", id: "flow-daily", schedule: "每天 09:00" };
+    }
+    this.dailyCalls += 1;
+    if (this.loseNextDaily) {
+      this.loseNextDaily = false;
+      throw new KernelRequestError(502, "unavailable", "连接中断");
+    }
     return { outcome: "confirmed", id: "flow-daily", schedule: "每天 09:00" };
-  }
+  };
 
   async answerRun(runId, input) {
     this.answers = this.answers ?? [];
@@ -871,18 +1067,27 @@ describe("command lifecycle replay", () => {
     assert.equal(isolated.kernel.starts.some((item) => item.task.includes("B 开始")), true);
     isolated.agent.close();
 
-    const ordered = await openAgent();
-    await ordered.agent.switchExecutor("inst-b");
-    await ordered.agent.postMessage("在跑", "replay-t05c-live");
-    ordered.kernel.steerStatus = "checking";
-    await ordered.agent.postMessage("第二条", "replay-t05c-second");
-    await ordered.agent.postMessage("第三条", "replay-t05c-third");
-    assert.equal(ordered.kernel.inputs.filter((item) => item.text === "第三条").length, 0);
-    ordered.kernel.steerStatus = "delivered";
-    ordered.kernel.inputs.find((item) => item.text === "第二条").status = "delivered";
-    await ordered.agent.poll();
-    assert.equal(ordered.kernel.inputs.filter((item) => item.text === "第三条").length, 1);
-    ordered.agent.close();
+    const orderedDir = await mkdtemp(join(tmpdir(), "regenic-agent-cmd-"));
+    const orderedKernel = new FakeKernel();
+    let orderedClock = new Date("2026-12-16T07:00:00.000Z");
+    const orderedAgent = new PersonalAgent({
+      dataDir: orderedDir,
+      kernel: orderedKernel,
+      now: () => orderedClock,
+    });
+    await orderedAgent.start();
+    await orderedAgent.switchExecutor("inst-b");
+    await orderedAgent.postMessage("在跑", "replay-t05c-live");
+    orderedKernel.steerStatus = "checking";
+    await orderedAgent.postMessage("第二条", "replay-t05c-second");
+    await orderedAgent.postMessage("第三条", "replay-t05c-third");
+    assert.equal(orderedKernel.inputs.filter((item) => item.text === "第三条").length, 0);
+    orderedKernel.steerStatus = "delivered";
+    orderedKernel.inputs.find((item) => item.text === "第二条").status = "delivered";
+    orderedClock = new Date(orderedClock.getTime() + 60_000);
+    await orderedAgent.poll();
+    assert.equal(orderedKernel.inputs.filter((item) => item.text === "第三条").length, 1);
+    orderedAgent.close();
   });
 });
 

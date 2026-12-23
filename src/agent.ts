@@ -135,6 +135,15 @@ export class PersonalAgent {
         const bubble = this.store.bubble(bubbleId);
         if (bubble) this.settleFrontStartError(bubble, request, error, true);
       },
+      commitDaily: (bubbleId, operation, result, attempt) => this.loop.commitDaily(bubbleId, operation, result, attempt),
+      holdDaily: (bubbleId, attempt, error) => this.loop.holdDaily(bubbleId, attempt, error),
+      dailyOperationFor: (bubbleId) => {
+        const bubble = this.store.bubble(bubbleId);
+        const daily = bubble ? dailyRequest(bubble.body) : null;
+        const executorId = bubble?.target_executor_id ?? this.store.meta("executor_id");
+        if (!bubble || !daily || !executorId) return null;
+        return this.dailyOperationFor(daily, bubble.id, executorId);
+      },
     });
     const agent = this;
     this.loop = new ConversationLoop({
@@ -154,6 +163,7 @@ export class PersonalAgent {
       system: (kind, body, taskId, id) => this.system(kind, body, taskId, id),
       acceptLocalCommand: (bubbleId) => this.acceptLocalCommand(bubbleId),
       currentRoute: () => this.currentRoute(),
+      now: () => this.now(),
     });
   }
 
@@ -2803,7 +2813,11 @@ export class PersonalAgent {
       source_message_id: bubble.id,
       executor_id: bubble.target_executor_id ?? null,
       chain_id: bubble.target_chain_id ?? null,
-      operation: bubble.client_id?.startsWith("continue-") ? "continue" : operation,
+      operation: bubble.client_id?.startsWith("continue-")
+        ? "continue"
+        : dailyRequest(bubble.body)
+          ? "daily"
+          : operation,
       state: "queued",
       payload: bubble.start_request,
       waiting_reason: bubble.waiting_reason ?? null,

@@ -1,5 +1,6 @@
-import type { AttemptRecord } from "./command-attempt";
-import type { InputReceipt, KernelPort, RunSnapshot, StartRunInput } from "./kernel";
+import { DISPATCH_TIMEOUT_MS, withTimeout, type AttemptRecord } from "./command-attempt";
+import type { DailyOperation } from "./daily";
+import type { DailyFlowResult, InputReceipt, KernelPort, RunSnapshot, StartRunInput } from "./kernel";
 import { serializeStartRequest } from "./start-request";
 import type { AgentStore, BubbleRecord, RunRecord } from "./store";
 
@@ -38,6 +39,42 @@ export function claimStart(store: AgentStore, bubbleId: string, request: StartRu
   return command ? store.unresolvedAttempt(command.command_id) : null;
 }
 
+/** Persist the daily-create claim and frozen flow before the kernel call. */
+export function claimDaily(
+  store: AgentStore,
+  bubble: BubbleRecord,
+  operation: DailyOperation,
+): AttemptRecord | null {
+  const payload = JSON.stringify({
+    flow: operation.flow,
+    executorId: operation.executorId,
+    bubbleId: bubble.id,
+    clientRequestId: bubble.client_request_id ?? `turn-${bubble.id}`,
+    time: operation.time,
+    topic: operation.topic,
+  });
+  let claimed = false;
+  store.transaction(() => {
+    claimed = store.claimStartAttempt(bubble.id, payload, {
+      operation: "daily",
+      executorId: operation.executorId,
+      chainId: bubble.target_chain_id ?? null,
+      clientRequestId: bubble.client_request_id ?? `turn-${bubble.id}`,
+    });
+    if (!claimed) return;
+    store.updateBubble(bubble.id, {
+      turn_state: "reconciling",
+      note: "正在创建",
+      waiting_reason: "reconciling",
+      client_request_id: bubble.client_request_id ?? `turn-${bubble.id}`,
+      target_executor_id: operation.executorId,
+    });
+  });
+  if (!claimed) return null;
+  const command = store.commandByBubble(bubble.id);
+  return command ? store.unresolvedAttempt(command.command_id) : null;
+}
+
 /** Persist the steer claim and frozen attempt before the kernel call. */
 export function claimSteer(
   store: AgentStore,
@@ -71,6 +108,33 @@ export function claimSteer(
 
 export async function dispatchStart(host: DispatchHost, attempt: AttemptRecord): Promise<RunSnapshot> {
   const request = JSON.parse(attempt.payload) as StartRunInput;
+  return withTimeout(host.step(() => host.kernel.startRun({
+    chainId: request.chainId,
+    executorId: request.executorId,
+    task: request.task,
+    clientRequestId: attempt.client_request_id,
+    ...(request.context ? { context: request.context } : {}),
+    ...(request.continue ? { continue: true } : {}),
+  })), DISPATCH_TIMEOUT_MS);
+}
+
+export async function dispatchSteer(host: DispatchHost, attempt: AttemptRecord): Promise<InputReceipt> {
+  const payload = JSON.parse(attempt.payload) as { text: string };
+  if (!attempt.target_run_id) throw new Error("steer attempt missing target run");
+  return withTimeout(host.step(() => host.kernel.steerRun(attempt.target_run_id!, {
+    text: payload.text,
+    clientRequestId: attempt.client_request_id,
+  })), DISPATCH_TIMEOUT_MS);
+}
+
+export async function dispatchDaily(host: DispatchHost, attempt: AttemptRecord): Promise<DailyFlowResult | void> {
+  if (!host.kernel.ensureDailyFlow) throw new Error("核心不支持定时调研");
+  const payload = JSON.parse(attempt.payload) as { flow: DailyOperation["flow"] };
+  return withTimeout(host.step(() => host.kernel.ensureDailyFlow!(payload.flow)), DISPATCH_TIMEOUT_MS);
+}
+
+export function startDispatch(host: DispatchHost, attempt: AttemptRecord): Promise<RunSnapshot> {
+  const request = JSON.parse(attempt.payload) as StartRunInput;
   return host.step(() => host.kernel.startRun({
     chainId: request.chainId,
     executorId: request.executorId,
@@ -81,7 +145,7 @@ export async function dispatchStart(host: DispatchHost, attempt: AttemptRecord):
   }));
 }
 
-export async function dispatchSteer(host: DispatchHost, attempt: AttemptRecord): Promise<InputReceipt> {
+export function steerDispatch(host: DispatchHost, attempt: AttemptRecord): Promise<InputReceipt> {
   const payload = JSON.parse(attempt.payload) as { text: string };
   if (!attempt.target_run_id) throw new Error("steer attempt missing target run");
   return host.step(() => host.kernel.steerRun(attempt.target_run_id!, {

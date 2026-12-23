@@ -34,7 +34,15 @@ describe("personal agent", () => {
   });
 
   it("reuses the first daily receipt when a later send follows a lost response", async () => {
-    const { agent, kernel } = await openAgent();
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    let clock = new Date("2026-12-16T07:00:00.000Z");
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => clock,
+    });
+    await agent.start();
     const flows = [];
     let lost = true;
     kernel.ensureDailyFlow = async flow => {
@@ -46,7 +54,8 @@ describe("personal agent", () => {
     };
     try {
       await agent.postMessage("每天 09:00 调研 消息可靠性", "daily-1");
-      await agent.postMessage("每天 09:00 调研 消息可靠性", "daily-2");
+      clock = new Date(clock.getTime() + 60_000);
+      await agent.poll();
       assert.equal(flows.length, 2);
       assert.equal(flows[0].config.report_to.session_id, flows[1].config.report_to.session_id);
       assert.ok(agent.snapshot().bubbles.some(b => b.body.startsWith("已设置每天 09:00")));
@@ -129,9 +138,9 @@ describe("personal agent", () => {
     try {
       await current.postMessage("每天 09:00 调研 消息可靠性", "daily-1");
       current.close();
-      current = new PersonalAgent({ dataDir, kernel, now: () => new Date("2026-12-16T07:00:00.000Z") });
+      current = new PersonalAgent({ dataDir, kernel, now: () => new Date("2026-12-16T07:01:00.000Z") });
       await current.start();
-      await current.postMessage("每天 09:00 调研 消息可靠性", "daily-2");
+      await current.poll();
       assert.equal(flows.length, 2);
       assert.equal(flows[0].config.report_to.session_id, flows[1].config.report_to.session_id);
       assert.ok(current.snapshot().bubbles.some((bubble) => bubble.body.startsWith("已设置每天 09:00")));

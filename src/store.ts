@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { dailyRequest } from "./daily";
 import {
   commandStateFromAttempt,
   isUnresolvedAttempt,
@@ -754,7 +755,7 @@ export class AgentStore {
       SELECT * FROM attempts
       WHERE state IN ('submitting', 'reconciling')
         AND (next_check_at IS NULL OR next_check_at <= ?)
-      ORDER BY created_at, attempt_id
+      ORDER BY CASE WHEN next_check_at IS NULL THEN 0 ELSE 1 END, next_check_at, check_count, attempt_id
     `).all(nowIso) as unknown as AttemptRecord[];
   }
 
@@ -977,7 +978,9 @@ export class AgentStore {
       if (this.commandByRequest(requestId)) continue;
       const operation = bubble.client_id?.startsWith("continue-") || requestId.startsWith("continue-")
         ? "continue"
-        : "start";
+        : dailyRequest(bubble.body)
+          ? "daily"
+          : "start";
       this.insertCommand({
         command_id: `cmd-${bubble.id}`,
         client_request_id: requestId,
