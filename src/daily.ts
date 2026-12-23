@@ -3,8 +3,10 @@ export function dailyIntentKey(input: { time: string; topic: string }) {
   return `${input.time}\u0000${input.topic}`;
 }
 
-export function dailyOperationKey(input: { time: string; topic: string }) {
-  return `daily-op:${dailyIntentKey(input)}`;
+export function dailyOperationKey(input: { time: string; topic: string; chainId?: string | null }) {
+  return input.chainId
+    ? `daily-op:${input.chainId}:${dailyIntentKey(input)}`
+    : `daily-op:${dailyIntentKey(input)}`;
 }
 
 /** Display title for a saved flow. The delivery address stays a separate field. */
@@ -17,6 +19,7 @@ export interface DailyOperation {
   time: string;
   topic: string;
   executorId: string;
+  chainId?: string | null;
   flowId?: string;
   flow: ReturnType<typeof dailyFlow>;
   status: "pending" | "confirmed";

@@ -919,7 +919,204 @@ describe("command lifecycle", () => {
     assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "inflight-steer").turn_state, "done");
     agent.close();
   });
+
+  it("binds a daily confirmation to the original session instead of the latest global choice", async () => {
+    const { agent, kernel } = await openAgent();
+    const created = [];
+    kernel.ensureDailyFlow = async (flow, options) => {
+      kernel.dailyCalls += 1;
+      if (!options?.create) {
+        return { outcome: "similar", id: flow.name.includes("香蕉") ? "flow-banana" : "flow-apple", schedule: "每天 09:00" };
+      }
+      created.push(flow);
+      return { outcome: "confirmed", id: "flow-" + created.length, schedule: "每天 09:00" };
+    };
+    kernel.tryDailyFlow = async () => ({ report_to: null });
+    await agent.switchExecutor("inst-a");
+    await agent.postMessage("每天 09:00 调研 苹果", "daily-apple");
+    const appleCard = agent.snapshot().cards.find((card) => card.type === "question" && card.payload.source === "daily");
+    assert.equal(Boolean(appleCard), true);
+    assert.equal(appleCard.payload.chain_id.length > 0, true);
+    await agent.switchExecutor("inst-b");
+    await agent.postMessage("每天 10:00 调研 香蕉", "daily-banana");
+    await agent.switchExecutor("inst-a");
+    await agent.postMessage("另建一条", "daily-apple-create");
+    assert.equal(created.length, 1);
+    assert.equal(created[0].config.handler.task.includes("苹果"), true);
+    assert.equal(created[0].config.handler.task.includes("香蕉"), false);
+    assert.equal(created[0].config.handler.executor_type, "inst-a");
+    agent.close();
+  });
+
+  it("confirms a retarget whose success receipt was lost after the new address was saved", async () => {
+    const { dailyRequest, dailyFlow } = require("../dist/daily");
+    const { createHttpKernel } = require("../dist/kernel");
+    const flow = dailyFlow(dailyRequest("每天 09:00 调研 改投恢复"), "dest-1", "inst-a");
+    const original = {
+      id: "flow-1",
+      ...dailyFlow(dailyRequest("每天 09:00 调研 改投恢复"), "origin-1", "inst-a"),
+    };
+    let rows = [original];
+    let posts = 0;
+    const kernel = createHttpKernel({
+      origin: "http://core",
+      personalKey: "k",
+      fetch: async (url, init = {}) => {
+        const method = init.method ?? "GET";
+        if (method === "GET") return Response.json(rows);
+        posts += 1;
+        const body = JSON.parse(init.body);
+        rows = [{ id: "flow-1", name: body.name, config: body.config }];
+        throw new Error("lost retarget receipt");
+      },
+    });
+    await assert.rejects(kernel.retargetDailyFlow("flow-1", flow), /lost retarget receipt/);
+    assert.equal(posts, 1);
+    assert.equal(rows[0].config.report_to.session_id, "dest-1");
+    const recovered = await kernel.retargetDailyFlow("flow-1", flow);
+    assert.equal(recovered.schedule, "每天 09:00");
+    assert.equal(posts, 1);
+  });
+
+  it("does not recreate a saved daily config when try-run is still pending across restart", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-cmd-"));
+    const kernel = new FakeKernel();
+    let creates = 0;
+    let tries = 0;
+    let releaseTry;
+    kernel.ensureDailyFlow = async (_flow, options) => {
+      if (!options?.create) return { outcome: "similar", id: "flow-similar", schedule: "每天 09:00" };
+      creates += 1;
+      return { outcome: "confirmed", id: "flow-new", schedule: "每天 09:00" };
+    };
+    kernel.tryDailyFlow = async () => {
+      tries += 1;
+      if (tries === 1) await new Promise((resolve) => { releaseTry = resolve; });
+      return { report_to: null };
+    };
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await agent.start();
+    await agent.postMessage("每天 09:00 调研 试跑拆分", "daily-try-split");
+    const moving = agent.postMessage("另建一条", "daily-try-create");
+    await waitFor(() => tries === 1 && creates === 1);
+    const snapshot = join(dataDir, "try-pending.db");
+    await snapshotAgentDb(dataDir, snapshot);
+    releaseTry();
+    await moving.catch(() => undefined);
+    agent.close();
+    await restoreAgentDb(dataDir, snapshot);
+    const restarted = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await restarted.start();
+    assert.equal(creates, 1);
+    await restarted.poll();
+    assert.equal(creates, 1);
+    restarted.close();
+  });
+
+  it("starts another session without waiting for a hung start to time out", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.switchExecutor("inst-b");
+    let release;
+    kernel.holdStart = new Promise((resolve) => { release = resolve; });
+    kernel.holdStartExecutor = "inst-b";
+    const first = agent.acceptMessage("A 先启动", "nowait-start-a").then(() => agent.poll());
+    await waitFor(() => kernel.holdStarted);
+    const switched = Date.now();
+    await agent.switchExecutor("inst-a");
+    const switchMs = Date.now() - switched;
+    const queued = Date.now();
+    await agent.acceptMessage("B 随后启动", "nowait-start-b");
+    const enqueueMs = Date.now() - queued;
+    const pumping = agent.poll();
+    await waitFor(() => kernel.starts.some((item) => item.task.includes("B 随后启动")), 40);
+    assert.equal(switchMs < 500, true);
+    assert.equal(enqueueMs < 500, true);
+    assert.equal(kernel.starts.some((item) => item.task.includes("B 随后启动")), true);
+    release();
+    kernel.holdStart = null;
+    kernel.holdStartExecutor = null;
+    await first;
+    await pumping;
+    agent.close();
+  });
+
+  it("keeps an interactive start available when receipt queries occupy background slots", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-cmd-"));
+    const kernel = new FakeKernel();
+    let clock = new Date("2026-12-16T07:00:00.000Z");
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => clock,
+    });
+    await agent.start();
+    await agent.switchExecutor("inst-b");
+    const releases = [];
+    kernel.extraExecutors = ["inst-c", "inst-d", "inst-e", "inst-f", "inst-g", "inst-h", "inst-i"];
+    kernel.hangGetInput = new Promise((resolve) => { releases.push(resolve); });
+    const executors = ["inst-b", "inst-c", "inst-d", "inst-e", "inst-f", "inst-g", "inst-h", "inst-i"];
+    for (let i = 0; i < executors.length; i += 1) {
+      await agent.switchExecutor(executors[i]);
+      await agent.postMessage("在跑 " + i, "slot-live-" + i);
+      kernel.loseNextSteer = true;
+      await agent.postMessage("追加核对 " + i, "slot-steer-" + i);
+    }
+    clock = new Date(clock.getTime() + 60_000);
+    const checking = agent.poll();
+    await waitFor(() => kernel.inputChecks.length >= 1);
+    await agent.switchExecutor("inst-a");
+    const starting = agent.postMessage("正常启动", "slot-start");
+    await waitFor(() => kernel.starts.some((item) => item.task.includes("正常启动")), 80);
+    assert.equal(kernel.starts.some((item) => item.task.includes("正常启动")), true);
+    for (const release of releases) release({ status: "delivered" });
+    kernel.hangGetInput = null;
+    await checking;
+    await starting;
+    agent.close();
+  });
+
+  it("counts one checking receipt query as one backoff step", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-cmd-"));
+    const kernel = new FakeKernel();
+    let clock = new Date("2026-12-16T07:00:00.000Z");
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => clock,
+    });
+    await agent.start();
+    await agent.switchExecutor("inst-b");
+    await agent.postMessage("在跑", "backoff-live");
+    kernel.steerStatus = "checking";
+    await agent.postMessage("追加核对", "backoff-steer");
+    const afterSteer = readAttemptCount(dataDir, "steer");
+    kernel.getInput = async (runId, clientRequestId) => {
+      kernel.inputChecks.push({ runId, clientRequestId });
+      return { status: "checking" };
+    };
+    clock = new Date(clock.getTime() + 60_000);
+    await agent.poll();
+    const afterCheck = readAttemptCount(dataDir, "steer");
+    assert.equal(afterCheck, afterSteer + 1);
+    agent.close();
+  });
 });
+
+function readAttemptCount(dataDir, operation) {
+  const db = new DatabaseSync(join(dataDir, "agent.db"));
+  db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  const row = db.prepare("SELECT check_count FROM attempts WHERE operation = ? ORDER BY created_at DESC LIMIT 1").get(operation);
+  db.close();
+  return row ? row.check_count : 0;
+}
 
 async function openAgent() {
   const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-cmd-"));

@@ -10,7 +10,16 @@
 flowchart TB
   UI["桌面页面 · page.ts"] -->|"提交消息或读取状态"| API["本地服务 · server.ts"]
   API --> A["PersonalAgent · agent.ts"]
-  A --> K["内核客户端 · kernel.ts"]
+  A --> C["CommandService · command-service.ts"]
+  A --> L["ConversationLoop · conversation-loop.ts"]
+  A --> R["ReceiptReconciler · receipt-reconciler.ts"]
+  L --> Disp["CommandDispatcher · command-dispatcher.ts"]
+  R --> Disp
+  Disp --> X["ExecutionRuntime · execution-runtime.ts"]
+  X --> K["内核客户端 · kernel.ts"]
+  L --> W["CommandCommitter · command-commit.ts"]
+  R --> W
+  W --> DB
   K <-->|"HTTP 与 SSE"| Core["Regenic 内核"]
   Core <--> E["执行器连接器"]
   A --> S["选择要读的运行 · conversation-sync.ts"]
@@ -158,6 +167,23 @@ flowchart TD
 
 **助手消费端已经实现，核心生产端仍待联调。** 当前固定的核心修订没有提供 `GET /v1/me/schedule-deliveries`。没有这条结构化事实时，助手不承诺后续报告会送达。用户如何调整提醒偏好，也还没有接到这条记录上。真实触发、离线取消、重启补收、目标校验和去重，都还没有对着这个生产端验证。
 
+## 6. 命令、执行与恢复
+
+用户消息先写成持久化命令。`CommandService` 冻结定时调研意图、确认归属和独立的试跑命令。调度器只决定下一步派发哪条命令。派发器先领取该命令，再把冻结的尝试交给执行运行时。运行时发出真正的内核调用，按请求键去重，并把 HTTP 请求绑到中止信号上。等待超时只结束这一次等待，在途请求仍归运行时所有。回执核对单独进行；回执缺失时通过派发器重放原请求，再把结果交给 `CommandCommitter`。一次核对只推进一次退避。尝试、命令和回合的执行状态只由 `CommandCommitter` 写入。
+
+| 命令 | 领取 | 内核调用 | 已接受 | 结果未知 |
+| --- | --- | --- | --- | --- |
+| 启动 / 继续 | 持久化尝试，回合进入运行 | 用原来的 `client_request_id` 调用 `POST /v1/me/runs` | 回合保持运行，命令已接受 | 进入核对，重放同一请求 |
+| 追加 | 持久化尝试，回合暂挂 | 先提交输入，再按请求编号读取输入 | 回合结束 | 正在核对，重放同一输入编号 |
+| 定时调研 | 持久化冻结流程 | 创建或改投已保存的流程 | 配置已保存 | 进入核对，重放同一流程 |
+| 试跑 | 持久化试跑命令 | 用原来的命令编号试跑已保存流程 | 原回合结束 | 进入核对，重放同一次试跑 |
+
+定时调研的二次确认按会话保存 `choice_id`、原始命令、执行器和冻结参数，并生成绑定该任务的问题卡。确认时读取这条记录，不读取进程级全局槽位。
+
+配置保存和立即试跑是两个步骤。配置确认后先落盘，再创建试跑命令。重启后只恢复尚未确认的步骤。改投恢复先看目标地址是否已经生效：已经符合目标则确认成功，仍是原配置则按原请求继续，被其他操作改过则记为冲突。
+
+交互请求和后台回执查询使用分开的并发预算。后台查询占满自己的预算时，新的启动仍能取得交互槽位。
+
 ## 验证
 
-运行 `npm test` 和 `npm run typecheck`。[助手测试](../test/agent.test.cjs)覆盖事件流静默、分页续读、版本修订、任务归属、缩进示例仍是正文、混合缩进和缩进围栏、后台任务的迟到回答、迟到的静默结果、静默之后再出现的引用回答、历史轮次不结束当前任务、同一轮对每个封存游标只读一次，以及离线补上的定时投递、重复投递、同一页或后一页取消、没有新内容时保持静默、目标未确认时不展示、同一线程有多轮请求时不猜测引用，后一页失败时不展示、重启后接口失败时不展示，以及 HTTP 200 不是有效投递页时不展示。[任务状态测试](../test/task-state.test.cjs)核对哪一轮运行可以改变任务。[投递状态测试](../test/delivery-state.test.cjs)核对哪一次读取可以展示报告。[协议测试](../test/protocol.test.cjs)覆盖正文解析。构建两个仓库后，运行 `REGENIC_REPO=/path/to/regenic node --experimental-sqlite --test test/kernel-recovery.integration.cjs`，确认[跨仓库恢复测试](../test/kernel-recovery.integration.cjs)没有跳过。
+运行 `npm test` 和 `npm run typecheck`。[命令生命周期测试](../test/command-lifecycle.test.cjs)覆盖跨会话确认归属、改投回执丢失后的恢复、配置与试跑拆开后的重启，以及慢启动期间另一会话立即开始。[执行运行时测试](../test/execution-runtime.test.cjs)覆盖后台查询占满预算时交互启动仍可进行。[架构边界测试](../test/architecture.test.cjs)禁止助手绕过执行运行时直接写内核，并要求执行状态只由提交器写入。[架构验收测试](../test/architecture-acceptance.test.cjs)启动 100 个独立会话，恢复领取后和接受后的崩溃，打开没有命令表的旧库，并由运行时中止内核 HTTP 调用。[助手测试](../test/agent.test.cjs)覆盖事件流静默、分页续读、版本修订、任务归属、缩进示例仍是正文、混合缩进和缩进围栏、后台任务的迟到回答、迟到的静默结果、静默之后再出现的引用回答、历史轮次不结束当前任务、同一轮对每个封存游标只读一次，以及离线补上的定时投递、重复投递、同一页或后一页取消、没有新内容时保持静默、目标未确认时不展示、同一线程有多轮请求时不猜测引用，后一页失败时不展示、重启后接口失败时不展示，以及 HTTP 200 不是有效投递页时不展示。[任务状态测试](../test/task-state.test.cjs)核对哪一轮运行可以改变任务。[投递状态测试](../test/delivery-state.test.cjs)核对哪一次读取可以展示报告。[协议测试](../test/protocol.test.cjs)覆盖正文解析。构建两个仓库后，运行 `REGENIC_REPO=/path/to/regenic node --experimental-sqlite --test test/kernel-recovery.integration.cjs`，确认[跨仓库恢复测试](../test/kernel-recovery.integration.cjs)没有跳过。

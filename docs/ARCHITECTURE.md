@@ -10,7 +10,16 @@ A run can finish before its answer arrives. The app tracks execution, the messag
 flowchart TB
   UI["Desktop page · page.ts"] -->|"Post a message or read state"| API["Local HTTP server · server.ts"]
   API --> A["PersonalAgent · agent.ts"]
-  A --> K["Kernel client · kernel.ts"]
+  A --> C["CommandService · command-service.ts"]
+  A --> L["ConversationLoop · conversation-loop.ts"]
+  A --> R["ReceiptReconciler · receipt-reconciler.ts"]
+  L --> Disp["CommandDispatcher · command-dispatcher.ts"]
+  R --> Disp
+  Disp --> X["ExecutionRuntime · execution-runtime.ts"]
+  X --> K["Kernel client · kernel.ts"]
+  L --> W["CommandCommitter · command-commit.ts"]
+  R --> W
+  W --> DB
   K <-->|"HTTP and SSE"| Core["Regenic core"]
   Core <--> E["Executor connector"]
   A --> S["Read selection · conversation-sync.ts"]
@@ -158,6 +167,23 @@ The assistant consumes a structured delivery from the kernel. Each fact has a de
 
 **Agent consumer is implemented. The core producer is still pending integration.** The pinned core does not serve `GET /v1/me/schedule-deliveries`. Without that fact, the assistant does not promise a later report. A reminder preference from the user is not wired to this record yet. A live trigger, offline cancel, restart catch-up, destination check, and deduplication against that producer are not verified here.
 
+## 6. Commands, execution and recovery
+
+A user message is stored as a durable command before any kernel write. `CommandService` freezes daily intent, confirmation ownership, and the independent try-run command. The scheduler only chooses the next command to dispatch. The dispatcher claims that command and hands the frozen attempt to the execution runtime. The runtime owns the real kernel call, deduplicates it by request key, and binds the HTTP request to an abort signal. A wait timeout ends that wait; the in-flight request stays owned until it finishes. Receipt checks run separately, replay the original request through the dispatcher when the receipt is missing, and submit the result to `CommandCommitter`. One check advances backoff once. `CommandCommitter` is the only writer of attempt, command, and turn execution state.
+
+| Command | Claim | Kernel call | Accepted | Unknown |
+| --- | --- | --- | --- | --- |
+| start / continue | persist attempt, turn running | `POST /v1/me/runs` with the original `client_request_id` | turn running, command accepted | reconciling, replay the same request |
+| steer | persist attempt, turn held | `POST` input, then `GET` input by request id | turn done | checking, replay the same input id |
+| daily | persist frozen flow | ensure or retarget the saved flow | config saved | reconciling, replay the same flow |
+| daily-try | persist try command | try the saved flow with the original command id | origin turn done | reconciling, replay the same try |
+
+A daily-task confirmation is stored per conversation with a `choice_id`, the original command, the executor and the frozen parameters, and it opens a question card bound to that task. Confirmation reads that record.
+
+Saving the schedule and the immediate try-run are separate steps. After the config is confirmed it is persisted, then a try-run command is created. Restart recovers only the unconfirmed step. Retarget recovery first checks whether the target address is already in place: a matching target is success, the original address continues the same request, and a change from another operation is a conflict.
+
+Interactive calls and background receipt queries use separate concurrency budgets. A full background budget does not take the interactive slot needed for a new start.
+
 ## Verification
 
-Run `npm test` and `npm run typecheck`. The [agent tests](../test/agent.test.cjs) cover a quiet event stream, page continuation, revisions, task attribution, an indented example that stays text, mixed indent and an indented fence closer, a late background answer, a late quiet result, a cited answer that follows quiet, an older task round that does not finish the current one, one read of each sealed cursor per poll, and a scheduled delivery caught up after close, repeated once, cancelled on the same page or a later page, kept quiet, held until its destination is known, shown without guessing among several requests on one thread, held when a later page fails, kept hidden when the feed fails after a restart, or kept hidden when a 200 body is not a valid page. The [task state test](../test/task-state.test.cjs) checks which run may change a task. The [delivery state test](../test/delivery-state.test.cjs) checks which read may show a report. The [protocol tests](../test/protocol.test.cjs) exercise text parsing. For cross-repository recovery, run `REGENIC_REPO=/path/to/regenic node --experimental-sqlite --test test/kernel-recovery.integration.cjs` after building both repositories and confirm the [integration test](../test/kernel-recovery.integration.cjs) ran without skipping.
+Run `npm test` and `npm run typecheck`. The [command lifecycle tests](../test/command-lifecycle.test.cjs) cover a daily confirmation staying on its original conversation, retarget recovery after a lost receipt, restart after config save while try-run is pending, and another conversation starting while a slow start is still open. The [execution runtime test](../test/execution-runtime.test.cjs) keeps an interactive start available when background queries fill their budget. The [architecture boundary test](../test/architecture.test.cjs) checks that the agent does not write to the kernel except through the execution runtime, and that execution-state writes stay in the committer. The [architecture acceptance test](../test/architecture-acceptance.test.cjs) starts 100 independent sessions, recovers a crash after claim and after accept, opens an old database without command tables, and aborts a kernel HTTP call from the runtime. The [agent tests](../test/agent.test.cjs) cover a quiet event stream, page continuation, revisions, task attribution, an indented example that stays text, mixed indent and an indented fence closer, a late background answer, a late quiet result, a cited answer that follows quiet, an older task round that does not finish the current one, one read of each sealed cursor per poll, and a scheduled delivery caught up after close, repeated once, cancelled on the same page or a later page, kept quiet, held until its destination is known, shown without guessing among several requests on one thread, held when a later page fails, kept hidden when the feed fails after a restart, or kept hidden when a 200 body is not a valid page. The [task state test](../test/task-state.test.cjs) checks which run may change a task. The [delivery state test](../test/delivery-state.test.cjs) checks which read may show a report. The [protocol tests](../test/protocol.test.cjs) exercise text parsing. For cross-repository recovery, run `REGENIC_REPO=/path/to/regenic node --experimental-sqlite --test test/kernel-recovery.integration.cjs` after building both repositories and confirm the [integration test](../test/kernel-recovery.integration.cjs) ran without skipping.

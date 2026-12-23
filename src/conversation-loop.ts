@@ -1,9 +1,10 @@
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
 import { dailyRequest, type DailyOperation } from "./daily";
-import { claimDaily, claimStart, claimSteer, dispatchDaily, startDispatch, steerDispatch } from "./command-dispatcher";
-import { DISPATCH_TIMEOUT_MS, ISOLATED_NOTE, nextCheckAt, type AttemptRecord } from "./command-attempt";
+import { claimDaily, claimStart, claimSteer, dispatchDaily, startDispatch, steerDispatch, type DailyAttemptPayload } from "./command-dispatcher";
+import { DISPATCH_TIMEOUT_MS, ISOLATED_NOTE, type AttemptRecord } from "./command-attempt";
+import { CommandCommitter } from "./command-commit";
 import type { ExecutionRuntime } from "./execution-runtime";
-import { KernelRequestError, type DailyFlowResult, type InputReceipt, type KernelPort, type RunSnapshot, type StartRunInput } from "./kernel";
+import { KernelRequestError, type DailyFlowResult, type DailyTryResult, type InputReceipt, type KernelPort, type RunSnapshot, type StartRunInput } from "./kernel";
 import { bubbleRoute, canEnterRunningTurn, routeExecutorId, routeMatchesRun } from "./message-route";
 import {
   APPLY_WAIT_NOTE as SCHEDULE_APPLY_WAIT_NOTE,
@@ -18,7 +19,6 @@ import type { AgentStore, BubbleRecord, RunRecord } from "./store";
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 const RELEASED = new Set(["released", "left"]);
 const NEXT_TURN_NOTE = "这一轮结束后接着处理";
-const CHECKING_NOTE = "正在核对";
 const SEQUENCE_WAIT_NOTE = "等更早发出的消息";
 
 export interface ConversationLoopHost {
@@ -33,6 +33,10 @@ export interface ConversationLoopHost {
   dailyOperationFor: (daily: NonNullable<ReturnType<typeof dailyRequest>>, bubbleId: string, executorId: string) => DailyOperation;
   finishDailyOperation: (operation: DailyOperation, result: unknown) => Promise<string>;
   finishDailyChoice: (bubbleId: string, operation: DailyOperation, result: unknown) => Promise<string>;
+  finishDailyTry: (bubbleId: string, payload: DailyAttemptPayload, result: DailyTryResult | void) => Promise<string>;
+  queueDailyTry: (bubbleId: string, operation: DailyOperation, flowId: string) => void;
+  releaseWait: <T>(work: () => Promise<T>) => Promise<T>;
+  waitForFollowUp: () => Promise<void>;
   frontStart: (bubble: BubbleRecord) => StartRunInput | null;
   continueStillBound: (bubble: BubbleRecord, request: StartRunInput) => boolean;
   settleFrontStartError: (bubble: BubbleRecord, request: StartRunInput, error: unknown, alreadySubmitted: boolean) => void;
@@ -45,9 +49,12 @@ export interface ConversationLoopHost {
 
 /** Dispatch ready starts and steers. Receipt checks stay in ReceiptReconciler. */
 export class ConversationLoop {
-  private readonly launched: Array<Promise<void>> = [];
+  private readonly launched = new Set<Promise<void>>();
+  private readonly committer: CommandCommitter;
 
-  constructor(private readonly host: ConversationLoopHost) {}
+  constructor(private readonly host: ConversationLoopHost) {
+    this.committer = new CommandCommitter(host.store, host.now);
+  }
 
   private dispatchHost() {
     return {
@@ -58,7 +65,20 @@ export class ConversationLoop {
   }
 
   async pump(): Promise<void> {
+    await this.dispatchReady();
+    while (this.launched.size > 0) {
+      const pending = [...this.launched];
+      await this.host.releaseWait(() => Promise.race([
+        Promise.race(pending.map((item) => item.then(() => undefined, () => undefined))),
+        this.host.waitForFollowUp(),
+      ]));
+      await this.dispatchReady();
+    }
+  }
+
+  private async dispatchReady(): Promise<void> {
     this.noteSequenceWait();
+    this.dispatchReadyTries();
     for (const run of this.host.store.runs()) {
       if (run.role !== "front" || TERMINAL.has(run.status) || RELEASED.has(run.output_state ?? "")) continue;
       await this.steerOrQueue(run);
@@ -90,13 +110,47 @@ export class ConversationLoop {
       if (!attempt) break;
       this.launchStart(next, request, attempt);
     }
-    const batch = this.launched.splice(0, this.launched.length);
-    await Promise.all(batch);
+  }
+
+  private dispatchReadyTries(): void {
+    for (const command of this.host.store.commands()) {
+      if (command.operation !== "daily-try" || command.state !== "queued") continue;
+      const payload = command.payload ? JSON.parse(command.payload) as DailyAttemptPayload : null;
+      if (!payload?.bubbleId || !payload.flow) continue;
+      const origin = this.host.store.bubble(payload.bubbleId);
+      if (!origin || origin.turn_state === "cancelled") continue;
+      const attempt = claimDaily(this.host.store, {
+        ...origin,
+        id: command.source_message_id,
+        client_request_id: command.client_request_id,
+      }, {
+        id: payload.bubbleId,
+        time: payload.time,
+        topic: payload.topic,
+        executorId: payload.executorId,
+        flow: payload.flow,
+        status: "confirmed",
+      }, payload);
+      if (!attempt) continue;
+      this.launchDailyTry(payload.bubbleId, payload, attempt);
+    }
   }
 
   launchDaily(bubbleId: string, operation: DailyOperation, attempt: AttemptRecord): void {
     const pending = dispatchDaily(this.dispatchHost(), attempt);
-    this.launched.push(this.finishDaily(bubbleId, operation, attempt, pending));
+    this.track(this.finishDaily(bubbleId, operation, attempt, pending));
+  }
+
+  private launchDailyTry(bubbleId: string, payload: DailyAttemptPayload, attempt: AttemptRecord): void {
+    const pending = dispatchDaily(this.dispatchHost(), attempt);
+    this.track(this.finishDailyTry(bubbleId, payload, attempt, pending));
+  }
+
+  private track(work: Promise<void>): void {
+    const pending = work.finally(() => {
+      this.launched.delete(pending);
+    });
+    this.launched.add(pending);
   }
 
   private async finishDaily(
@@ -120,7 +174,7 @@ export class ConversationLoop {
 
   private launchStart(bubble: BubbleRecord, request: StartRunInput, attempt: AttemptRecord): void {
     const pending = startDispatch(this.dispatchHost(), attempt);
-    this.launched.push(this.finishStart(bubble, request, attempt, pending));
+    this.track(this.finishStart(bubble, request, attempt, pending));
   }
 
   private async finishStart(
@@ -159,127 +213,93 @@ export class ConversationLoop {
     const reply = phrase === "另建一条" || phrase === "改投到这里"
       ? await this.host.finishDailyChoice(bubbleId, operation, result)
       : await this.host.finishDailyOperation(operation, result);
-    this.host.store.transaction(() => {
-      const current = this.host.store.commandByBubble(bubbleId);
-      const unresolved = this.host.store.attempt(attempt.attempt_id);
-      if (!current || current.state === "cancelled" || !unresolved) return;
-      if (unresolved.state !== "submitting" && unresolved.state !== "reconciling") return;
-      const committed = this.host.store.commitAttempt(unresolved.attempt_id, unresolved.version, {
-        state: "accepted",
-        waiting_reason: null,
-        next_check_at: null,
-      });
-      if (!committed) return;
-      this.host.store.setTurn(bubbleId, "done");
-      this.host.store.updateCommand(current.command_id, { state: "accepted", waiting_reason: null });
-      this.host.system("text", reply, null, "daily-" + bubbleId);
-    });
+    const saved = result as DailyFlowResult | { id?: string; schedule?: string } | undefined;
+    const latestAttempt = this.host.store.latestAttempt(command.command_id) ?? attempt;
+    const payload = latestAttempt?.payload ? JSON.parse(latestAttempt.payload) as DailyAttemptPayload : null;
+    const flowId = phrase === "改投到这里"
+      ? payload?.similarId
+      : saved && "id" in saved ? saved.id : operation.flowId;
+    const needsTry = (phrase === "另建一条" || phrase === "改投到这里") && Boolean(flowId) && Boolean(this.host.kernel.tryDailyFlow);
+    const accepted = this.committer.acceptDaily(bubbleId, attempt, Boolean(needsTry && flowId));
+    if (!accepted) return;
+    if (needsTry && flowId) this.host.queueDailyTry(bubbleId, operation, flowId);
+    this.host.system("text", reply, null, "daily-" + bubbleId);
+    if (needsTry) this.dispatchReadyTries();
+  }
+
+  private async finishDailyTry(
+    bubbleId: string,
+    payload: DailyAttemptPayload,
+    attempt: AttemptRecord,
+    pending: Promise<unknown>,
+  ): Promise<void> {
+    try {
+      const result = await this.host.runtime.wait(pending, DISPATCH_TIMEOUT_MS);
+      await this.commitDailyTry(bubbleId, payload, result as DailyTryResult | void, attempt);
+    } catch (error) {
+      const timeout = error instanceof Error && error.message === "receipt timeout";
+      if (!timeout) {
+        await this.commitDailyTry(bubbleId, payload, undefined, attempt, error);
+        return;
+      }
+      this.holdDaily(bubbleId, attempt, error);
+      void pending.then((result) => this.host.commit(async () => {
+        const latest = this.host.store.attempt(attempt.attempt_id);
+        if (!latest || (latest.state !== "submitting" && latest.state !== "reconciling")) return;
+        await this.commitDailyTry(bubbleId, payload, result as DailyTryResult | void, latest);
+      })).catch(() => undefined);
+    }
+  }
+
+  async commitDailyTry(
+    bubbleId: string,
+    payload: DailyAttemptPayload,
+    result: DailyTryResult | void,
+    attempt: AttemptRecord,
+    error?: unknown,
+  ): Promise<void> {
+    const command = this.host.store.command(attempt.command_id);
+    const bubble = this.host.store.bubble(bubbleId);
+    if (!command || command.state === "cancelled" || bubble?.turn_state === "cancelled") return;
+    const latest = this.host.store.attempt(attempt.attempt_id) ?? attempt;
+    if (latest.state !== "submitting" && latest.state !== "reconciling") return;
+    const note = error
+      ? "这次没有触发成功。" + (error instanceof Error ? error.message : "")
+      : await this.host.finishDailyTry(bubbleId, payload, result);
+    if (!this.committer.acceptDailyTry(bubbleId, attempt)) return;
+    if (note) {
+      const shown = this.host.store.bubble("daily-" + bubbleId);
+      if (shown) this.host.store.updateBubble(shown.id, { body: shown.body + (note.startsWith(" ") ? note : " " + note) });
+      else this.host.system("text", note, null, "daily-try-" + bubbleId);
+    }
   }
 
   holdDaily(bubbleId: string, attempt: AttemptRecord, error: unknown): void {
-    const command = this.host.store.commandByBubble(bubbleId);
+    const command = this.host.store.command(attempt.command_id) ?? this.host.store.commandByBubble(bubbleId);
     if (!command || command.state === "cancelled") return;
     const latest = this.host.store.attempt(attempt.attempt_id) ?? attempt;
     if (latest.state !== "submitting" && latest.state !== "reconciling") return;
     const detail = error instanceof Error && error.message ? error.message : "连接中断";
-    this.host.store.transaction(() => {
-      this.host.store.commitAttempt(latest.attempt_id, latest.version, {
-        state: "reconciling",
-        waiting_reason: "checking",
-        next_check_at: nextCheckAt(this.host.now(), latest.check_count + 1),
-        check_count: latest.check_count + 1,
-      });
-      this.host.store.updateCommand(command.command_id, { state: "reconciling", waiting_reason: "checking" });
-      this.host.store.updateBubble(bubbleId, {
-        turn_state: "reconciling",
-        note: "正在创建：" + detail,
-        waiting_reason: "checking",
-      });
-    });
+    this.committer.holdDaily(bubbleId, latest, "正在创建：" + detail);
   }
 
   commitFrontRun(bubbleId: string, run: RunSnapshot, attempt?: AttemptRecord | null): void {
-    this.host.store.transaction(() => {
-      const command = this.host.store.commandByBubble(bubbleId);
-      const bubble = this.host.store.bubble(bubbleId);
-      if (command?.state === "cancelled" || bubble?.turn_state === "cancelled") return;
-      this.host.store.setTurn(bubbleId, "running");
-      const current = attempt
-        ? this.host.store.attempt(attempt.attempt_id) ?? attempt
-        : command ? this.host.store.unresolvedAttempt(command.command_id) : null;
-      if (current) {
-        this.host.store.commitAttempt(current.attempt_id, current.version, {
-          state: "accepted",
-          returned_run_id: run.run_id,
-          waiting_reason: null,
-          next_check_at: null,
-        });
-      }
-      if (command) {
-        this.host.store.updateCommand(command.command_id, {
-          state: "accepted",
-          operation: current?.operation ?? (command.operation === "continue" ? "continue" : "start"),
-          run_id: run.run_id,
-          waiting_reason: null,
-        });
-      }
-      if (!this.host.store.runs().some((item) => item.run_id === run.run_id)) {
-        this.host.rememberRun(run, "front", bubbleId, null);
-      }
-    });
+    if (!this.committer.acceptStart(bubbleId, run, attempt)) return;
+    if (!this.host.store.runs().some((item) => item.run_id === run.run_id)) {
+      this.host.rememberRun(run, "front", bubbleId, null);
+    }
   }
 
   applySteer(bubbleId: string, receipt: InputReceipt, attempt?: AttemptRecord | null): void {
-    this.host.store.transaction(() => {
-      const command = this.host.store.commandByBubble(bubbleId);
-      const current = attempt
-        ? this.host.store.attempt(attempt.attempt_id)
-        : command ? this.host.store.unresolvedAttempt(command.command_id) ?? this.host.store.latestAttempt(command.command_id) : null;
-      if (current && current.state !== "submitting" && current.state !== "reconciling") return;
-      if (receipt.status === "delivered") {
-        if (current) {
-          this.host.store.commitAttempt(current.attempt_id, current.version, {
-            state: "accepted",
-            returned_run_id: current.target_run_id,
-            waiting_reason: null,
-            next_check_at: null,
-          });
-        }
-        this.host.store.updateBubble(bubbleId, { turn_state: "done", note: null, waiting_reason: null });
-        if (command) this.host.store.updateCommand(command.command_id, { state: "accepted", waiting_reason: null });
-        return;
-      }
-      if (receipt.status === "rejected") {
-        if (current) {
-          this.host.store.commitAttempt(current.attempt_id, current.version, {
-            state: "rejected",
-            waiting_reason: "next_turn",
-            next_check_at: null,
-          });
-        }
-        this.host.store.updateBubble(bubbleId, { turn_state: "pending", note: NEXT_TURN_NOTE, waiting_reason: "next_turn" });
-        if (command) {
-          this.host.store.updateCommand(command.command_id, {
-            state: "queued",
-            operation: "start",
-            run_id: null,
-            waiting_reason: "next_turn",
-          });
-        }
-        return;
-      }
-      if (current) {
-        const checkCount = current.check_count + 1;
-        this.host.store.commitAttempt(current.attempt_id, current.version, {
-          state: "reconciling",
-          waiting_reason: "checking",
-          check_count: checkCount,
-          next_check_at: nextCheckAt(this.host.now(), checkCount),
-        });
-      }
-      this.host.store.updateBubble(bubbleId, { turn_state: "held", note: CHECKING_NOTE, waiting_reason: "checking" });
-      if (command) this.host.store.updateCommand(command.command_id, { state: "reconciling", waiting_reason: "checking" });
-    });
+    if (receipt.status === "delivered") {
+      this.committer.acceptSteer(bubbleId, attempt);
+      return;
+    }
+    if (receipt.status === "rejected") {
+      this.committer.rejectSteer(bubbleId, attempt);
+      return;
+    }
+    this.committer.markSteerChecking(bubbleId, attempt);
   }
 
   noteIsolatedAttempts(): void {
@@ -417,7 +437,7 @@ export class ConversationLoop {
       const attempt = claimSteer(this.host.store, next, current, requestId);
       if (!attempt) return;
       const pending = steerDispatch(this.dispatchHost(), attempt);
-      this.launched.push(this.finishSteer(next.id, current.run_id, attempt, pending));
+      this.track(this.finishSteer(next.id, current.run_id, attempt, pending));
       return;
     }
   }
@@ -431,6 +451,10 @@ export class ConversationLoop {
     try {
       const receipt = await this.host.runtime.wait(pending, DISPATCH_TIMEOUT_MS);
       this.applySteer(bubbleId, receipt, attempt);
+      const latest = this.host.store.attempt(attempt.attempt_id);
+      if (latest && (latest.state === "submitting" || latest.state === "reconciling")) {
+        this.committer.backoff(latest, "held");
+      }
     } catch (error) {
       void pending.then((receipt) => this.host.commit(() => {
         const latest = this.host.store.attempt(attempt.attempt_id);
@@ -442,21 +466,9 @@ export class ConversationLoop {
         this.markWaiting(runId);
         return;
       }
-      this.host.store.transaction(() => {
-        this.host.store.updateBubble(bubbleId, { turn_state: "held", note: CHECKING_NOTE, waiting_reason: "checking" });
-        const command = this.host.store.commandByBubble(bubbleId);
-        if (command) this.host.store.updateCommand(command.command_id, { state: "reconciling", waiting_reason: "checking" });
-        const latest = this.host.store.attempt(attempt.attempt_id);
-        if (latest) {
-          const checkCount = latest.check_count + 1;
-          this.host.store.commitAttempt(latest.attempt_id, latest.version, {
-            state: "reconciling",
-            waiting_reason: "checking",
-            check_count: checkCount,
-            next_check_at: nextCheckAt(this.host.now(), checkCount),
-          });
-        }
-      });
+      this.committer.markSteerChecking(bubbleId, attempt);
+      const latest = this.host.store.attempt(attempt.attempt_id);
+      if (latest) this.committer.backoff(latest, "held");
     }
   }
 
@@ -486,28 +498,6 @@ export class ConversationLoop {
   }
 
   private releaseSteerClaim(bubbleId: string): void {
-    this.host.store.transaction(() => {
-      const command = this.host.store.commandByBubble(bubbleId);
-      const attempt = command ? this.host.store.unresolvedAttempt(command.command_id) : null;
-      if (attempt) {
-        this.host.store.commitAttempt(attempt.attempt_id, attempt.version, {
-          state: "rejected",
-          waiting_reason: null,
-        });
-      }
-      if (command && (command.state === "submitting" || command.state === "reconciling")) {
-        this.host.store.updateCommand(command.command_id, {
-          state: "queued",
-          operation: "start",
-          run_id: null,
-          waiting_reason: null,
-        });
-      }
-      this.host.store.updateBubble(bubbleId, {
-        turn_state: "pending",
-        note: NEXT_TURN_NOTE,
-        waiting_reason: "next_turn",
-      });
-    });
+    this.committer.releaseSteerUnsupported(bubbleId);
   }
 }

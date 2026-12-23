@@ -2,6 +2,7 @@ import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import type { ExecutorChoice } from "./capabilities";
 import { describeSchedule } from "./daily";
+import { currentKernelSignal } from "./kernel-signal";
 
 /**
  * The only module that knows the kernel's HTTP paths.
@@ -293,7 +294,9 @@ export function createHttpKernel(options: {
       const existing = await call(request, origin, options.personalKey, "GET", "/v1/me/flows");
       if (!Array.isArray(existing)) throw new Error("无法读取自动化列表");
       const current = existing.find(row => flowRowId(row) === id);
-      if (!current || !similarDailyTask(current, flow) || !sameDailyShape(current, flow, true)) {
+      if (!current) throw new Error("原来的定时任务已变化，没有改投");
+      if (sameDailyReceipt(current, flow)) return { schedule: scheduleOf(current) };
+      if (!similarDailyTask(current, flow) || !sameDailyShape(current, flow, true)) {
         throw new Error("原来的定时任务已变化，没有改投");
       }
       const config = asRecord(asRecord(current).config);
@@ -518,6 +521,7 @@ async function call(
   path: string,
   payload?: unknown,
 ): Promise<unknown> {
+  const signal = currentKernelSignal();
   const response = await request(`${origin}${path}`, {
     method,
     headers: {
@@ -526,6 +530,7 @@ async function call(
       ...(payload === undefined ? {} : { "content-type": "application/json" }),
     },
     ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
+    ...(signal ? { signal } : {}),
   });
   const text = await response.text();
   const body = text ? JSON.parse(text) as unknown : undefined;

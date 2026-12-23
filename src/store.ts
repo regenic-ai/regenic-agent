@@ -18,7 +18,7 @@ export type CommandState =
   | "reconciling"
   | "cancelled";
 
-export type CommandOperation = "start" | "continue" | "steer" | "daily";
+export type CommandOperation = "start" | "continue" | "steer" | "daily" | "daily-try";
 
 export interface CommandRecord {
   command_id: string;
@@ -372,6 +372,10 @@ export class AgentStore {
 
   close(): void {
     this.db.close();
+  }
+
+  metaWithPrefix(prefix: string): Array<{ key: string; value: string }> {
+    return this.db.prepare(`SELECT key, value FROM meta WHERE key LIKE ?`).all(prefix + "%") as Array<{ key: string; value: string }>;
   }
 
   meta(key: string): string | null {

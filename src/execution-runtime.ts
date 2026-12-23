@@ -1,31 +1,66 @@
 import { withTimeout } from "./command-attempt";
+import { runWithKernelSignal } from "./kernel-signal";
 
 export const EXECUTION_CONCURRENCY = 8;
+export const INTERACTIVE_CONCURRENCY = 4;
+export const BACKGROUND_CONCURRENCY = 4;
+export const EXECUTOR_CONCURRENCY = 2;
+export const READ_CONCURRENCY = 8;
+
+export type RuntimeLane = "interactive" | "background" | "read";
+
+interface SlotWaiter {
+  lane: RuntimeLane;
+  executorId?: string;
+  resolve: () => void;
+}
 
 /**
  * Owns real kernel I/O. Waiting may time out; the underlying request stays
  * registered until it actually finishes. Network work never takes the agent gate.
+ * Interactive starts keep reserved slots when background receipt queries hang.
  */
 export class ExecutionRuntime {
   private readonly inFlight = new Map<string, Promise<unknown>>();
+  private readonly controllers = new Map<string, AbortController>();
   private active = 0;
-  private readonly waiters: Array<() => void> = [];
+  private interactive = 0;
+  private background = 0;
+  private reads = 0;
+  private readonly executorActive = new Map<string, number>();
+  private readonly waiters: SlotWaiter[] = [];
 
-  constructor(private readonly limit = EXECUTION_CONCURRENCY) {}
+  constructor(
+    private readonly limit = EXECUTION_CONCURRENCY,
+    private readonly interactiveLimit = INTERACTIVE_CONCURRENCY,
+    private readonly backgroundLimit = BACKGROUND_CONCURRENCY,
+    private readonly executorLimit = EXECUTOR_CONCURRENCY,
+  ) {}
 
   busy(key: string): boolean {
     return this.inFlight.has(key);
   }
 
-  activeCount(): number {
+  activeCount(lane?: RuntimeLane): number {
+    if (lane === "interactive") return this.interactive;
+    if (lane === "background") return this.background;
+    if (lane === "read") return this.reads;
     return this.active;
   }
 
-  invoke<T>(key: string, work: () => Promise<T>): Promise<T> {
+  invoke<T>(
+    key: string,
+    work: (signal: AbortSignal) => Promise<T>,
+    lane: RuntimeLane = "interactive",
+    executorId?: string,
+  ): Promise<T> {
     const existing = this.inFlight.get(key);
     if (existing) return existing as Promise<T>;
-    const run = this.withSlot(work).finally(() => {
+    const controller = new AbortController();
+    this.controllers.set(key, controller);
+    const run = this.withSlot(lane, executorId, () => runWithKernelSignal(controller.signal, () => work(controller.signal))).finally(() => {
       if (this.inFlight.get(key) === run) this.inFlight.delete(key);
+      if (this.controllers.get(key) === controller) this.controllers.delete(key);
     });
     this.inFlight.set(key, run);
     return run;
@@ -35,17 +70,50 @@ export class ExecutionRuntime {
     return withTimeout(work, ms);
   }
 
-  private async withSlot<T>(work: () => Promise<T>): Promise<T> {
-    if (this.active >= this.limit) {
-      await new Promise<void>((resolve) => this.waiters.push(resolve));
+  cancel(key: string): void {
+    this.controllers.get(key)?.abort();
+  }
+
+  private canTake(lane: RuntimeLane, executorId?: string): boolean {
+    if (lane === "read") return this.reads < READ_CONCURRENCY;
+    if (this.active >= this.limit) return false;
+    if (lane === "interactive" && this.interactive >= this.interactiveLimit) return false;
+    if (lane === "background" && this.background >= this.backgroundLimit) return false;
+    if (executorId && (this.executorActive.get(executorId) ?? 0) >= this.executorLimit) return false;
+    return true;
+  }
+
+  private async withSlot<T>(lane: RuntimeLane, executorId: string | undefined, work: () => Promise<T>): Promise<T> {
+    while (!this.canTake(lane, executorId)) {
+      await new Promise<void>((resolve) => this.waiters.push({ lane, executorId, resolve }));
     }
-    this.active += 1;
+    if (lane === "read") this.reads += 1;
+    else {
+      this.active += 1;
+      if (lane === "interactive") this.interactive += 1;
+      else this.background += 1;
+      if (executorId) this.executorActive.set(executorId, (this.executorActive.get(executorId) ?? 0) + 1);
+    }
     try {
       return await work();
     } finally {
-      this.active -= 1;
-      const next = this.waiters.shift();
-      if (next) next();
+      if (lane === "read") this.reads -= 1;
+      else {
+        this.active -= 1;
+        if (lane === "interactive") this.interactive -= 1;
+        else this.background -= 1;
+        if (executorId) {
+          const next = (this.executorActive.get(executorId) ?? 1) - 1;
+          if (next <= 0) this.executorActive.delete(executorId);
+          else this.executorActive.set(executorId, next);
+        }
+      }
+      this.wakeWaiters();
     }
+  }
+
+  private wakeWaiters(): void {
+    const pending = this.waiters.splice(0, this.waiters.length);
+    for (const waiter of pending) waiter.resolve();
   }
 }

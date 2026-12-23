@@ -1,6 +1,6 @@
 import type { AttemptRecord } from "./command-attempt";
 import type { DailyOperation } from "./daily";
-import type { ExecutionRuntime } from "./execution-runtime";
+import type { ExecutionRuntime, RuntimeLane } from "./execution-runtime";
 import type { DailyFlowResult, InputReceipt, KernelPort, RunSnapshot, StartRunInput } from "./kernel";
 import { serializeStartRequest } from "./start-request";
 import type { AgentStore, BubbleRecord, RunRecord } from "./store";
@@ -129,7 +129,7 @@ export function claimSteer(
   return command ? store.unresolvedAttempt(command.command_id) : null;
 }
 
-export function startDispatch(host: DispatchHost, attempt: AttemptRecord): Promise<RunSnapshot> {
+export function startDispatch(host: DispatchHost, attempt: AttemptRecord, lane: RuntimeLane = "interactive"): Promise<RunSnapshot> {
   const request = JSON.parse(attempt.payload) as StartRunInput;
   return host.runtime.invoke(`start:${attempt.attempt_id}`, () => host.kernel.startRun({
     chainId: request.chainId,
@@ -138,32 +138,32 @@ export function startDispatch(host: DispatchHost, attempt: AttemptRecord): Promi
     clientRequestId: attempt.client_request_id,
     ...(request.context ? { context: request.context } : {}),
     ...(request.continue ? { continue: true } : {}),
-  }));
+  }), lane, request.executorId);
 }
 
-export function steerDispatch(host: DispatchHost, attempt: AttemptRecord): Promise<InputReceipt> {
+export function steerDispatch(host: DispatchHost, attempt: AttemptRecord, lane: RuntimeLane = "interactive"): Promise<InputReceipt> {
   const payload = JSON.parse(attempt.payload) as { text: string };
   if (!attempt.target_run_id) throw new Error("steer attempt missing target run");
   return host.runtime.invoke(`steer:${attempt.attempt_id}`, () => host.kernel.steerRun(attempt.target_run_id!, {
     text: payload.text,
     clientRequestId: attempt.client_request_id,
-  }));
+  }), lane, attempt.executor_id ?? undefined);
 }
 
-export function dispatchDaily(host: DispatchHost, attempt: AttemptRecord): Promise<unknown> {
+export function dispatchDaily(host: DispatchHost, attempt: AttemptRecord, lane: RuntimeLane = "interactive"): Promise<unknown> {
   const payload = JSON.parse(attempt.payload) as DailyAttemptPayload;
   if (payload.kind === "retarget") {
     if (!host.kernel.retargetDailyFlow) throw new Error("核心不支持改投");
     if (!payload.similarId) throw new Error("原来的定时任务没有编号，没有改投");
-    return host.runtime.invoke(`daily:${attempt.attempt_id}`, () => host.kernel.retargetDailyFlow!(payload.similarId!, payload.flow));
+    return host.runtime.invoke(`daily:${attempt.attempt_id}`, () => host.kernel.retargetDailyFlow!(payload.similarId!, payload.flow), lane, payload.executorId);
   }
   if (payload.kind === "try") {
     if (!host.kernel.tryDailyFlow) throw new Error("核心不支持试跑");
     if (!payload.flowId) throw new Error("定时任务没有编号");
     return host.runtime.invoke(`daily-try:${attempt.attempt_id}`, () => host.kernel.tryDailyFlow!(payload.flowId!, {
       command_id: payload.commandId,
-    }));
+    }), lane, payload.executorId);
   }
   if (!host.kernel.ensureDailyFlow) throw new Error("核心不支持定时调研");
-  return host.runtime.invoke(`daily:${attempt.attempt_id}`, () => host.kernel.ensureDailyFlow!(payload.flow, payload.create ? { create: true } : undefined));
+  return host.runtime.invoke(`daily:${attempt.attempt_id}`, () => host.kernel.ensureDailyFlow!(payload.flow, payload.create ? { create: true } : undefined), lane, payload.executorId);
 }
