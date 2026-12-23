@@ -985,7 +985,7 @@ function sameDailyShape(
   const trigger = asRecord(config.trigger);
   const handler = asRecord(config.handler);
   const wanted = flow.config.trigger as typeof flow.config.trigger & { weekdays?: unknown; monthdays?: unknown };
-  return asRecord(config.report_to).app_id === flow.config.report_to.app_id
+  return sameDailyApp(row, flow)
     && trigger.kind === wanted.kind
     && trigger.interval_ms === wanted.interval_ms
     && trigger.at_minute === wanted.at_minute
@@ -1000,10 +1000,16 @@ function sameClockTask(row: unknown, flow: ReturnType<typeof import("./daily").d
   const config = asRecord(asRecord(row).config);
   const trigger = asRecord(config.trigger);
   const handler = asRecord(config.handler);
-  return asRecord(config.report_to).app_id === flow.config.report_to.app_id
+  return sameDailyApp(row, flow)
     && trigger.at_minute === flow.config.trigger.at_minute
     && trigger.timezone === flow.config.trigger.timezone
     && handler.task === flow.config.handler.task;
+}
+
+/** A cleared address still belongs to this assistant. A present address must name this app. */
+function sameDailyApp(row: unknown, flow: ReturnType<typeof import("./daily").dailyFlow>): boolean {
+  const address = reportAddressOf(row);
+  return !address || address.app_id === flow.config.report_to.app_id;
 }
 
 function differentDailyPeriod(row: unknown, flow: ReturnType<typeof import("./daily").dailyFlow>): boolean {
@@ -1019,8 +1025,7 @@ function sameDailyReceipt(row: unknown, flow: ReturnType<typeof import("./daily"
 }
 
 function sameDailyIdentity(row: unknown, flow: ReturnType<typeof import("./daily").dailyFlow>): boolean {
-  return asRecord(asRecord(asRecord(row).config).report_to).app_id === flow.config.report_to.app_id
-    && sameDailyTask(row, flow);
+  return sameDailyApp(row, flow) && sameDailyTask(row, flow);
 }
 
 function sameDailyTask(row: unknown, flow: ReturnType<typeof import("./daily").dailyFlow>): boolean {
@@ -1042,7 +1047,7 @@ function sameRetargetReceipt(row: unknown, flow: ReturnType<typeof import("./dai
   return sameDailyAddress(row, flow) && sameDailyTask(row, flow);
 }
 
-/** Same clock, topic and app, addressed somewhere else. A paused row still matches. */
+/** Same clock, topic and app, addressed somewhere else or not addressed. A paused row still matches. */
 function similarDailyTask(row: unknown, flow: ReturnType<typeof import("./daily").dailyFlow>): boolean {
   return !sameDailyAddress(row, flow) && sameDailyShape(row, flow, false);
 }

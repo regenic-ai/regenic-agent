@@ -2102,6 +2102,49 @@ describe("command lifecycle", () => {
     agent.close();
   });
 
+  it("asks before creating another daily task after the saved address was cleared", async () => {
+    const { createHttpKernel } = require("../dist/kernel");
+    const { agent, kernel } = await openAgent();
+    const saved = [];
+    const http = createHttpKernel({
+      origin: "http://core",
+      personalKey: "k",
+      fetch: async (url, init = {}) => {
+        const method = init.method ?? "GET";
+        const path = new URL(url).pathname;
+        if (method === "GET") return Response.json(saved);
+        if (method === "PATCH") {
+          const id = decodeURIComponent(path.split("/").at(-2) ?? "");
+          const row = saved.find((item) => item.id === id);
+          const body = JSON.parse(init.body);
+          row.config = { ...row.config, report_to: body.report_to };
+          return Response.json(row);
+        }
+        const row = { id: `flow-${saved.length + 1}`, ...JSON.parse(init.body) };
+        saved.push(row);
+        return Response.json(row);
+      },
+    });
+    kernel.ensureDailyFlow = (flow, options) => http.ensureDailyFlow(flow, options);
+    kernel.retargetDailyFlow = (id, flow, expected) => http.retargetDailyFlow(id, flow, expected);
+    kernel.readDailyFlow = (id) => http.readDailyFlow(id);
+    kernel.tryDailyFlow = async () => ({ report_to: saved[0]?.config.report_to ?? null });
+    await agent.postMessage("每天 09:00 调研 清空后再发", "cleared-create");
+    await agent.poll();
+    assert.equal(saved.length, 1);
+    delete saved[0].config.report_to;
+    await agent.postMessage("每天 09:00 调研 清空后再发", "cleared-again");
+    assert.equal(saved.length, 1);
+    const openCards = agent.snapshot().cards.filter((card) => card.type === "question" && card.payload.source === "daily" && card.status === "open");
+    assert.equal(openCards.length, 1);
+    await agent.answer(openCards[0].id, [{ id: "choice", selected: ["改投到这里"] }]);
+    await agent.poll();
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].config.report_to.app_id, "regenic.agent");
+    assert.equal(Boolean(saved[0].config.report_to.session_id), true);
+    agent.close();
+  });
+
   it("submits a confirmed empty address as the retarget compare value", async () => {
     const { agent, kernel } = await openAgent();
     let expected = "unset";

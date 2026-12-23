@@ -157,6 +157,60 @@ describe("personal agent", () => {
     assert.equal(posts.length, 0);
   });
 
+  it("treats a daily task with a cleared address as existing instead of creating another one", async () => {
+    const { dailyRequest, dailyFlow } = require("../dist/daily");
+    const cleared = dailyFlow(dailyRequest("每天 09:00 调研项目"), "origin", "dsh");
+    delete cleared.config.report_to;
+    const paused = dailyFlow(dailyRequest("每天 09:00 调研项目"), "origin", "dsh");
+    delete paused.config.report_to;
+    paused.config.enabled = false;
+    const monday = dailyFlow(dailyRequest("每天 09:00 调研项目"), "origin", "dsh");
+    delete monday.config.report_to;
+    monday.config.trigger.weekdays = [1];
+    const requested = dailyFlow(dailyRequest("每天 09:00 调研项目"), "here", "dsh");
+    const posts = [];
+    let rows = [];
+    const kernel = createHttpKernel({
+      origin: "http://core",
+      personalKey: "k",
+      fetch: async (_url, init = {}) => {
+        if ((init.method ?? "GET") === "POST") {
+          posts.push(JSON.parse(init.body));
+          return Response.json({ id: "posted" });
+        }
+        return Response.json(rows);
+      },
+    });
+    rows = [{ id: "cleared", ...cleared }];
+    assert.deepEqual(await kernel.ensureDailyFlow(requested), {
+      outcome: "similar",
+      id: "cleared",
+      schedule: "每天 09:00",
+      report_to: null,
+      enabled: true,
+      executor: "dsh",
+    });
+    rows = [{ id: "paused-cleared", ...paused }];
+    assert.deepEqual(await kernel.ensureDailyFlow(requested), {
+      outcome: "similar",
+      id: "paused-cleared",
+      schedule: "每天 09:00",
+      report_to: null,
+      enabled: false,
+      executor: "dsh",
+    });
+    rows = [{ id: "monday-cleared", ...monday }];
+    assert.deepEqual(await kernel.ensureDailyFlow(requested), {
+      outcome: "period",
+      id: "monday-cleared",
+      schedule: "每周一 09:00",
+      report_to: null,
+      enabled: true,
+      executor: "dsh",
+    });
+    assert.equal(posts.length, 0);
+  });
+
   it("reuses the pending daily operation after a restart", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     let current = agent;
