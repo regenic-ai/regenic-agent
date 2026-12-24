@@ -143,11 +143,13 @@ export function renderSourceSession(
 
   let lastReplied = -1;
   runs.forEach((item, index) => { if (item.replies.length) lastReplied = index; });
-  const failed = runs.filter((item, index) => item.trigger && !item.replies.length && index !== runs.length - 1).length;
+  const stillRunning = (item: Run, index: number) =>
+    index === runs.length - 1 && !item.replies.length && item.end !== null && clock - item.end < RUNNING_WINDOW;
+  const failed = runs.filter((item, index) => item.trigger && !item.replies.length && !stillRunning(item, index)).length;
 
   const html = runs.map((item, index) => {
     const latest = index === runs.length - 1;
-    const running = latest && !item.replies.length && item.end !== null && clock - item.end < RUNNING_WINDOW;
+    const running = stillRunning(item, index);
     const state = item.replies.length ? "done" : running ? "running" : item.trigger ? "missing" : "quiet";
     const tools = item.steps.filter((entry) => /tool\/call/.test(entry.body)).length;
     const retries = item.steps.filter((entry) => /llm\/retry$/.test(entry.body)).length;

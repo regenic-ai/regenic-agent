@@ -102,6 +102,7 @@ describe("source session", () => {
     assert.match(later, /3 次执行 · 1 次没有产出报告/);
     const stale = renderSourceSession(events, "dsh:s", escapeText, escapeAttr, Date.parse(at(52 * 60)));
     assert.deepEqual(runsOf(stale).map((run) => run.state), ["missing", "done", "missing"]);
+    assert.match(stale, /3 次执行 · 2 次没有产出报告/);
   });
 
   it("folds interim narration into the steps of a run that has a report", () => {
