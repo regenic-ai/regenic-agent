@@ -60,7 +60,21 @@ export interface BubbleRecord {
   /** Send order assigned by the page. Null when the caller did not choose one. */
   seq: number | null;
   created_at: string;
+  /** Conversation that shows this entry. Resolved on insert when the caller leaves it unset. */
+  conversation_id?: string | null;
 }
+
+/** One topic the user keeps apart from the others. Its executor chain is derived from its messages. */
+export interface ConversationRecord {
+  id: string;
+  /** Title the user typed. Null shows the first message instead. */
+  title: string | null;
+  created_at: string;
+  updated_at: string;
+  archived: number;
+}
+
+export const DEFAULT_CONVERSATION = "c-default";
 
 export interface RunRecord {
   run_id: string;
@@ -287,6 +301,13 @@ export class AgentStore {
         shown INTEGER NOT NULL,
         created_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS conversations (
+        id TEXT PRIMARY KEY,
+        title TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        archived INTEGER NOT NULL DEFAULT 0
+      );
     `);
     this.ensureColumn(
       "runs",
@@ -317,6 +338,8 @@ export class AgentStore {
     this.ensureColumn("bubbles", "target_chain_id", "ALTER TABLE bubbles ADD COLUMN target_chain_id TEXT");
     this.ensureColumn("bubbles", "seq", "ALTER TABLE bubbles ADD COLUMN seq INTEGER");
     this.ensureColumn("bubbles", "waiting_reason", "ALTER TABLE bubbles ADD COLUMN waiting_reason TEXT");
+    this.ensureColumn("bubbles", "conversation_id", "ALTER TABLE bubbles ADD COLUMN conversation_id TEXT");
+    this.adoptLegacyConversation();
     this.db.prepare(`UPDATE bubbles SET turn_state = 'cancelled' WHERE turn_state = 'done' AND note = '已取消'`).run();
     this.db.prepare(`UPDATE bubbles SET waiting_reason = 'executor_offline' WHERE turn_state = 'pending' AND note = '原来的执行器暂时不在，这条会等它回来' AND waiting_reason IS NULL`).run();
     this.ensureColumn("deliveries", "app_id", "ALTER TABLE deliveries ADD COLUMN app_id TEXT");
@@ -477,21 +500,143 @@ export class AgentStore {
   }
 
   insertBubble(row: BubbleRecord): void {
+    const conversationId = row.conversation_id?.trim() || this.conversationFor(row);
+    this.ensureConversation(conversationId, row.created_at);
     this.db.prepare(`
       INSERT INTO bubbles (
         id, role, kind, body, client_id, schedule_ref, task_id, turn_state, note, client_request_id, steer_run_id,
-        start_request, target_executor_id, target_chain_id, waiting_reason, seq, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        start_request, target_executor_id, target_chain_id, waiting_reason, seq, created_at, conversation_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       row.id, row.role, row.kind, row.body, row.client_id, row.schedule_ref ?? null, row.task_id,
       row.turn_state, row.note, row.client_request_id, row.steer_run_id, row.start_request,
       row.target_executor_id ?? null, row.target_chain_id ?? null, row.waiting_reason ?? null,
-      row.seq, row.created_at,
+      row.seq, row.created_at, conversationId,
     );
+    row.conversation_id = conversationId;
+    this.touchConversation(conversationId, row.created_at);
   }
 
   bubbles(): BubbleRecord[] {
     return this.db.prepare(`SELECT * FROM bubbles ORDER BY created_at, id`).all() as unknown as BubbleRecord[];
+  }
+
+  /** The conversation the page is showing. New user input and unlinked notices land here. */
+  activeConversation(): string {
+    return this.meta("active_conversation") || DEFAULT_CONVERSATION;
+  }
+
+  conversation(id: string): ConversationRecord | null {
+    return this.one<ConversationRecord>(`SELECT * FROM conversations WHERE id = ?`, id);
+  }
+
+  conversations(): ConversationRecord[] {
+    return this.db.prepare(`SELECT * FROM conversations ORDER BY updated_at DESC, id`).all() as unknown as ConversationRecord[];
+  }
+
+  ensureConversation(id: string, at: string): void {
+    const stamp = conversationStamp(at);
+    this.db.prepare(`
+      INSERT INTO conversations (id, title, created_at, updated_at, archived) VALUES (?, NULL, ?, ?, 0)
+      ON CONFLICT(id) DO NOTHING
+    `).run(id, stamp, stamp);
+  }
+
+  updateConversation(id: string, patch: Partial<Pick<ConversationRecord, "title" | "archived">>): void {
+    const current = this.conversation(id);
+    if (!current) return;
+    this.db.prepare(`UPDATE conversations SET title = ?, archived = ? WHERE id = ?`).run(
+      patch.title === undefined ? current.title : patch.title,
+      patch.archived ?? current.archived,
+      id,
+    );
+  }
+
+  private touchConversation(id: string, at: string): void {
+    const stamp = conversationStamp(at);
+    this.db.prepare(`UPDATE conversations SET updated_at = ?, archived = 0 WHERE id = ? AND updated_at < ?`).run(stamp, id, stamp);
+  }
+
+  /**
+   * Place an entry by the links it already carries: its task, the run in its id,
+   * the request or session its source fact copied, or the delivery it shows.
+   * Anything without a link belongs to the conversation the user is in.
+   */
+  private conversationFor(row: BubbleRecord): string {
+    const ofBubble = (id: string | null | undefined): string | null => {
+      if (!id) return null;
+      const found = this.one<{ conversation_id: string | null }>(`SELECT conversation_id FROM bubbles WHERE id = ?`, id);
+      return found?.conversation_id ?? null;
+    };
+    const ofRun = (run: { bubble_id: string | null; task_id: string | null } | null): string | null => {
+      if (!run) return null;
+      return ofBubble(run.bubble_id) ?? (run.task_id ? ofBubble(this.task(run.task_id)?.origin_bubble_id) : null);
+    };
+    const ofThread = (threadId: string): string | null => {
+      if (!threadId) return null;
+      const runs = this.db.prepare(
+        `SELECT bubble_id, task_id FROM runs WHERE source_thread_id = ? ORDER BY rowid DESC`,
+      ).all(threadId) as Array<{ bubble_id: string | null; task_id: string | null }>;
+      for (const run of runs) {
+        const found = ofRun(run);
+        if (found) return found;
+      }
+      return null;
+    };
+    if (row.task_id) {
+      const found = ofBubble(this.task(row.task_id)?.origin_bubble_id);
+      if (found) return found;
+    }
+    const run = this.one<{ bubble_id: string | null; task_id: string | null }>(
+      `SELECT bubble_id, task_id FROM runs WHERE instr(?, 'b-' || run_id) = 1 OR instr(?, 'card-' || run_id) = 1 LIMIT 1`,
+      row.id,
+      row.id,
+    );
+    const byRun = ofRun(run);
+    if (byRun) return byRun;
+    const bound = this.meta(`fact_bind:${row.id}`);
+    if (bound) {
+      try {
+        const parsed = JSON.parse(bound) as { threadId?: unknown; requestId?: unknown };
+        const requestId = typeof parsed.requestId === "string" ? parsed.requestId : "";
+        const request = requestId
+          ? this.one<{ conversation_id: string | null }>(
+            `SELECT conversation_id FROM bubbles WHERE id = ? OR client_request_id = ? LIMIT 1`,
+            requestId,
+            requestId,
+          )
+          : null;
+        const found = request?.conversation_id ?? ofThread(typeof parsed.threadId === "string" ? parsed.threadId : "");
+        if (found) return found;
+      } catch {
+        // An unreadable binding places nothing.
+      }
+    }
+    const delivery = /^b-del-(?:card-)?(.+)$/.exec(row.id);
+    if (delivery) {
+      const saved = this.delivery(delivery[1]!);
+      const found = saved ? ofBubble(saved.destination_id) ?? ofThread(saved.destination_id) : null;
+      if (found) return found;
+    }
+    const origin = /^daily-(?:choice-ambiguous-|choice-|try-|fail-)?(.+)$/.exec(row.id);
+    if (origin) {
+      const found = ofBubble(origin[1]);
+      if (found) return found;
+    }
+    return this.activeConversation();
+  }
+
+  /** Rows written before conversations existed stay together in the first one. */
+  private adoptLegacyConversation(): void {
+    const loose = this.one<{ count: number; first: string | null }>(
+      `SELECT COUNT(*) AS count, MIN(created_at) AS first FROM bubbles WHERE conversation_id IS NULL`,
+    );
+    if (!loose || loose.count === 0) return;
+    const at = loose.first ?? new Date().toISOString();
+    this.ensureConversation(DEFAULT_CONVERSATION, at);
+    this.db.prepare(`UPDATE bubbles SET conversation_id = ? WHERE conversation_id IS NULL`).run(DEFAULT_CONVERSATION);
+    const last = this.one<{ last: string | null }>(`SELECT MAX(created_at) AS last FROM bubbles WHERE conversation_id = ?`, DEFAULT_CONVERSATION);
+    if (last?.last) this.touchConversation(DEFAULT_CONVERSATION, last.last);
   }
 
   setTurn(id: string, turn: BubbleRecord["turn_state"]): void {
@@ -1254,6 +1399,12 @@ export class AgentStore {
   private one<T>(sql: string, ...params: Array<string | number | null>): T | null {
     return (this.db.prepare(sql).get(...params) as T | undefined) ?? null;
   }
+}
+
+/** Entry positions start with an ISO time, optionally followed by a sequence or an anchor suffix. */
+function conversationStamp(at: string): string {
+  const match = /^\d{4}-\d{2}-\d{2}T[\d:.]+Z/.exec(at);
+  return match ? match[0] : new Date().toISOString();
 }
 
 function commandStateFromBubble(bubble: BubbleRecord, hasRun: boolean): CommandState {

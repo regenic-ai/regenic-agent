@@ -1340,6 +1340,88 @@ describe("personal agent", () => {
     }
   });
 
+  it("keeps each conversation on its own chain and context, and returns a reply to where it was asked", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.switchExecutor("inst-b");
+      await agent.acceptMessages([{ text: "甲一", clientId: "a1" }], "c-alpha");
+      await agent.poll();
+      kernel.complete(kernel.starts[0].returned.run_id, "SAY\n收到甲一");
+      await agent.poll();
+      await agent.acceptMessages([{ text: "乙一", clientId: "b1" }], "c-beta");
+      await agent.poll();
+      assert.notEqual(kernel.starts[1].chainId, kernel.starts[0].chainId);
+      assert.equal(kernel.starts[1].continue, undefined);
+      assert.equal(JSON.stringify(kernel.starts[1].context ?? null).includes("甲一"), false);
+      kernel.complete(kernel.starts[1].returned.run_id, "SAY\n收到乙一");
+      await agent.poll();
+
+      await agent.acceptMessages([{ text: "甲二", clientId: "a2" }], "c-alpha");
+      await agent.poll();
+      assert.equal(kernel.starts[2].chainId, kernel.starts[0].chainId);
+      assert.equal(kernel.starts[2].continue, true);
+      await agent.activateConversation("c-beta");
+      kernel.complete(kernel.starts[2].returned.run_id, "SAY\n收到甲二");
+      await agent.poll();
+
+      const snapshot = agent.snapshot();
+      const placed = (body) => snapshot.bubbles.find((bubble) => bubble.body === body).conversation_id;
+      assert.equal(placed("收到甲一"), "c-alpha");
+      assert.equal(placed("收到乙一"), "c-beta");
+      assert.equal(placed("收到甲二"), "c-alpha");
+      assert.equal(snapshot.active_conversation, "c-beta");
+      assert.deepEqual(snapshot.conversations.map((item) => item.id).sort(), ["c-alpha", "c-beta"]);
+      assert.equal(snapshot.conversations.find((item) => item.id === "c-alpha").title, "甲一");
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("adopts history written before conversations into one default conversation", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    const first = new PersonalAgent({ dataDir, kernel });
+    await first.start();
+    await first.postMessage("旧消息", "old-1");
+    kernel.complete(kernel.starts[0].returned.run_id, "SAY\n旧回答");
+    await first.poll();
+    first.close();
+    const { DatabaseSync } = require("node:sqlite");
+    const db = new DatabaseSync(join(dataDir, "agent.db"));
+    db.exec("UPDATE bubbles SET conversation_id = NULL; DELETE FROM conversations; DELETE FROM meta WHERE key = 'active_conversation'");
+    db.close();
+    const second = new PersonalAgent({ dataDir, kernel });
+    await second.start();
+    try {
+      const snapshot = second.snapshot();
+      assert.equal(snapshot.active_conversation, "c-default");
+      assert.deepEqual(snapshot.conversations.map((item) => item.title), ["旧消息"]);
+      const old = snapshot.bubbles.filter((bubble) => bubble.body === "旧消息" || bubble.body === "旧回答");
+      assert.deepEqual(old.map((bubble) => bubble.conversation_id), ["c-default", "c-default"]);
+    } finally {
+      second.close();
+    }
+  });
+
+  it("renames, archives and rejects unknown conversations", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.acceptMessages([{ text: "第一句", clientId: "r1" }], "c-named");
+      await agent.poll();
+      kernel.complete(kernel.starts[0].returned.run_id, "SAY\n好");
+      await agent.poll();
+      await agent.renameConversation("c-named", "  周报\n 草稿 ");
+      assert.equal(agent.snapshot().conversations[0].title, "周报 草稿");
+      await agent.archiveConversation("c-named");
+      assert.equal(agent.snapshot().conversations.some((item) => item.id === "c-named"), false);
+      await assert.rejects(() => agent.activateConversation("../etc"), /对话不存在/);
+      await assert.rejects(() => agent.acceptMessages([{ text: "越界", clientId: "r2" }], "../etc"), /对话不存在/);
+      await assert.rejects(() => agent.renameConversation("c-missing", "x"), /对话不存在/);
+    } finally {
+      agent.close();
+    }
+  });
+
   it("warms a non-resumable executor with bounded prior conversation, excluding later queued messages", async () => {
     const { agent, kernel } = await openAgent();
     try {
@@ -2369,9 +2451,9 @@ describe("personal agent", () => {
         }
         assert.fail("activity did not update");
       };
-      await waitFor(`document.querySelector(".activity")?.textContent.includes("执行器正在运行")`);
+      await waitFor(`document.querySelector(".activity")?.textContent.includes("处理中")`);
       state.activities[0].state = "waiting";
-      await waitFor(`document.querySelector(".activity")?.textContent.includes("等待你的回答")`);
+      await waitFor(`document.querySelector(".activity")?.textContent.includes("等你回答")`);
       state.activities = [];
       state.bubbles[0].turn_state = "done";
       state.bubbles.push({ id: "a1", role: "agent", body: "完成了", turn_state: "done", note: null });
@@ -2435,7 +2517,7 @@ describe("personal agent", () => {
     }
   });
 
-  browserIt("shows a bound note on this turn and leaves an unbound source labeled", async () => {
+  browserIt("shows a bound note on this turn and moves an unbound source to execution records", async () => {
     const { createServer } = require("node:http");
     const state = {
       executor_id: "inst-a", executors: [{ id: "inst-a", label: "DSH", interactive: true }],
@@ -2477,15 +2559,26 @@ describe("personal agent", () => {
       const seen = await chrome.evaluate(`
         new Promise((resolve) => {
           const read = () => {
-            const bound = document.querySelector('[data-association="bound"]');
-            const loose = document.querySelector(".source-section");
+            const bound = document.querySelector('#chat [data-association="bound"]');
             const record = bound && bound.querySelector("pre");
-            if (!bound || !loose || !record) return;
-            resolve(JSON.stringify({
-              record: record.textContent,
-              caption: bound.innerText,
-              loose: loose.innerText,
-            }));
+            const entry = document.querySelector('#sources [data-nav="source"]');
+            if (!bound || !record || !entry) return;
+            clearInterval(timer);
+            const chat = document.querySelector("#chat").innerText;
+            const inChat = Boolean(document.querySelector("#chat .source-section"));
+            entry.click();
+            const opened = setInterval(() => {
+              const loose = document.querySelector("#chat .source-section");
+              if (!loose) return;
+              clearInterval(opened);
+              resolve(JSON.stringify({
+                record: record.textContent,
+                caption: bound.innerText,
+                chat: chat,
+                inChat: inChat,
+                loose: loose.innerText,
+              }));
+            }, 50);
           };
           const timer = setInterval(read, 50);
           setTimeout(() => { clearInterval(timer); resolve(""); }, 4000);
@@ -2494,7 +2587,9 @@ describe("personal agent", () => {
       const page = JSON.parse(seen);
       assert.match(page.record, /内部记录/);
       assert.equal(page.caption.includes("未归属到某一轮"), false);
-      assert.match(page.loose, /未归属到某一轮/);
+      assert.equal(page.inChat, false);
+      assert.equal(page.chat.includes("别人的句子"), false);
+      assert.match(page.loose, /执行记录/);
       assert.match(page.loose, /别人的句子/);
     } finally {
       if (chrome) await chrome.close();
@@ -5143,10 +5238,10 @@ describe("personal agent", () => {
     assert.equal(composer.includes("sending"), false);
     assert.match(composer, /client_id: item\.clientId/);
     assert.equal(composer.includes("seq:"), false);
-    assert.match(page, /没有发出去，重试/);
-    assert.match(page, /等前面的消息/);
-    assert.match(page, /正在保存/);
-    assert.match(page, /已交给应用/);
+    assert.match(page, /发送失败，重试/);
+    assert.match(page, /排队中/);
+    assert.match(page, /发送中/);
+    assert.match(page, /已发送/);
     assert.match(page, /data-act="stop"/);
     assert.match(page, /\/api\/tasks\//);
     assert.match(page, /data-act="retarget"/);
@@ -5365,7 +5460,7 @@ describe("personal agent", () => {
       assert.equal(denied.status, 401);
       const page = await fetch(server.url, { headers: { "x-regenic-page-secret": "page-secret" } });
       const html = await page.text();
-      assert.match(html, /交代一件事/);
+      assert.match(html, /发消息…/);
       assert.match(html, /"checkbox" : "radio"/);
       assert.match(html, /data-custom/);
       assert.match(html, /正在核对/);
@@ -6421,7 +6516,7 @@ describe("personal agent", () => {
       await chrome.evaluate(`new Promise((resolve, reject) => {
         const started = Date.now();
         const wait = () => {
-          const retry = [...document.querySelectorAll("button")].some((button) => button.textContent === "没有发出去，重试");
+          const retry = [...document.querySelectorAll("button")].some((button) => button.textContent === "发送失败，重试");
           if (retry) resolve("retry");
           else if (Date.now() - started > 8000) reject(new Error(document.body.innerText));
           else setTimeout(wait, 20);
@@ -6500,7 +6595,7 @@ describe("personal agent", () => {
       await chrome.evaluate(`new Promise((resolve, reject) => {
         const started = Date.now();
         const wait = () => {
-          const retry = [...document.querySelectorAll("button")].some((button) => button.textContent === "没有发出去，重试");
+          const retry = [...document.querySelectorAll("button")].some((button) => button.textContent === "发送失败，重试");
           if (retry) resolve("retry");
           else if (Date.now() - started > 8000) reject(new Error(document.body.innerText));
           else setTimeout(wait, 20);
@@ -6516,7 +6611,7 @@ describe("personal agent", () => {
         const started = Date.now();
         const wait = () => {
           const text = document.querySelector("#chat").innerText;
-          if (text.includes("等前面的消息")) resolve(text);
+          if (text.includes("排队中")) resolve(text);
           else if (Date.now() - started > 8000) reject(new Error(text));
           else setTimeout(wait, 20);
         };
@@ -6525,7 +6620,7 @@ describe("personal agent", () => {
       await new Promise((resolve) => setTimeout(resolve, 200));
       assert.deepEqual(requests, [["先"]]);
       await chrome.evaluate(`(() => {
-        const retry = [...document.querySelectorAll("button")].find((button) => button.textContent === "没有发出去，重试");
+        const retry = [...document.querySelectorAll("button")].find((button) => button.textContent === "发送失败，重试");
         retry.click();
         return "retried";
       })()`);
@@ -6621,16 +6716,16 @@ describe("personal agent", () => {
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
       const waiting = await chrome.evaluate(`document.querySelector("#chat").innerText`);
-      assert.match(waiting, /正在保存/);
-      assert.equal(waiting.includes("已交给应用"), false);
+      assert.match(waiting, /发送中/);
+      assert.equal(waiting.includes("已发送"), false);
       assert.equal(posted.length, 0);
       releaseSave();
       const handed = await chrome.evaluate(`new Promise((resolve, reject) => {
         const started = Date.now();
         const wait = () => {
           const text = document.querySelector("#chat").innerText;
-          const retry = [...document.querySelectorAll("button")].some((button) => button.textContent === "没有发出去，重试");
-          if (text.includes("已交给应用") && !retry) resolve(text);
+          const retry = [...document.querySelectorAll("button")].some((button) => button.textContent === "发送失败，重试");
+          if (text.includes("已发送") && !retry) resolve(text);
           else if (Date.now() - started > 8000) reject(new Error(text));
           else setTimeout(wait, 20);
         };
@@ -6716,8 +6811,8 @@ describe("personal agent", () => {
         const started = Date.now();
         const wait = () => {
           const text = document.querySelector("#chat").innerText;
-          const retry = [...document.querySelectorAll("button")].some((button) => button.textContent === "没有发出去，重试");
-          if (text.includes("已交给应用") && !retry) resolve(text);
+          const retry = [...document.querySelectorAll("button")].some((button) => button.textContent === "发送失败，重试");
+          if (text.includes("已发送") && !retry) resolve(text);
           else if (Date.now() - started > 8000) reject(new Error(text));
           else setTimeout(wait, 20);
         };
@@ -7779,9 +7874,9 @@ describe("kernel http client", () => {
     assert.match(html, /data-act="leave"[^>]*>结束这一轮/);
     assert.match(html, /都不会重新执行/);
     assert.match(html, /card\.payload\.requested/);
-    assert.match(html, /结果尚未确认/);
-    assert.match(html, /这一轮已结束/);
-    assert.match(html, /这一轮没有完成/);
+    assert.match(html, /结果待确认/);
+    assert.match(html, /"已结束"/);
+    assert.match(html, /未完成/);
     assert.match(html, /最近更新 /);
     assert.match(html, /刚有更新/);
     assert.match(html, /activity\.updated_at/);
