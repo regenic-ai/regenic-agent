@@ -1,5 +1,6 @@
 import { validateAnswers } from "./questions";
 import { AGENT_PAGE_CSS } from "./page-style";
+import { renderRich } from "./rich-text";
 import { renderScheduleCard } from "./schedule-card";
 import { renderSourceSession } from "./source-session";
 
@@ -112,6 +113,10 @@ interface RetainDocument {
   };
 }
 
+const ICON_NEW = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8.5 2.5H4A1.5 1.5 0 0 0 2.5 4v8A1.5 1.5 0 0 0 4 13.5h8a1.5 1.5 0 0 0 1.5-1.5V7.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="m12.2 2.3 1.5 1.5L8 9.5l-2 .5.5-2 5.7-5.7Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
+const ICON_SIDE = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M6 2.8v10.4" stroke="currentColor" stroke-width="1.4"/></svg>';
+const ICON_MEMORY = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5h8a.5.5 0 0 1 .5.5v10.6a.3.3 0 0 1-.5.2L8 11l-4 2.8a.3.3 0 0 1-.5-.2V3a.5.5 0 0 1 .5-.5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
+
 export function agentPageHtml(): string {
   return `<!doctype html>
 <html lang="zh">
@@ -123,36 +128,54 @@ export function agentPageHtml(): string {
 ${AGENT_PAGE_CSS}  </style>
 </head>
 <body>
-  <header>
-    <div class="heading"><span class="mark" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M8 2.2c.4 2.6 1.4 3.6 4 4-2.6.4-3.6 1.4-4 4-.4-2.6-1.4-3.6-4-4 2.6-.4 3.6-1.4 4-4Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M12.6 10.6c.15.9.5 1.25 1.4 1.4-.9.15-1.25.5-1.4 1.4-.15-.9-.5-1.25-1.4-1.4.9-.15 1.25-.5 1.4-1.4Z" fill="currentColor"/></svg></span><div><strong>助手</strong><small>你的任务与对话</small></div></div>
-    <div class="header-actions">
-      <button class="quiet" id="memory-toggle" type="button" aria-expanded="false" aria-controls="memory">记忆</button>
+  <aside id="sidebar" aria-label="对话列表">
+    <div class="side-top">
+      <span class="side-brand">助手</span>
+      <button class="icon-button" id="side-hide" type="button" aria-label="收起侧栏">${ICON_SIDE}</button>
     </div>
-  </header>
-  <div class="conversation" id="conversation">
-    <div class="content">
-      <section id="memory" hidden></section>
-      <div class="notice" id="missing-executor" hidden role="status"><span class="notice-icon" aria-hidden="true">!</span><div><strong>还没有可用的 Agent</strong>前往左侧「应用」安装支持对话的 Agent。你可以先留下消息，Agent 就绪后会继续处理。</div></div>
-      <main id="chat" aria-label="对话"></main>
-    </div>
-  </div>
-  <div class="composer-wrap"><button id="jump-latest" class="quiet" type="button" hidden>回到最新 <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.4V12.6M3.8 8.6 8 12.8l4.2-4.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button><form id="composer">
-    <textarea id="draft" aria-label="输入消息" placeholder="交代一件事…" rows="1"></textarea>
-    <div class="composer-bottom">
-      <div class="composer-tools">
-        <select id="executor" aria-label="选择执行器" hidden></select>
-        <button id="schedule-scope" class="quiet" type="button" hidden></button>
-        <span class="composer-hint">Enter 发送 · Shift + Enter 换行</span>
-        <span id="send-wait" class="note" role="status">正在连接…</span>
+    <div class="side-scroll">
+      <div class="side-list"><div class="side-item"><button data-nav="new" type="button">${ICON_NEW}<span class="item-title">新对话</span></button></div></div>
+      <div class="side-label">对话</div>
+      <nav class="side-list" id="threads" aria-label="对话"></nav>
+      <div id="sources-section" hidden>
+        <div class="side-label">执行记录</div>
+        <nav class="side-list" id="sources" aria-label="执行记录"></nav>
       </div>
-      <button id="send" type="submit" disabled aria-label="发送"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13V3.4M3.8 7.4 8 3.2l4.2 4.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
     </div>
-  </form></div>
+    <div class="side-foot"><button class="icon-button" id="memory-toggle" type="button" aria-expanded="false" aria-controls="memory">${ICON_MEMORY}记忆</button></div>
+  </aside>
+  <div id="side-scrim"></div>
+  <div class="main">
+    <header>
+      <button class="icon-button" id="side-show" type="button" aria-label="展开侧栏">${ICON_SIDE}</button>
+      <div id="view-title">新对话</div>
+      <div class="view-actions"><button class="quiet" id="view-open" type="button" hidden>打开原会话</button></div>
+    </header>
+    <div class="conversation" id="conversation">
+      <div class="content">
+        <section id="memory" hidden></section>
+        <div class="notice" id="missing-executor" hidden role="status"><strong>还没有可用的 Agent。</strong>在「应用」中安装后，留下的消息会自动处理。</div>
+        <main id="chat" aria-label="对话"></main>
+      </div>
+    </div>
+    <div class="composer-wrap"><button id="jump-latest" class="quiet" type="button" hidden aria-label="回到最新"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.4V12.6M3.8 8.6 8 12.8l4.2-4.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button><form id="composer">
+      <textarea id="draft" aria-label="输入消息" placeholder="发消息…" rows="1"></textarea>
+      <div class="composer-bottom">
+        <div class="composer-tools">
+          <select id="executor" aria-label="选择执行器" hidden></select>
+          <button id="schedule-scope" class="quiet" type="button" hidden></button>
+          <span id="send-wait" class="note" role="status">正在连接…</span>
+        </div>
+        <button id="send" type="submit" disabled aria-label="发送"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13V3.4M3.8 7.4 8 3.2l4.2 4.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      </div>
+    </form></div>
+  </div>
   <script>
     const retainCardChoices = ${retainCardChoices.toString()};
     const validateAnswers = ${validateAnswers.toString()};
     const renderScheduleCard = ${renderScheduleCard.toString()};
     const renderSourceSession = ${renderSourceSession.toString()};
+    const renderRich = ${renderRich.toString()};
     const chat = document.querySelector("#chat");
     const memory = document.querySelector("#memory");
     const executor = document.querySelector("#executor");
@@ -160,10 +183,25 @@ ${AGENT_PAGE_CSS}  </style>
     const conversation = document.querySelector("#conversation");
     const missingExecutor = document.querySelector("#missing-executor");
     const memoryToggle = document.querySelector("#memory-toggle");
+    const sidebar = document.querySelector("#sidebar");
+    const threadList = document.querySelector("#threads");
+    const sourceList = document.querySelector("#sources");
+    const sourcesSection = document.querySelector("#sources-section");
+    const viewTitle = document.querySelector("#view-title");
+    const viewOpen = document.querySelector("#view-open");
+    const composerWrap = document.querySelector(".composer-wrap");
     const bridge = window.regenic;
     function applyTheme(theme) { document.documentElement.dataset.theme = theme && theme.mode === "dark" ? "dark" : "light"; }
     if (bridge && typeof bridge.theme === "function") applyTheme(bridge.theme());
     if (bridge && typeof bridge.onThemeChange === "function") bridge.onThemeChange(applyTheme);
+    /** What the main column shows: one conversation, or one executor session's records. */
+    let view = { kind: "chat", id: null, fresh: false, thread: "" };
+    let lastState = null;
+    let paintedView = "";
+    /** Resolves once the server has switched to the conversation being opened. */
+    let activating = null;
+    let switchSeq = 0;
+    const rich = (text) => renderRich(text, escapeText, escapeAttr);
     function fitDraft() {
       draft.style.height = "auto";
       const next = Math.min(draft.scrollHeight, 200);
@@ -186,6 +224,7 @@ ${AGENT_PAGE_CSS}  </style>
     memoryToggle.onclick = () => {
       memory.hidden = !memory.hidden;
       memoryToggle.setAttribute("aria-expanded", String(!memory.hidden));
+      if (!memory.hidden) conversation.scrollTop = 0;
     };
     executor.onchange = async () => {
       await fetch("/api/executor", {
@@ -194,6 +233,107 @@ ${AGENT_PAGE_CSS}  </style>
         body: JSON.stringify({ executor_id: executor.value }),
       });
       await refresh();
+    };
+    const narrow = () => window.innerWidth <= 760;
+    function syncSideButtons() {
+      const shown = narrow() ? document.body.classList.contains("side-open") : !document.body.classList.contains("side-collapsed");
+      document.querySelector("#side-show").hidden = shown;
+    }
+    document.querySelector("#side-hide").onclick = () => {
+      document.body.classList.remove("side-open");
+      if (!narrow()) document.body.classList.add("side-collapsed");
+      syncSideButtons();
+    };
+    document.querySelector("#side-show").onclick = () => {
+      if (narrow()) document.body.classList.add("side-open");
+      else document.body.classList.remove("side-collapsed");
+      syncSideButtons();
+    };
+    document.querySelector("#side-scrim").onclick = () => {
+      document.body.classList.remove("side-open");
+      syncSideButtons();
+    };
+    window.addEventListener("resize", syncSideButtons);
+    syncSideButtons();
+    async function openChat(id, fresh) {
+      const seq = ++switchSeq;
+      view = { kind: "chat", id, fresh, thread: "" };
+      clearScheduleScope();
+      document.body.classList.remove("side-open");
+      syncSideButtons();
+      paint();
+      draft.focus();
+      if (fresh) return;
+      // Messages wait for this, so a send right after switching lands on the restored chain.
+      const switching = fetch("/api/conversations/" + encodeURIComponent(id) + "/activate", { method: "POST" }).catch(() => {});
+      activating = switching;
+      await switching;
+      if (activating === switching) activating = null;
+      if (seq === switchSeq) await refresh();
+    }
+    function openSource(threadId) {
+      view = { kind: "source", id: view.id, fresh: view.fresh, thread: threadId };
+      document.body.classList.remove("side-open");
+      syncSideButtons();
+      paint();
+    }
+    sidebar.onclick = async (event) => {
+      const button = event.target.closest("button[data-nav]");
+      if (!button) return;
+      const nav = button.dataset.nav;
+      if (nav === "new") {
+        openChat("c-" + crypto.randomUUID(), true);
+        return;
+      }
+      if (nav === "chat") {
+        openChat(button.dataset.id || "", false);
+        return;
+      }
+      if (nav === "source") {
+        openSource(button.dataset.thread || "");
+        return;
+      }
+      if (nav === "archive") {
+        const id = button.dataset.id || "";
+        button.disabled = true;
+        await fetch("/api/conversations/" + encodeURIComponent(id) + "/archive", { method: "POST" });
+        if (view.kind === "chat" && view.id === id) openChat("c-" + crypto.randomUUID(), true);
+        await refresh();
+      }
+    };
+    viewTitle.onclick = () => {
+      if (!viewTitle.classList.contains("is-editable") || viewTitle.isContentEditable) return;
+      viewTitle.contentEditable = "true";
+      viewTitle.focus();
+      document.getSelection().selectAllChildren(viewTitle);
+    };
+    async function saveTitle() {
+      if (!viewTitle.isContentEditable) return;
+      viewTitle.contentEditable = "false";
+      const title = viewTitle.textContent.trim();
+      if (view.kind !== "chat" || view.fresh) return;
+      await fetch("/api/conversations/" + encodeURIComponent(view.id) + "/rename", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ title }),
+      });
+      await refresh();
+    }
+    viewTitle.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.isComposing) {
+        event.preventDefault();
+        void saveTitle();
+      }
+      if (event.key === "Escape") {
+        viewTitle.contentEditable = "false";
+        paint();
+      }
+    });
+    viewTitle.addEventListener("blur", () => { void saveTitle(); });
+    viewOpen.onclick = () => {
+      if (view.thread && bridge && typeof bridge.openRecord === "function") {
+        bridge.openRecord({ target: "thread", record_id: view.thread, thread_id: view.thread });
+      }
     };
     const sendButton = document.querySelector("#send");
     const sendWait = document.querySelector("#send-wait");
@@ -206,7 +346,7 @@ ${AGENT_PAGE_CSS}  </style>
       scheduleDraftRef = "";
       scheduleScope.hidden = true;
       scheduleScope.textContent = "";
-      draft.placeholder = "交代一件事…";
+      draft.placeholder = "发消息…";
     };
     scheduleScope.onclick = clearScheduleScope;
     document.querySelector("#composer").onsubmit = (event) => {
@@ -216,12 +356,14 @@ ${AGENT_PAGE_CSS}  </style>
       outgoing.push({
         clientId: crypto.randomUUID(),
         text,
+        conversationId: view.id,
         ...(scheduleDraftRef ? { scheduleRef: scheduleDraftRef } : {}),
         failed: false,
         inflight: false,
         acked: false,
         saved: false,
       });
+      view.fresh = false;
       clearScheduleScope();
       draft.value = "";
       fitDraft();
@@ -232,25 +374,29 @@ ${AGENT_PAGE_CSS}  </style>
     function pendingMessages() {
       return outgoing.filter((item) => !item.acked);
     }
-    function queueBody() {
+    function queueBody(group) {
       return JSON.stringify({
-        messages: pendingMessages().map((item) => ({
+        conversation_id: group[0] ? group[0].conversationId : undefined,
+        messages: group.map((item) => ({
           text: item.text,
           client_id: item.clientId,
           ...(item.scheduleRef ? { schedule_ref: item.scheduleRef } : {}),
         })),
       });
     }
+    /** One request carries one conversation, in send order. */
     function deliverableMessages() {
       const batch = [];
       for (const item of outgoing) {
         if (item.acked) continue;
         if (item.failed) break;
+        if (batch.length && item.conversationId !== batch[0].conversationId) break;
         batch.push(item);
       }
       return batch;
     }
     async function deliverQueue() {
+      if (activating) await activating;
       const batch = deliverableMessages();
       if (!batch.length) return;
       for (const item of batch) item.inflight = true;
@@ -277,13 +423,7 @@ ${AGENT_PAGE_CSS}  </style>
           method: "POST",
           keepalive: true,
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            messages: batch.map((item) => ({
-              text: item.text,
-              client_id: item.clientId,
-              ...(item.scheduleRef ? { schedule_ref: item.scheduleRef } : {}),
-            })),
-          }),
+          body: queueBody(batch),
         });
         if (!response.ok) throw new Error("send failed");
         for (const item of batch) {
@@ -314,19 +454,31 @@ ${AGENT_PAGE_CSS}  </style>
         })));
         if (saving && typeof saving.catch === "function") saving.catch(() => {});
       }
-      fetch("/api/messages", {
-        method: "POST",
-        keepalive: true,
-        headers: { "content-type": "application/json" },
-        body: queueBody(),
-      });
+      const groups = [];
+      for (const item of pending) {
+        const last = groups[groups.length - 1];
+        if (last && last[0].conversationId === item.conversationId) last.push(item);
+        else groups.push([item]);
+      }
+      for (const group of groups) {
+        fetch("/api/messages", {
+          method: "POST",
+          keepalive: true,
+          headers: { "content-type": "application/json" },
+          body: queueBody(group),
+        });
+      }
     });
     function renderOutgoing() {
       for (const node of chat.querySelectorAll("[data-outgoing]")) node.remove();
+      if (view.kind !== "chat") return;
       for (const item of outgoing) {
+        if (item.conversationId !== view.id) continue;
         if ([...chat.querySelectorAll("[data-client]")].some((node) => node.getAttribute("data-client") === item.clientId)) {
           continue;
         }
+        const empty = chat.querySelector(".empty");
+        if (empty) empty.remove();
         const node = document.createElement("div");
         node.className = "outgoing";
         node.dataset.outgoing = item.clientId;
@@ -338,7 +490,7 @@ ${AGENT_PAGE_CSS}  </style>
           const retry = document.createElement("button");
           retry.type = "button";
           retry.className = "retry";
-          retry.textContent = "没有发出去，重试";
+          retry.textContent = "发送失败，重试";
           retry.onclick = () => {
             item.failed = false;
             renderOutgoing();
@@ -349,7 +501,7 @@ ${AGENT_PAGE_CSS}  </style>
           const note = document.createElement("span");
           note.className = "note";
           const earlierFailed = outgoing.slice(0, outgoing.indexOf(item)).some((earlier) => !earlier.acked && earlier.failed);
-          note.textContent = earlierFailed ? "等前面的消息" : (item.saved ? "已交给应用" : "正在保存");
+          note.textContent = earlierFailed ? "排队中" : (item.saved ? "已发送" : "发送中");
           node.appendChild(note);
         }
         chat.appendChild(node);
@@ -408,23 +560,25 @@ ${AGENT_PAGE_CSS}  </style>
         scheduleDraftRef = scheduleRef;
         scheduleScope.textContent = "关于「" + title + "」 ×";
         scheduleScope.hidden = false;
-        draft.placeholder = "继续追问或修改这个定时任务…";
+        draft.placeholder = "追问或修改这个定时任务…";
         draft.focus();
         return;
       }
       if (button.dataset.act === "suggest" || button.dataset.act === "schedule-act") {
         const text = (button.dataset.text || "").trim();
-        if (!text || !ready) return;
+        if (!text || !ready || view.kind !== "chat") return;
         button.disabled = true;
         outgoing.push({
           clientId: crypto.randomUUID(),
           text,
+          conversationId: view.id,
           scheduleRef: (button.dataset.scheduleRef || "").trim() || undefined,
           failed: false,
           inflight: false,
           acked: false,
           saved: false,
         });
+        view.fresh = false;
         renderOutgoing();
         void deliverQueue();
         if (card && button.dataset.act === "suggest") {
@@ -497,10 +651,22 @@ ${AGENT_PAGE_CSS}  </style>
       await refresh();
     };
     async function refresh() {
-      const nearBottom = conversation.scrollHeight - conversation.scrollTop - conversation.clientHeight < 100;
       const state = await (await fetch("/api/state")).json();
+      lastState = state;
+      if (view.id === null) view.id = state.active_conversation || "";
+      paint();
+    }
+    function viewKey() {
+      return view.kind === "source" ? "source:" + view.thread : "chat:" + view.id;
+    }
+    function paint() {
+      const state = lastState;
+      if (!state) return;
+      const key = viewKey();
+      const switched = key !== paintedView;
+      const nearBottom = conversation.scrollHeight - conversation.scrollTop - conversation.clientHeight < 100;
       const interactive = state.executors.filter((item) => item.interactive);
-      missingExecutor.hidden = interactive.length > 0;
+      missingExecutor.hidden = interactive.length > 0 || view.kind !== "chat";
       executor.hidden = interactive.length === 0;
       const options = interactive.map((item) =>
         '<option value="' + escapeAttr(item.id) + '">' + escapeText(item.label) + "</option>"
@@ -517,15 +683,28 @@ ${AGENT_PAGE_CSS}  </style>
       ready = true;
       sendButton.disabled = false;
       sendWait.hidden = true;
-      retainCardChoices(chat, state.tasks.map((task) => {
-        const stop = task.status === "running"
-          ? ' <button class="quiet" data-act="stop" data-task="' + escapeAttr(task.id) + '" type="button">停止</button>'
-          : "";
-        return '<div class="task">' + escapeText(task.title) + " · " + escapeText(task.status_line || task.status) + stop + "</div>";
-      }).join("") + renderConversation(state.bubbles, state.cards, state.activities || [], state.sessions || []));
+      const sources = sourceGroups(state.bubbles);
+      if (view.kind === "source" && !sources.some((group) => group.threadId === view.thread)) {
+        view = { kind: "chat", id: view.id, fresh: view.fresh, thread: "" };
+      }
+      renderSidebar(state, sources);
+      composerWrap.hidden = view.kind !== "chat";
+      viewOpen.hidden = view.kind !== "source" || !view.thread;
+      if (!viewTitle.isContentEditable) {
+        const listed = (state.conversations || []).find((item) => item.id === view.id);
+        const group = sources.find((item) => item.threadId === view.thread);
+        viewTitle.textContent = view.kind === "source" ? (group ? group.title : "执行记录") : (listed ? listed.title : "新对话");
+        viewTitle.classList.toggle("is-editable", view.kind === "chat" && Boolean(listed));
+      }
+      const html = view.kind === "source"
+        ? renderSourceView(sources.find((item) => item.threadId === view.thread))
+        : renderChat(state);
+      retainCardChoices(chat, html);
       outgoing = outgoing.filter((item) => !state.bubbles.some((bubble) => bubble.client_id === item.clientId));
       renderOutgoing();
-      if (nearBottom) conversation.scrollTop = conversation.scrollHeight;
+      paintedView = key;
+      if (switched) landOnLatest();
+      else if (nearBottom) conversation.scrollTop = conversation.scrollHeight;
       const nextMemory = "<h2>关于</h2><pre>" + escapeText(state.memory.about || "（空）")
         + "</pre><h2>规则</h2><pre>" + escapeText(state.memory.rules || "（空）")
         + "</pre><h2>今天</h2><pre>" + escapeText(state.memory.log || "（空）") + "</pre>";
@@ -533,18 +712,120 @@ ${AGENT_PAGE_CSS}  </style>
         memory.innerHTML = nextMemory;
         memory.setAttribute("data-markup", nextMemory);
       }
+      syncJump();
+    }
+    function inConversation(state, bubble) {
+      return (bubble.conversation_id || state.active_conversation || "") === view.id;
+    }
+    function isLoose(bubble) {
+      return Boolean(bubble.projection && bubble.projection.association === "unbound");
+    }
+    function renderSidebar(state, sources) {
+      const items = (state.conversations || []).slice();
+      if (view.kind === "chat" && view.id && !items.some((item) => item.id === view.id)) {
+        items.unshift({ id: view.id, title: "新对话", fresh: true });
+      }
+      const threads = items.map((item) => {
+        const current = view.kind === "chat" && item.id === view.id;
+        return '<div class="side-item' + (current ? " is-current" : "") + '">'
+          + '<button data-nav="chat" data-id="' + escapeAttr(item.id) + '" type="button"' + (current ? ' aria-current="page"' : "") + ">"
+          + '<span class="item-title">' + escapeText(item.title) + "</span>"
+          + (item.running ? '<span class="live-dot" aria-label="进行中"></span>' : "")
+          + "</button>"
+          + (item.fresh ? "" : '<button class="item-action" data-nav="archive" data-id="' + escapeAttr(item.id) + '" type="button" aria-label="归档" title="归档"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>')
+          + "</div>";
+      }).join("");
+      if (threadList.getAttribute("data-markup") !== threads) {
+        threadList.innerHTML = threads;
+        threadList.setAttribute("data-markup", threads);
+      }
+      const records = sources.map((group) => {
+        const current = view.kind === "source" && group.threadId === view.thread;
+        return '<div class="side-item' + (current ? " is-current" : "") + '">'
+          + '<button data-nav="source" data-thread="' + escapeAttr(group.threadId) + '" type="button">'
+          + '<span class="item-title">' + escapeText(group.title) + "</span>"
+          + (group.at ? '<span class="item-time">' + escapeText(shortDate(group.at)) + "</span>" : "")
+          + "</button></div>";
+      }).join("");
+      sourcesSection.hidden = sources.length === 0;
+      if (sourceList.getAttribute("data-markup") !== records) {
+        sourceList.innerHTML = records;
+        sourceList.setAttribute("data-markup", records);
+      }
+    }
+    /** Executor sessions that ran on their own. They are read here, never continued here. */
+    function sourceGroups(bubbles) {
+      const groups = [];
+      for (const bubble of bubbles) {
+        if (!isLoose(bubble)) continue;
+        const threadId = bubble.projection && bubble.projection.source_thread_id
+          ? bubble.projection.source_thread_id
+          : "";
+        let group = groups.find((item) => item.threadId === threadId);
+        if (!group) {
+          group = { threadId: threadId, bubbles: [], title: "", prompt: "", reply: "", at: 0 };
+          groups.push(group);
+        }
+        group.bubbles.push(bubble);
+        const at = Date.parse(String(bubble.projection.occurred_at || ""));
+        if (Number.isFinite(at) && at > group.at) group.at = at;
+        const projection = bubble.projection;
+        const scheduled = projection.scheduled;
+        if (scheduled && scheduled.title) group.title = String(scheduled.title);
+        if (projection.entry_kind !== "message") continue;
+        const said = projection.reply || bubble.body;
+        const line = String(said || "").split("\\n").map((item) => item.trim()).find((item) => item && !/^(?:SAY|REPLY|NOTE)$/.test(item)) || "";
+        if (!line) continue;
+        if (projection.speaker === "user" && !group.prompt) group.prompt = line;
+        if (projection.speaker === "assistant") group.reply = line.replace(/^【([^】]+)】$/, "$1").replace(/\\*\\*/g, "");
+      }
+      for (const group of groups) {
+        const named = group.title || group.prompt || group.reply || "执行器会话";
+        group.title = named.length > 28 ? named.slice(0, 28) + "…" : named;
+      }
+      return groups.sort((left, right) => right.at - left.at);
+    }
+    function shortDate(time) {
+      const date = new Date(time);
+      const now = new Date();
+      const pad = (n) => (n < 10 ? "0" : "") + n;
+      return date.toDateString() === now.toDateString()
+        ? pad(date.getHours()) + ":" + pad(date.getMinutes())
+        : (date.getMonth() + 1) + "/" + date.getDate();
+    }
+    function renderSourceView(group) {
+      if (!group) return '<div class="empty-note">没有执行记录</div>';
+      return renderSourceSession(group.bubbles, group.threadId, escapeText, escapeAttr, undefined, rich);
+    }
+    function renderChat(state) {
+      const bubbles = state.bubbles.filter((bubble) => inConversation(state, bubble) && !isLoose(bubble));
+      const starter = state.cards.find((card) => card.type === "starter");
+      const visible = bubbles.filter((bubble) => !(starter && bubble.id === starter.bubble_id));
+      const tasks = state.tasks.filter((task) => {
+        const origin = task.origin_bubble_id ? state.bubbles.find((bubble) => bubble.id === task.origin_bubble_id) : null;
+        return origin ? inConversation(state, origin) : view.id === (state.active_conversation || "");
+      });
+      const pending = outgoing.some((item) => item.conversationId === view.id && !state.bubbles.some((bubble) => bubble.client_id === item.clientId));
+      if (!visible.length && !tasks.length && !pending) {
+        const suggestions = starter && starter.status === "open" && starter.payload && starter.payload.suggestions ? starter.payload.suggestions : [];
+        return '<div class="empty"><h1>有什么可以帮你？</h1>'
+          + (suggestions.length
+            ? '<div class="suggestions" data-card="' + escapeAttr(starter.id) + '">' + suggestions.map((text) =>
+              '<button data-act="suggest" data-text="' + escapeAttr(text) + '" type="button">' + escapeText(text) + "</button>").join("") + "</div>"
+            : "")
+          + "</div>";
+      }
+      return tasks.map((task) => {
+        const stop = task.status === "running"
+          ? ' <button class="quiet" data-act="stop" data-task="' + escapeAttr(task.id) + '" type="button">停止</button>'
+          : "";
+        return '<div class="task">' + escapeText(task.title) + " · " + escapeText(task.status_line || task.status) + stop + "</div>";
+      }).join("") + renderConversation(visible, state.cards, state.activities || [], state.sessions || []);
     }
     function renderConversation(bubbles, cards, activities, sessions) {
       let html = "";
-      const loose = [];
       for (let index = 0; index < bubbles.length; ) {
         const bubble = bubbles[index];
-        const projection = bubble.projection;
-        if (projection && projection.association === "unbound") {
-          loose.push(bubble);
-          index += 1;
-          continue;
-        }
         if (isBoundProgress(bubble) || isShownAnswer(bubble)) {
           const facts = [];
           const answers = [];
@@ -560,7 +841,6 @@ ${AGENT_PAGE_CSS}  </style>
         html += renderBubble(bubble, cards, activities);
         index += 1;
       }
-      html += renderLooseSources(loose);
       return html;
     }
     function isBoundProgress(bubble) {
@@ -571,24 +851,6 @@ ${AGENT_PAGE_CSS}  </style>
       return bubble.kind === "text" && bubble.projection
         && bubble.projection.entry_kind === "message"
         && bubble.projection.delivery === "shown";
-    }
-    function renderLooseSources(bubbles) {
-      const groups = [];
-      for (const bubble of bubbles) {
-        const threadId = bubble.projection && bubble.projection.source_thread_id
-          ? bubble.projection.source_thread_id
-          : "";
-        let group = null;
-        for (const item of groups) {
-          if (item.threadId === threadId) group = item;
-        }
-        if (!group) {
-          group = { threadId: threadId, bubbles: [] };
-          groups.push(group);
-        }
-        group.bubbles.push(bubble);
-      }
-      return groups.map((group) => renderSourceSession(group.bubbles, group.threadId, escapeText, escapeAttr)).join("");
     }
     function protocolRecord(note) {
       return typeof note === "string" && /(^|\\n)(?:SAY|NOTE|QUIET|ASK|SEND|TASK|REMEMBER)(?:\\n| )/.test(note);
@@ -605,18 +867,18 @@ ${AGENT_PAGE_CSS}  </style>
       const caption = boundRecord
         ? ""
         : message
-          ? (rawNote ? "来源会话，未归属到某一轮" : (message.note || "来源会话，未归属到某一轮"))
-          : (quoted ? "来源会话" : "");
+          ? (rawNote || !message.note || /未归属到某一轮/.test(message.note) ? "执行记录" : message.note)
+          : (quoted ? "执行记录" : "");
       const answers = [];
       const facts = [];
       for (const item of group) {
         if (item.kind === "activity") {
-          const text = caption && item.body.indexOf("来源会话 · ") === 0 ? item.body.slice("来源会话 · ".length) : item.body;
+          const text = item.body.indexOf("来源会话 · ") === 0 ? item.body.slice("来源会话 · ".length) : item.body;
           facts.push(item.note
             ? '<div class="activity-fact"><details data-progress="' + escapeAttr(item.id) + '"><summary>' + escapeText(text) + '</summary><pre>' + escapeText(item.note) + '</pre></details></div>'
             : '<div class="activity-fact">' + escapeText(text) + '</div>');
         } else if (item.body) {
-          answers.push('<div class="source-body">' + escapeText(item.body) + '</div>');
+          answers.push('<div class="source-body">' + rich(item.body) + '</div>');
         }
       }
       const factLines = facts.join("");
@@ -638,12 +900,12 @@ ${AGENT_PAGE_CSS}  </style>
     }
     function renderBubble(bubble, cards, activities) {
       const card = cards.find((item) => item.bubble_id === bubble.id);
-      // Older welcome messages may contain a stale executor warning; the live banner owns this state.
-      const body = card && card.type === "starter"
-        ? bubble.body.replace(/\\n*还没有能对话的执行器。去应用里装一个 Agent，你留下的话会在它就绪后接着处理。/, "")
-        : bubble.body;
+      const body = bubble.body;
+      if (bubble.kind === "handover") {
+        return '<div class="divider" role="separator">' + escapeText(body.replace(/^从这里起由 (.+) 接手$/, "已切换到 $1")) + "</div>";
+      }
       const shownAnswer = bubble.projection && bubble.projection.entry_kind === "message" && bubble.projection.delivery === "shown";
-      const klass = bubble.role === "user" ? "user" : (shownAnswer ? "agent answer" : "agent");
+      const klass = bubble.role === "user" ? "user" : (shownAnswer ? "agent answer" : bubble.kind === "memory" ? "agent is-quiet" : "agent");
       const status = bubble.note || "";
       const raw = bubble.projection && bubble.projection.fold_note
         || status && /(^|\\n)(?:SAY|NOTE|QUIET|ASK|SEND|TASK|REMEMBER)(?:\\n| )/.test(status);
@@ -651,6 +913,7 @@ ${AGENT_PAGE_CSS}  </style>
         ? '<details class="raw-record" data-progress="' + escapeAttr(bubble.id) + '"><summary>原始记录</summary><pre>' + escapeText(status) + "</pre></details>"
         : (status ? '<span class="note">' + escapeText(status) + "</span>" : "");
       const client = bubble.client_id ? ' data-client="' + escapeAttr(bubble.client_id) + '"' : "";
+      const text = bubble.role === "user" ? escapeText(body) : rich(withoutIds(body));
       if (!card) {
         const activity = activities.find((item) => item.bubble_id === bubble.id);
         const state = activity && activity.state === "waiting"
@@ -669,16 +932,16 @@ ${AGENT_PAGE_CSS}  </style>
         const label = starting
           ? "正在启动"
           : state === "waiting"
-            ? "等待你的回答"
+            ? "等你回答"
             : state === "unresolved"
-              ? "结果尚未确认"
+              ? "结果待确认"
               : state === "ended"
-                ? "这一轮已结束"
+                ? "已结束"
                 : state === "failed"
-                  ? "这一轮没有完成"
+                  ? "未完成"
                   : state === "working"
-                  ? "执行器正在运行"
-                  : "等待执行器响应";
+                    ? "处理中"
+                    : "等待响应";
         const meta = showActivity && !starting ? activityMeta(bubble, activity, state) : "";
         const indicator = showActivity
           ? '<div class="bubble agent"><div class="activity ' + state + '" role="status"><span class="activity-dot" aria-hidden="true"></span>' + label
@@ -694,17 +957,24 @@ ${AGENT_PAGE_CSS}  </style>
               : actions.indexOf("retry") >= 0
                 ? '<div class="card-actions"><button data-act="retry-queued" data-bubble="' + escapeAttr(bubble.id) + '" type="button">重试</button></div>'
                 : "";
-        return '<div class="bubble ' + klass + '"' + client + ">" + escapeText(body) + note + waitActions + "</div>" + indicator;
+        return '<div class="bubble ' + klass + '"' + client + ">" + text + note + waitActions + "</div>" + indicator;
       }
       const thread = card.payload && card.payload.thread_id
         ? ' data-thread="' + escapeAttr(card.payload.thread_id) + '"'
         : "";
-      const starter = card.type === "starter" ? " is-starter" : "";
       const source = card.type === "source"
         ? (card.payload && card.payload.output === "unresolved" && card.status === "open" ? " unresolved" : " settled")
         : "";
-      return '<div class="bubble card' + starter + source + '" data-card="' + escapeAttr(card.id) + '"' + thread + '><div>'
-        + escapeText(body) + "</div>" + renderCard(card) + "</div>";
+      const lead = card.type === "schedule" ? "" : "<div>" + rich(withoutIds(body)) + "</div>";
+      return '<div class="bubble card' + source + '" data-card="' + escapeAttr(card.id) + '"' + thread + ">"
+        + lead + renderCard(card) + "</div>";
+    }
+    /** Run and session ids stay in the record. The open action carries them. */
+    function withoutIds(text) {
+      return String(text || "")
+        .replace(/原会话是 [^\\s。]+。/g, "")
+        .replace(/运行 run-[\\w-]+ ?/g, "")
+        .replace(/ ?\\(run run-[\\w-]+\\)/g, "");
     }
     function minutesSince(value, now) {
       const time = Date.parse(String(value || "").split("#")[0]);
@@ -714,7 +984,7 @@ ${AGENT_PAGE_CSS}  </style>
       const now = Date.now();
       const parts = [];
       const elapsed = minutesSince(bubble.created_at, now);
-      if (elapsed !== null && elapsed >= 1) parts.push("已 " + elapsed + " 分钟");
+      if (elapsed !== null && elapsed >= 1) parts.push(elapsed + " 分钟");
       const updated = activity && activity.updated_at ? minutesSince(activity.updated_at, now) : null;
       if (updated !== null && (state === "working" || state === "pending")) {
         parts.push(updated < 1 ? "刚有更新" : "最近更新 " + updated + " 分钟前");
@@ -725,14 +995,7 @@ ${AGENT_PAGE_CSS}  </style>
       if (card.type === "schedule") {
         return renderScheduleCard(card, escapeText, escapeAttr);
       }
-      if (card.type === "starter") {
-        if (card.status !== "open") return "";
-        const suggestions = card.payload && card.payload.suggestions ? card.payload.suggestions : [];
-        return suggestions.map((text) =>
-          '<button data-act="suggest" data-text="' + escapeAttr(text) + '" type="button">'
-          + escapeText(text) + "</button>"
-        ).join(" ");
-      }
+      if (card.type === "starter") return "";
       if (card.type === "source") {
         if (card.payload && card.payload.output === "truncated" && card.status === "open") {
           const thread = card.payload.thread_id
@@ -747,7 +1010,7 @@ ${AGENT_PAGE_CSS}  </style>
         const waiting = open && Boolean(card.payload.requested);
         const disabled = waiting ? " disabled" : "";
         const openThread = card.payload && card.payload.thread_id
-          ? '<button' + (open ? "" : ' class="quiet"') + ' data-act="thread" type="button">打开原会话</button>'
+          ? '<button class="quiet" data-act="thread" type="button">打开原会话</button>'
           : "";
         const choice = open
           ? '<button class="outline" data-act="release" type="button"' + disabled + '>先继续</button>'
@@ -759,20 +1022,19 @@ ${AGENT_PAGE_CSS}  </style>
         const hint = open
           ? '<details class="card-hint"><summary>说明</summary>先继续：不再等这一轮，接着处理你的下一条。结束这一轮：停止并退出。都不会重新执行。</details>'
           : "";
-        return openThread || choice ? '<div class="card-actions">' + openThread + choice + "</div>" + notice + hint : "";
+        return openThread || choice ? '<div class="card-actions">' + choice + openThread + "</div>" + notice + hint : "";
       }
       const notice = card.payload && card.payload.notice
         ? '<div class="note">' + escapeText(card.payload.notice) + "</div>"
         : "";
       if (card.status !== "open" && card.status !== "failed") {
-        if (card.type === "schedule") return renderCard(card);
         const openThread = card.type === "send" && card.status === "checking" && card.payload && card.payload.review
           ? ' <button class="quiet" data-act="thread" type="button">查看原会话</button>'
           : "";
-        return "<div>" + escapeText(statusLabel(card)) + "</div>" + notice + openThread;
+        return '<div class="card-meta">' + escapeText(statusLabel(card)) + "</div>" + notice + openThread;
       }
       if (card.type === "send") {
-        return notice + "<p>" + escapeText(card.payload.text || "") + '</p><button data-act="confirm" type="button">发送</button> <button class="quiet" data-act="cancel" type="button">不发</button>';
+        return notice + "<p>" + escapeText(card.payload.text || "") + '</p><div class="card-actions"><button data-act="confirm" type="button">发送</button><button class="quiet" data-act="cancel" type="button">不发</button></div>';
       }
       const items = card.payload && card.payload.items && card.payload.items.length
         ? card.payload.items
@@ -800,7 +1062,7 @@ ${AGENT_PAGE_CSS}  </style>
           '<label><input type="' + (multi ? "checkbox" : "radio") + '" name="'
           + escapeAttr(card.id + ":" + item.id) + '" value="' + escapeAttr(option) + '"> '
           + escapeText(labels[option] || option) + "</label>"
-        ).join(" ");
+        ).join("");
         const field = custom
           ? '<input data-custom type="text" value="" placeholder="' + (options.length ? "其他" : "填写回答") + '">'
           : "";
@@ -811,7 +1073,7 @@ ${AGENT_PAGE_CSS}  </style>
       }).join("");
       const answerable = items.some((item) => item.id && item.read_only !== true);
       const answer = answerable ? '<button data-act="answer" type="button">回答</button>' : "";
-      return notice + rendered + openThread + (openThread && answer ? " " : "") + answer;
+      return notice + rendered + (answer || openThread ? '<div class="card-actions">' + answer + openThread + "</div>" : "");
     }
     function statusLabel(card) {
       if (card.type !== "question") {
@@ -826,7 +1088,7 @@ ${AGENT_PAGE_CSS}  </style>
         submitting: "正在核对",
         continuing: "已收到，正在继续任务",
         done: "已回答",
-        expired: "这道题已经结束",
+        expired: "已结束",
         cancelled: "已取消",
       };
       return labels[card.status] || card.status;
@@ -837,25 +1099,21 @@ ${AGENT_PAGE_CSS}  </style>
     function escapeAttr(value) { return escapeText(value).replace(/"/g, "&quot;"); }
     const jumpLatest = document.querySelector("#jump-latest");
     function syncJump() {
-      jumpLatest.hidden = conversation.scrollHeight - conversation.scrollTop - conversation.clientHeight < 400;
+      jumpLatest.hidden = view.kind !== "chat" || conversation.scrollHeight - conversation.scrollTop - conversation.clientHeight < 400;
     }
     conversation.addEventListener("scroll", syncJump, { passive: true });
     jumpLatest.onclick = () => conversation.scrollTo({ top: conversation.scrollHeight, behavior: "smooth" });
     function landOnLatest() {
       conversation.scrollTop = conversation.scrollHeight;
-      const last = chat.lastElementChild;
-      if (!last || !last.classList.contains("source-section")) return;
-      const runs = last.querySelectorAll(".source-run[open]");
+      if (view.kind !== "source") return;
+      const runs = chat.querySelectorAll(".source-run[open]");
       const target = runs.length ? runs[runs.length - 1] : null;
       if (!target || target.offsetHeight <= conversation.clientHeight) return;
       conversation.scrollTop += target.getBoundingClientRect().top - conversation.getBoundingClientRect().top - 16;
     }
     async function update() {
       try {
-        const wasReady = ready;
         await refresh();
-        if (!wasReady) landOnLatest();
-        syncJump();
       } catch {
         sendWait.hidden = false;
         sendWait.textContent = "连接中断，正在重试…";

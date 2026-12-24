@@ -22,6 +22,7 @@ export function renderSourceSession(
   escapeText: (value: unknown) => string,
   escapeAttr: (value: unknown) => string,
   now?: number,
+  format?: (text: string) => string,
 ): string {
   type Entry = (typeof bubbles)[number];
   type Run = { trigger: Entry | null; steps: Entry[]; replies: Entry[]; notes: Entry[]; others: Entry[]; start: number | null; end: number | null };
@@ -49,7 +50,8 @@ export function renderSourceSession(
     if (minutes < 60) return "用时 " + minutes + " 分钟";
     return "用时 " + Math.floor(minutes / 60) + " 小时" + (minutes % 60 ? " " + (minutes % 60) + " 分" : "");
   };
-  const rich = (value: string) => {
+  const rich = (value: string) => format ? format(value) : basic(value);
+  const basic = (value: string) => {
     const link = (url: string, label: string) =>
       '<a href="' + escapeAttr(url) + '" target="_blank" rel="noopener noreferrer">' + label + "</a>";
     return value.split("\n").map((line) => {
@@ -159,7 +161,7 @@ export function renderSourceSession(
     const named = heading(lead)
       || (scheduled && scheduled.title ? String(scheduled.title) + (scheduled.count && scheduled.count > 1 ? " 等 " + scheduled.count + " 项" : "") : "");
     const firstLine = plain(lead.split("\n").map((line) => line.trim()).find((line) => line.length > 0) || "");
-    const title = named || firstLine || "执行器的一轮";
+    const title = named || firstLine || "一次执行";
     const status = state === "running" ? "正在执行" : state === "missing" ? "没有产出报告" : "";
     const finished = item.replies.length ? when(item.replies[item.replies.length - 1]!) : item.end;
     const meta = [
@@ -201,11 +203,11 @@ export function renderSourceSession(
     const process = lines.length || hidden
       ? '<details class="activity-progress source-steps" data-progress="' + escapeAttr("steps:" + key) + '"><summary>过程'
         + (tools ? " · " + tools + " 次工具调用" : "") + "</summary>" + lines.join("")
-        + (hidden ? '<div class="activity-fact is-hidden-count">另有 ' + hidden + " 条底层记录，可在原会话查看</div>" : "") + "</details>"
+        + (hidden ? '<div class="activity-fact is-hidden-count">另有 ' + hidden + " 条底层记录</div>" : "") + "</details>"
       : "";
-    const prompt = item.trigger ? rawRecord("prompt:" + item.trigger.id, item.trigger.body, "查看定时提示词") : "";
+    const prompt = item.trigger ? rawRecord("prompt:" + item.trigger.id, item.trigger.body, "定时提示词") : "";
     const empty = !item.replies.length && !item.others.length
-      ? '<div class="run-empty">' + (state === "running" ? "执行器还在处理，结果会出现在这里。" : state === "missing" ? "这次执行结束了，但没有留下报告。" : "这一轮没有可显示的回复。")
+      ? '<div class="run-empty">' + (state === "running" ? "处理中…" : state === "missing" ? "已结束，没有产出报告。" : "没有可显示的内容。")
         + (state === "missing" && threadId ? ' <button class="quiet" data-act="thread" data-thread="' + escapeAttr(threadId) + '" type="button">打开原会话查看</button>' : "") + "</div>"
       : "";
     return '<details class="source-run is-' + state + '" data-progress="' + escapeAttr(key) + '"' + (open ? " open" : "") + ">"
@@ -230,8 +232,8 @@ export function renderSourceSession(
     ? '<button class="quiet source-open" data-act="thread" data-thread="' + escapeAttr(threadId) + '" type="button">打开原会话</button>'
     : "";
   return '<section class="source-trail source-section" data-association="unbound">'
-    + '<div class="source-head"><div><div class="source-label">来源会话 · 未归属到某一轮</div>'
-    + '<div class="source-hint">' + escapeText(hint ? hint + "。" : "") + "执行器在自己的会话里完成，这里只展示，不会在这里执行。</div></div>"
+    + '<div class="source-head"><div><div class="source-label">执行记录</div>'
+    + (hint ? '<div class="source-hint">' + escapeText(hint) + "</div>" : "") + "</div>"
     + openThread + "</div>"
     + '<div class="source-timeline">' + html + "</div></section>";
 }

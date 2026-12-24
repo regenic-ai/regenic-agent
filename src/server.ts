@@ -63,8 +63,17 @@ async function handle(
     const body = request.method === "POST" ? await readJson(request) : {};
     const card = url.pathname.match(/^\/api\/cards\/([^/]+)\/(answer|confirm|cancel|dismiss|release|leave)$/);
     if (request.method === "POST" && url.pathname === "/api/messages") {
-      await agent.acceptMessages(messageList(body));
+      await agent.acceptMessages(messageList(body), stringField(body.conversation_id) || undefined);
       send(response, 201, agent.snapshot());
+      return;
+    }
+    const conversation = url.pathname.match(/^\/api\/conversations\/([^/]+)\/(activate|rename|archive)$/);
+    if (request.method === "POST" && conversation) {
+      const id = decodeURIComponent(conversation[1] ?? "");
+      if (conversation[2] === "activate") await agent.activateConversation(id);
+      else if (conversation[2] === "rename") await agent.renameConversation(id, stringField(body.title));
+      else await agent.archiveConversation(id);
+      send(response, 200, agent.snapshot());
       return;
     }
     if (request.method === "POST" && card?.[2] === "answer") {

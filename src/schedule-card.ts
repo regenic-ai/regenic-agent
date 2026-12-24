@@ -11,11 +11,19 @@ export function renderScheduleCard(
       : payload.destination === "original_conversation" ? "原对话"
         : payload.destination === "other_conversation" ? "其他对话"
           : payload.destination === "unbound" ? "尚未绑定" : "");
+  const localTime = (value: unknown) => {
+    const time = Date.parse(String(value || ""));
+    if (!Number.isFinite(time)) return String(value || "");
+    const date = new Date(time);
+    const pad = (n: number) => (n < 10 ? "0" : "") + n;
+    return (date.getMonth() + 1) + "月" + date.getDate() + "日 " + pad(date.getHours()) + ":" + pad(date.getMinutes());
+  };
+  const next = payload.next_run_label ? String(payload.next_run_label) : payload.next_run_at ? localTime(payload.next_run_at) : "";
   const lines = [
     payload.recurrence_label || (payload.timezone ? String(payload.timezone) : ""),
-    payload.next_run_label || payload.next_run_at ? "下次执行：" + String(payload.next_run_label || payload.next_run_at) : "",
+    next ? "下次 " + next : "",
     destination ? "报告发送至：" + destination : "",
-    payload.enabled === false ? "状态：已暂停" : payload.enabled === true ? "状态：已启用" : "",
+    payload.enabled === false ? "已暂停" : "",
   ].filter(Boolean);
   const ref = payload.schedule_id ? "（" + String(payload.schedule_id) + "）" : "";
   const refAttr = payload.schedule_id
@@ -28,8 +36,8 @@ export function renderScheduleCard(
     : "暂停定时任务" + named;
   const actions = payload.schedule_id
     ? '<div class="card-actions">'
-      + '<button class="quiet" data-act="schedule-compose"' + refAttr + ' data-schedule-title="' + escapeAttr(title) + '" type="button">继续追问</button>'
-      + '<button data-act="schedule-act"' + refAttr + ' data-text="' + escapeAttr("立即试跑定时任务" + named) + '" type="button">立即试跑</button>'
+      + '<button class="outline" data-act="schedule-act"' + refAttr + ' data-text="' + escapeAttr("立即试跑定时任务" + named) + '" type="button">立即试跑</button>'
+      + '<button class="quiet" data-act="schedule-compose"' + refAttr + ' data-schedule-title="' + escapeAttr(title) + '" type="button">追问</button>'
       + '<button class="quiet" data-act="schedule-act"' + refAttr + ' data-text="' + escapeAttr("修改定时任务" + named) + '" type="button">修改</button>'
       + '<button class="quiet" data-act="schedule-act"' + refAttr + ' data-text="' + escapeAttr(pauseText) + '" type="button">' + pauseLabel + "</button>"
       + '<button class="quiet" data-act="schedule-act"' + refAttr + ' data-text="' + escapeAttr("查看定时任务" + named + "的执行历史") + '" type="button">执行历史</button>'
@@ -37,7 +45,7 @@ export function renderScheduleCard(
     : payload.unconfirmed
       ? '<div class="card-actions"><button data-act="schedule-act" data-text="' + escapeAttr("查询现有定时任务") + '" type="button">查询现有任务</button></div>'
       : "";
-  return "<div><strong>" + escapeText(title) + "</strong></div>"
-    + (lines.length ? "<div>" + escapeText(lines.join(" · ")) + "</div>" : "")
+  return '<div class="card-title">' + escapeText(title) + "</div>"
+    + (lines.length ? '<div class="card-meta">' + escapeText(lines.join(" · ")) + "</div>" : "")
     + actions;
 }

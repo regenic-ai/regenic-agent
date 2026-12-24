@@ -1,0 +1,80 @@
+/**
+ * Browser-side display of agent text: a small Markdown subset, links, and local times.
+ * The result sits in a `white-space: pre-wrap` block, so line breaks stay as text.
+ * Keep this function self-contained so the page can inline it.
+ */
+export function renderRich(
+  value: unknown,
+  escapeText: (value: unknown) => string,
+  escapeAttr: (value: unknown) => string,
+): string {
+  const pad = (n: number) => (n < 10 ? "0" : "") + n;
+  const localTime = (iso: string) => {
+    const time = Date.parse(iso);
+    if (!Number.isFinite(time)) return iso;
+    const date = new Date(time);
+    return (date.getMonth() + 1) + "月" + date.getDate() + "日 " + pad(date.getHours()) + ":" + pad(date.getMinutes());
+  };
+  const link = (url: string, label: string) =>
+    '<a href="' + escapeAttr(url) + '" target="_blank" rel="noopener noreferrer">' + label + "</a>";
+  const inline = (line: string) => {
+    const pieces: string[] = [];
+    const pattern = /`([^`\n]+)`|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>"'）)\]，。；]+)|(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z)/g;
+    let last = 0;
+    for (let match = pattern.exec(line); match; match = pattern.exec(line)) {
+      pieces.push(emphasis(escapeText(line.slice(last, match.index))));
+      if (match[1] !== undefined) pieces.push("<code>" + escapeText(match[1]) + "</code>");
+      else if (match[3]) pieces.push(link(match[3], emphasis(escapeText(match[2]))));
+      else if (match[4]) pieces.push(link(match[4], escapeText(match[4])));
+      else pieces.push(escapeText(localTime(match[5]!)));
+      last = match.index + match[0].length;
+    }
+    pieces.push(emphasis(escapeText(line.slice(last))));
+    return pieces.join("");
+  };
+  const emphasis = (html: string) => html.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  const text = String(value ?? "").replace(/\r\n/g, "\n").replace(/^(?:REPLY|SAY)[ \t]*\n/, "");
+  const out: string[] = [];
+  let fence: string[] | null = null;
+  for (const line of text.split("\n")) {
+    if (/^\s{0,3}```/.test(line)) {
+      if (fence) {
+        out.push('<pre class="md-code"><code>' + escapeText(fence.join("\n")) + "</code></pre>");
+        fence = null;
+      } else {
+        fence = [];
+      }
+      continue;
+    }
+    if (fence) {
+      fence.push(line);
+      continue;
+    }
+    const heading = /^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/.exec(line);
+    if (heading) {
+      out.push('<strong class="md-heading">' + inline(heading[1]!) + "</strong>");
+      continue;
+    }
+    if (/^\s*【[^】]+】\s*$/.test(line)) {
+      out.push('<strong class="md-heading">' + inline(line.trim()) + "</strong>");
+      continue;
+    }
+    const quote = /^\s{0,3}>\s?(.*)$/.exec(line);
+    if (quote) {
+      out.push('<span class="md-quote">' + inline(quote[1]!) + "</span>");
+      continue;
+    }
+    if (/^\s{0,3}(?:-{3,}|\*{3,})\s*$/.test(line)) {
+      out.push('<span class="md-rule"></span>');
+      continue;
+    }
+    const bullet = /^(\s*)[-*+]\s+(.*)$/.exec(line);
+    if (bullet) {
+      out.push(bullet[1] + "• " + inline(bullet[2]!));
+      continue;
+    }
+    out.push(inline(line));
+  }
+  if (fence) out.push('<pre class="md-code"><code>' + escapeText(fence.join("\n")) + "</code></pre>");
+  return out.join("\n");
+}

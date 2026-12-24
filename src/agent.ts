@@ -80,6 +80,10 @@ export interface AgentSnapshot {
   deliveries: DeliveryRecord[];
   cards: Array<Omit<CardRecord, "payload"> & { payload: unknown }>;
   memory: { about: string; rules: string; log: string };
+  /** Conversation the page is showing. Bubbles carry their own `conversation_id`. */
+  active_conversation: string;
+  /** Listed conversations, newest first. Archived ones and ones with no user message are left out. */
+  conversations: Array<{ id: string; title: string; updated_at: string; running: boolean }>;
 }
 
 /**
@@ -98,6 +102,7 @@ export class PersonalAgent {
   private currentGate = 0;
   private readonly liveGates = new Set<number>();
   private readonly gateContext = new AsyncLocalStorage<number>();
+  private readonly conversationScope = new AsyncLocalStorage<string>();
   private readonly runtime = new ExecutionRuntime();
   private readonly commands: CommandService;
   private readonly committer: CommandCommitter;
@@ -298,7 +303,10 @@ export class PersonalAgent {
   }
 
   /** Store every message, in order, and return. Turns are scheduled after the caller is released. */
-  async acceptMessages(entries: Array<{ text: string; clientId: string; scheduleRef?: string }>): Promise<void> {
+  async acceptMessages(
+    entries: Array<{ text: string; clientId: string; scheduleRef?: string }>,
+    conversationId?: string,
+  ): Promise<void> {
     const items = entries.flatMap((item) => {
       const text = item.text.trim();
       const clientId = item.clientId.trim();
@@ -306,7 +314,10 @@ export class PersonalAgent {
       return text && clientId ? [{ text, clientId, ...(scheduleRef ? { scheduleRef } : {}) }] : [];
     });
     if (items.length === 0) throw new AgentError("消息是空的");
+    const target = conversationId?.trim() ?? "";
+    if (target && !/^c-[\w-]{1,80}$/.test(target)) throw new AgentError("对话不存在");
     await this.enqueue(async () => {
+      if (target) this.enterConversation(target);
       rememberOutgoing(this.dataDir, items);
       this.store.transaction(() => {
         for (const item of items) {
@@ -319,6 +330,55 @@ export class PersonalAgent {
     });
     if (!this.holdReceiptHorizon) this.receiptHorizon = this.pendingReceiptIds();
     this.dispatchLoop.kick();
+  }
+
+  /** Show one conversation. Its next message continues that conversation's own executor chain. */
+  async activateConversation(conversationId: string): Promise<void> {
+    const id = conversationId.trim();
+    if (!/^c-[\w-]{1,80}$/.test(id)) throw new AgentError("对话不存在");
+    await this.enqueue(async () => {
+      this.enterConversation(id);
+    });
+  }
+
+  async renameConversation(conversationId: string, title: string): Promise<void> {
+    await this.enqueue(async () => {
+      if (!this.store.conversation(conversationId)) throw new AgentError("对话不存在");
+      const clean = title.replace(/\s+/g, " ").trim().slice(0, 80);
+      this.store.updateConversation(conversationId, { title: clean || null });
+    });
+  }
+
+  /** Hide a conversation from the list. A later reply in it brings it back. */
+  async archiveConversation(conversationId: string): Promise<void> {
+    await this.enqueue(async () => {
+      if (!this.store.conversation(conversationId)) throw new AgentError("对话不存在");
+      this.store.updateConversation(conversationId, { archived: 1 });
+    });
+  }
+
+  /**
+   * The active conversation owns `front_chain`. Entering another one restores the
+   * chain of its latest message on the current executor, or opens a new chain.
+   * Queued messages keep the chain they were frozen with.
+   */
+  private enterConversation(id: string): void {
+    if (id === this.store.activeConversation() && this.store.conversation(id)) return;
+    this.store.ensureConversation(id, this.now().toISOString());
+    this.store.setMeta("active_conversation", id);
+    const executorId = this.store.meta("executor_id");
+    const latest = [...this.store.bubbles()].reverse().find((bubble) =>
+      bubble.conversation_id === id && bubble.role === "user" && bubble.target_chain_id);
+    if (latest?.target_chain_id && (!executorId || latest.target_executor_id === executorId)) {
+      const first = this.store.bubbles().find((bubble) => bubble.target_chain_id === latest.target_chain_id);
+      const opened = Date.parse((first ?? latest).created_at.split("#")[0] ?? "");
+      this.store.setMeta("front_chain", latest.target_chain_id);
+      this.store.setMeta("front_chain_day", chainDay(Number.isFinite(opened) ? new Date(opened) : this.now()));
+      return;
+    }
+    const opened = openFrontChain(this.createId, this.now());
+    this.store.setMeta("front_chain", opened.chainId);
+    this.store.setMeta("front_chain_day", opened.day);
   }
 
   async acceptMessage(text: string, clientId: string): Promise<void> {
@@ -708,7 +768,30 @@ export class PersonalAgent {
         payload: JSON.parse(card.payload) as unknown,
       })),
       memory: this.memory.page(),
+      active_conversation: this.store.activeConversation(),
+      conversations: this.listConversations(),
     };
+  }
+
+  private listConversations(): AgentSnapshot["conversations"] {
+    const firsts = new Map<string, string>();
+    const running = new Set<string>();
+    for (const bubble of this.store.bubbles()) {
+      if (bubble.role !== "user" || !bubble.conversation_id || bubble.turn_state === "cancelled") continue;
+      if (!firsts.has(bubble.conversation_id)) firsts.set(bubble.conversation_id, bubble.body);
+      if (bubble.turn_state !== "done") running.add(bubble.conversation_id);
+    }
+    return this.store.conversations().flatMap((row) => {
+      const first = firsts.get(row.id);
+      if (row.archived || first === undefined) return [];
+      const line = first.replace(/\s+/g, " ").trim();
+      return [{
+        id: row.id,
+        title: row.title || (line.length > 40 ? `${line.slice(0, 40)}…` : line),
+        updated_at: row.updated_at,
+        running: running.has(row.id),
+      }];
+    });
   }
 
   private async refreshOpenRuns(): Promise<void> {
@@ -874,7 +957,7 @@ export class PersonalAgent {
     this.store.setMeta("front_chain_day", opened.day);
     this.store.setMeta("executor_notice", "");
     if (handover && previous && previous !== chosen.id) {
-      this.system("handover", `从这里起由 ${chosen.label} 接手`);
+      this.system("handover", `已切换到 ${chosen.label}`);
     }
   }
 
@@ -1097,7 +1180,8 @@ export class PersonalAgent {
       const detail = error instanceof Error && error.message
         ? error.message
         : dailyFailureFallback(latest);
-      this.system("text", detail, null, "daily-fail-" + latest.attempt_id);
+      // The attempt id carries no link back to the request, so place the notice by the request itself.
+      this.within(bubbleId, () => this.system("text", detail, null, "daily-fail-" + latest.attempt_id));
     });
   }
 
@@ -1137,7 +1221,7 @@ export class PersonalAgent {
       enabled: input.enabled,
       reportTo: input.originalReportTo ?? undefined,
     });
-    const bubble = this.system("card", prompt, null);
+    const bubble = this.within(operation.id, () => this.system("card", prompt, null));
     const cardId = `card-${this.createId()}`;
     choice.card_id = cardId;
     this.store.insertCard({
@@ -1432,7 +1516,8 @@ export class PersonalAgent {
     const envelope = chatEnvelope(this.now(), bubble.body);
     const context = turn.resume
       ? undefined
-      : recentConversationContext(orderBubbles(this.store.bubbles()), bubble.id);
+      : recentConversationContext(orderBubbles(this.store.bubbles().filter((item) =>
+        (item.conversation_id ?? null) === (bubble.conversation_id ?? null))), bubble.id);
     const request: StartRunInput = {
       chainId: turn.chainId,
       executorId: executor.id,
@@ -2210,6 +2295,15 @@ export class PersonalAgent {
     error: unknown,
     alreadySubmitted: boolean,
   ): void {
+    this.within(bubble.id, () => this.settleStartFailure(bubble, request, error, alreadySubmitted));
+  }
+
+  private settleStartFailure(
+    bubble: BubbleRecord,
+    request: StartRunInput,
+    error: unknown,
+    alreadySubmitted: boolean,
+  ): void {
     const current = this.store.bubble(bubble.id) ?? bubble;
     const continueRequest = this.isContinueRequest(request);
     const decision = classifyStartFailure({
@@ -2613,7 +2707,7 @@ export class PersonalAgent {
     ordinal?: number,
     threadId?: string,
   ): void {
-    const bubble = this.system("card", body, task?.id ?? null);
+    const bubble = this.within(run.bubble_id, () => this.system("card", body, task?.id ?? null));
     this.store.insertCard({
       id: `card-${this.createId()}`,
       bubble_id: bubble.id,
@@ -3000,6 +3094,10 @@ export class PersonalAgent {
   }
 
   private async projectScheduleReceipts(run: RunRecord): Promise<void> {
+    await this.within(run.bubble_id, () => this.projectRunScheduleReceipts(run));
+  }
+
+  private async projectRunScheduleReceipts(run: RunRecord): Promise<void> {
     if (!this.scheduleTools || !this.kernel.listScheduleOperations || !run.bubble_id) return;
     let receipts: ScheduleToolReceipt[] = [];
     try {
@@ -3313,7 +3411,7 @@ export class PersonalAgent {
     if (error instanceof KernelRequestError && error.httpStatus >= 400 && error.httpStatus < 500) {
       this.store.updateCard(cardId, { status: "failed" });
       this.savePayload(cardId, { notice: null, review: false });
-      this.system("text", `发送失败：${error.message || "发送没有被接受"}`);
+      this.within(current.bubble_id, () => this.system("text", `发送失败：${error.message || "发送没有被接受"}`));
       return;
     }
     this.store.updateCard(cardId, { status: "checking" });
@@ -3584,6 +3682,7 @@ export class PersonalAgent {
       target_chain_id: this.queuedRoute().chainId,
       seq,
       created_at: this.stamp(),
+      conversation_id: this.store.activeConversation(),
     };
   }
 
@@ -3644,9 +3743,16 @@ export class PersonalAgent {
       target_chain_id: null,
       seq: null,
       created_at: this.stamp(),
+      conversation_id: this.conversationScope.getStore() ?? null,
     };
     this.store.insertBubble(row);
     return row;
+  }
+
+  /** Entries created by this work belong to the conversation of `bubbleId`, even after the user moved on. */
+  private within<T>(bubbleId: string | null | undefined, work: () => T): T {
+    const conversation = bubbleId ? this.store.bubble(bubbleId)?.conversation_id : null;
+    return conversation ? this.conversationScope.run(conversation, work) : work();
   }
 
   private stamp(): string {
