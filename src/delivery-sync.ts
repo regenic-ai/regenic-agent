@@ -17,6 +17,7 @@ export class DeliverySync {
     private readonly store: AgentStore,
     private readonly stamp: () => string,
     private readonly show: (body: string, id: string) => void,
+    private readonly onShown?: (row: { key: string; schedule_id: string; destination_id: string }) => void,
   ) {}
 
   /** Record one fact. Display waits until the feed is caught up. */
@@ -132,6 +133,7 @@ export class DeliverySync {
         if (!current || current.shown || current.disposition !== "notify" || this.held(current)) return;
         this.store.updateDelivery(row.key, { shown: 1 });
         this.show(text, `b-del-${row.key}`);
+        this.onShown?.(row);
       });
     }
   }

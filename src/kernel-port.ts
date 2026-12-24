@@ -34,6 +34,39 @@ export interface StartRunInput {
   context?: { type: "recent_conversation"; messages: Array<{ role: "user" | "assistant"; text: string }> };
   /** Ask the kernel to reuse the previous agent session on this chain. */
   continue?: boolean;
+  /** Trusted assistant origin for schedule receipts. */
+  origin?: { session_id: string; request_id?: string; schedule_ref?: string };
+}
+
+export interface ScheduleToolReceipt {
+  status: string;
+  operation_id: string;
+  tool?: string;
+  schedule_id?: string;
+  proposal_id?: string;
+  version?: number;
+  enabled?: boolean;
+  timezone?: string;
+  next_run_at?: string;
+  dst?: "skipped" | "repeated";
+  next_cursor?: string;
+  expires_at?: string;
+  destination?: string;
+  title?: string;
+  report_to?: { app_id: string; session_id: string; request_id?: string } | null;
+  schedule?: {
+    frequency: "daily" | "weekly";
+    time: string;
+    weekdays?: number[];
+    timezone: string;
+  };
+  kept?: boolean;
+  similar_id?: string;
+  changes?: Record<string, unknown>;
+  expected_destination?: { app_id: string; session_id: string; request_id?: string };
+  question?: string;
+  choices?: Array<{ id: string; label: string }>;
+  message?: string;
 }
 
 export interface AnswerInput {
@@ -288,6 +321,11 @@ export interface KernelPort {
    */
   listThreadActivities(threadId: string, after?: { at: string; id: string }): Promise<ThreadActivityPage>;
   startRun(input: StartRunInput): Promise<RunSnapshot>;
+  /** True when Core advertises schedule_tools_v1. */
+  scheduleTools?(): Promise<boolean>;
+  listScheduleOperations?(runId: string): Promise<ScheduleToolReceipt[]>;
+  getScheduleOperation?(operationId: string): Promise<ScheduleToolReceipt | null>;
+  resolveScheduleProposal?(proposalId: string, input: { decision: string; version?: number }): Promise<ScheduleToolReceipt>;
   getRun(runId: string): Promise<RunSnapshot>;
   listItems(runId: string, after: number): Promise<{ items: RunItemView[]; cursor: number }>;
   /**

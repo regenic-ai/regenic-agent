@@ -21,6 +21,7 @@ import type {
   RunQuestion,
   RunSnapshot,
   ScheduleDelivery,
+  ScheduleToolReceipt,
   StartRunInput,
   SteerInput,
   ThreadActivityFact,
@@ -460,8 +461,50 @@ export function createHttpKernel(options: {
         client_request_id: input.clientRequestId,
         ...(input.context ? { context: input.context } : {}),
         ...(input.continue ? { continue: true } : {}),
+        ...(input.origin ? { origin: input.origin } : {}),
       });
       return snapshotFrom(body);
+    },
+    scheduleTools: async () => {
+      try {
+        const body = asRecord(await call(request, origin, options.personalKey, "GET", "/v1/me/schedule-tools"));
+        return body.capability === "schedule_tools_v1";
+      } catch {
+        return false;
+      }
+    },
+    listScheduleOperations: async (runId) => {
+      const body = await call(
+        request,
+        origin,
+        options.personalKey,
+        "GET",
+        `/v1/me/schedule-operations?run_id=${encodeURIComponent(runId)}`,
+      );
+      return Array.isArray(body) ? body as ScheduleToolReceipt[] : [];
+    },
+    getScheduleOperation: async (operationId) => {
+      try {
+        return asRecord(await call(
+          request,
+          origin,
+          options.personalKey,
+          "GET",
+          `/v1/me/schedule-operations/${encodeURIComponent(operationId)}`,
+        )) as unknown as ScheduleToolReceipt;
+      } catch {
+        return null;
+      }
+    },
+    resolveScheduleProposal: async (proposalId, input) => {
+      return asRecord(await call(
+        request,
+        origin,
+        options.personalKey,
+        "POST",
+        `/v1/me/schedule-proposals/${encodeURIComponent(proposalId)}`,
+        input,
+      )) as unknown as ScheduleToolReceipt;
     },
     itemMoves: moves.itemMoves,
     close: moves.close,

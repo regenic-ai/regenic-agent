@@ -76,6 +76,7 @@ export interface ConversationLoopHost {
   system: (kind: "text", body: string, taskId?: string | null, id?: string) => void;
   acceptLocalCommand: (bubbleId: string) => void;
   currentRoute: () => { executorId: string; chainId: string } | null;
+  scheduleTools: () => boolean;
   now: () => Date;
 }
 
@@ -124,8 +125,8 @@ export class ConversationLoop {
       if (next.note === SEQUENCE_WAIT_NOTE || next.waiting_reason === "sequence") {
         this.host.store.updateBubble(next.id, { note: null, waiting_reason: null });
       }
-      if (!next.start_request && await this.host.consumeDailyChoice(next)) continue;
-      const daily = !next.start_request && dailyRequest(next.body);
+      if (!this.host.scheduleTools() && !next.start_request && await this.host.consumeDailyChoice(next)) continue;
+      const daily = !this.host.scheduleTools() && !next.start_request && dailyRequest(next.body);
       if (daily) {
         const executor = selectExecutor(
           this.host.executors,
@@ -572,7 +573,7 @@ export class ConversationLoop {
     if (!canEnterRunningTurn(bubble, run, Boolean(dailyRequest(bubble.body))) && bubbleRoute(bubble)) {
       return false;
     }
-    if (dailyRequest(bubble.body) || bubble.start_request) return false;
+    if ((!this.host.scheduleTools() && dailyRequest(bubble.body)) || bubble.start_request) return false;
     const route = bubbleRoute(bubble) ?? this.host.currentRoute();
     return routeMatchesRun(route, run);
   }

@@ -100,4 +100,5 @@ jobs:
           node --experimental-sqlite --test --test-concurrency=1 --test-timeout=120000 test/kernel-recovery.integration.cjs
         env:
           REGENIC_REPO: ${{ github.workspace }}/regenic
+          REGENIC_TEST_CHROME: /usr/bin/google-chrome
           CI: "true"

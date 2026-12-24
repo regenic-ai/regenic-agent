@@ -1,6 +1,6 @@
 # Regenic Agent 架构
 
-[项目概述](../README.zh-CN.md) · [English](ARCHITECTURE.md)
+[项目概述](../README.zh-CN.md) · [English](ARCHITECTURE.md) · [自然语言任务编排方案](SCHEDULE_TOOLS.md)
 
 运行结束时，回答可能还在路上。助手分别记录运行状态、消息读取位置和用户可见的内容。即使运行结束时摘要为空，助手也可以先标记结果待确认，等正文到达后再补上，无需重新执行任务。
 

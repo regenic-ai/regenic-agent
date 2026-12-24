@@ -13,7 +13,582 @@ const { agentPageHtml, retainCardChoices } = require("../dist/page");
 const { validateAnswers } = require("../dist/questions");
 const { startAgentServer } = require("../dist/server");
 
+// Never discover or launch the user's desktop browser during ordinary tests.
+const testChrome = process.env.REGENIC_TEST_CHROME?.trim();
+let chromeStartupFailed = false;
+function browserIt(name, run) {
+  it(name, { skip: testChrome ? false : "REGENIC_TEST_CHROME not set" }, async (t) => {
+    if (chromeStartupFailed) return t.skip("Chrome failed to start earlier in this suite");
+    await run();
+  });
+}
+
 describe("personal agent", () => {
+  it("sends a spoken daily request through a normal run when schedule tools are available", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    const flows = [];
+    kernel.scheduleTools = async () => true;
+    kernel.ensureDailyFlow = async (flow) => { flows.push(flow); };
+    kernel.listScheduleOperations = async () => [];
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await agent.start();
+    try {
+      await agent.postMessage("每天早上九点帮我调研 Regenic", "spoken-daily");
+      assert.equal(flows.length, 0);
+      assert.equal(kernel.starts.length, 1);
+      assert.match(kernel.starts[0].task, /每天早上九点帮我调研 Regenic/);
+      assert.equal(kernel.starts[0].origin.session_id, agent.snapshot().bubbles.find((bubble) => bubble.client_id === "spoken-daily").id);
+    } finally { agent.close(); }
+  });
+
+  it("submits a schedule confirmation by Core choice id", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    const decisions = [];
+    kernel.scheduleTools = async () => true;
+    kernel.listScheduleOperations = async () => [{
+      status: "needs_confirmation",
+      operation_id: "op-confirm",
+      proposal_id: "prop-1",
+      version: 2,
+      question: "A similar schedule already exists.",
+      changes: { instruction: "Research with citations" },
+      expected_destination: { app_id: "regenic.agent", session_id: "b-origin" },
+      choices: [
+        { id: "keep", label: "Keep the existing schedule" },
+        { id: "edit", label: "Update the existing schedule" },
+        { id: "create", label: "Create another schedule" },
+        { id: "cancel", label: "Cancel" },
+      ],
+    }];
+    kernel.resolveScheduleProposal = async (proposalId, input) => {
+      decisions.push({ proposalId, ...input });
+      return { status: "committed", operation_id: "op-confirm", tool: "create_schedule", timezone: "Asia/Shanghai" };
+    };
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await agent.start();
+    try {
+      await agent.postMessage("每天早上九点帮我调研 Regenic", "spoken-confirm");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.runs.get(runId).status = "completed";
+      kernel.runs.get(runId).summary = "需要确认";
+      kernel.runs.get(runId).result_kind = "message";
+      await agent.poll();
+      await agent.poll();
+      const card = agent.snapshot().cards.find((item) => item.type === "question" && item.status === "open");
+      assert.ok(card);
+      assert.deepEqual(card.payload.items[0].options, ["keep", "edit", "create", "cancel"]);
+      assert.equal(card.payload.items[0].option_labels.create, "另建一条");
+      assert.equal(card.payload.items[0].option_labels.edit, "按这次要求调整");
+      assert.match(agent.snapshot().bubbles.find((bubble) => bubble.id === card.bubble_id).body, /Research with citations/);
+      assert.match(agent.snapshot().bubbles.find((bubble) => bubble.id === card.bubble_id).body, /发送至：当前对话/);
+      await agent.answer(card.id, [{ id: "decision", selected: ["create"] }]);
+      assert.deepEqual(decisions, [{ proposalId: "prop-1", decision: "create", version: 2 }]);
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("已保存定时任务")), true);
+      const saved = agent.snapshot().cards.find((item) => item.type === "schedule");
+      assert.ok(saved);
+      assert.equal(saved.payload.operation_id, "op-confirm");
+      assert.equal(saved.payload.timezone, "Asia/Shanghai");
+    } finally { agent.close(); }
+  });
+
+  it("reopens a schedule confirmation when submission is uncertain", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    const proposal = {
+      status: "needs_confirmation",
+      operation_id: "op-uncertain",
+      proposal_id: "prop-uncertain",
+      version: 1,
+      question: "A similar schedule already exists.",
+      choices: [
+        { id: "keep", label: "Keep" },
+        { id: "create", label: "Create" },
+      ],
+    };
+    kernel.scheduleTools = async () => true;
+    kernel.listScheduleOperations = async () => [proposal];
+    kernel.resolveScheduleProposal = async () => { throw new Error("network lost"); };
+    const agent = new PersonalAgent({ dataDir, kernel });
+    await agent.start();
+    try {
+      await agent.postMessage("创建相似定时任务", "uncertain-confirm");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.runs.get(runId).status = "completed";
+      kernel.runs.get(runId).summary = "需要确认";
+      kernel.runs.get(runId).result_kind = "message";
+      await agent.poll();
+      await agent.poll();
+      const card = agent.snapshot().cards.find((item) => item.question_id === "prop-uncertain");
+      assert.ok(card);
+      await agent.answer(card.id, [{ id: "decision", selected: ["create"] }]);
+      assert.equal(agent.snapshot().cards.find((item) => item.id === card.id).status, "open");
+      assert.match(agent.snapshot().cards.find((item) => item.id === card.id).payload.notice, /无法确认/);
+      await agent.poll();
+      assert.equal(agent.snapshot().cards.find((item) => item.id === card.id).status, "open");
+      assert.match(agent.snapshot().cards.find((item) => item.id === card.id).payload.notice, /无法确认/);
+      assert.deepEqual(agent.snapshot().cards.find((item) => item.id === card.id).payload.answer, [
+        { id: "decision", selected: ["create"] },
+      ]);
+    } finally { agent.close(); }
+  });
+
+  it("reconciles an uncertain schedule confirmation before offering a retry", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    const proposal = {
+      status: "needs_confirmation",
+      operation_id: "op-reconciled",
+      proposal_id: "prop-reconciled",
+      version: 1,
+      question: "Create this schedule?",
+      choices: [{ id: "create", label: "Create" }],
+    };
+    kernel.scheduleTools = async () => true;
+    kernel.listScheduleOperations = async () => [proposal];
+    kernel.resolveScheduleProposal = async () => { throw new Error("response lost"); };
+    kernel.getScheduleOperation = async (operationId) => ({
+      status: "committed",
+      operation_id: operationId,
+      tool: "create_schedule",
+      schedule_id: "flow-reconciled",
+      title: "Reconciled schedule",
+      version: 2,
+    });
+    const agent = new PersonalAgent({ dataDir, kernel });
+    await agent.start();
+    try {
+      await agent.postMessage("创建定时任务", "reconciled-confirm");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.runs.get(runId).status = "completed";
+      kernel.runs.get(runId).summary = "需要确认";
+      kernel.runs.get(runId).result_kind = "message";
+      await agent.poll();
+      await agent.poll();
+      const card = agent.snapshot().cards.find((item) => item.question_id === "prop-reconciled");
+      assert.ok(card);
+      assert.equal(card.payload.operation_id, "op-reconciled");
+      await agent.answer(card.id, [{ id: "decision", selected: ["create"] }]);
+      assert.equal(agent.snapshot().cards.find((item) => item.id === card.id).status, "done");
+      assert.equal(agent.snapshot().cards.some((item) =>
+        item.type === "schedule" && item.payload.schedule_id === "flow-reconciled"), true);
+      assert.equal(agent.snapshot().cards.find((item) => item.id === card.id).payload.notice, null);
+    } finally { agent.close(); }
+  });
+
+  it("expires an operation-keyed confirmation after a terminal receipt", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    let receipt = {
+      status: "needs_confirmation",
+      operation_id: "op-only-confirmation",
+      version: 1,
+      question: "Confirm the schedule?",
+      choices: [{ id: "create", label: "Create" }],
+    };
+    kernel.scheduleTools = async () => true;
+    kernel.listScheduleOperations = async () => [receipt];
+    const agent = new PersonalAgent({ dataDir, kernel });
+    await agent.start();
+    try {
+      await agent.postMessage("创建定时任务", "operation-confirm");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.runs.get(runId).status = "completed";
+      kernel.runs.get(runId).summary = "需要确认";
+      kernel.runs.get(runId).result_kind = "message";
+      await agent.poll();
+      await agent.poll();
+      const card = agent.snapshot().cards.find((item) => item.question_id === "op-only-confirmation");
+      assert.ok(card);
+      receipt = {
+        status: "committed",
+        operation_id: "op-only-confirmation",
+        tool: "create_schedule",
+        schedule_id: "flow-operation-only",
+        version: 2,
+      };
+      await agent.poll();
+      assert.equal(agent.snapshot().cards.find((item) => item.id === card.id).status, "expired");
+    } finally { agent.close(); }
+  });
+
+  it("retires a protocol ask after Core already issued a schedule proposal", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    kernel.scheduleTools = async () => true;
+    kernel.listScheduleOperations = async () => [{
+      status: "rejected",
+      operation_id: "op-declined",
+      proposal_id: "pr-declined",
+      tool: "create_schedule",
+      message: "The proposal was cancelled. Nothing was created.",
+    }];
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await agent.start();
+    try {
+      await agent.postMessage("每天早上九点帮我调研 Regenic", "spoken-protocol");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.complete(runId, "ASK\n系统里已有相似任务，你想怎么处理？\n- 保留现有任务\n- 另建一条\n- 取消");
+      await agent.poll();
+      await agent.poll();
+      const protocol = agent.snapshot().cards.find((card) => card.type === "question" && card.payload.source === "protocol");
+      assert.ok(protocol);
+      assert.equal(protocol.status, "expired");
+    } finally { agent.close(); }
+  });
+
+  it("does not intercept a legacy daily choice phrase in schedule tool mode", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    const flows = [];
+    kernel.scheduleTools = async () => true;
+    kernel.ensureDailyFlow = async (flow) => { flows.push(flow); };
+    kernel.listScheduleOperations = async () => [];
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await agent.start();
+    try {
+      await agent.postMessage("另建一条", "tool-mode-create");
+      assert.equal(flows.length, 0);
+      assert.equal(kernel.starts.length, 1);
+      assert.match(kernel.starts[0].task, /另建一条/);
+    } finally { agent.close(); }
+  });
+
+  it("marks a model schedule claim without a Core receipt as unconfirmed", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    kernel.scheduleTools = async () => true;
+    kernel.listScheduleOperations = async () => [];
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await agent.start();
+    try {
+      await agent.postMessage("每天早上九点帮我调研 Regenic", "spoken-unconfirmed");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.runs.get(runId).status = "completed";
+      kernel.runs.get(runId).summary = "已保存定时任务，每天九点执行。";
+      kernel.runs.get(runId).result_kind = "message";
+      await agent.poll();
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("未确认创建")), true);
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("报告会回到当前对话")), false);
+    } finally { agent.close(); }
+  });
+
+  it("shows the real report destination on a saved schedule card", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    kernel.scheduleTools = async () => true;
+    kernel.listScheduleOperations = async () => [{
+      status: "committed",
+      operation_id: "op-pause",
+      tool: "pause_schedule",
+      schedule_id: "flow-7",
+      title: "每日调研",
+      timezone: "Asia/Shanghai",
+      next_run_at: "2026-12-25T01:00:00.000Z",
+      enabled: false,
+      destination: "other_conversation",
+      schedule: { frequency: "daily", time: "09:00", timezone: "Asia/Shanghai" },
+    }];
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await agent.start();
+    try {
+      await agent.postMessage("先停一下", "pause-other");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.runs.get(runId).status = "completed";
+      kernel.runs.get(runId).summary = "已暂停";
+      kernel.runs.get(runId).result_kind = "message";
+      await agent.poll();
+      await agent.poll();
+      const saved = agent.snapshot().cards.find((item) => item.type === "schedule");
+      assert.ok(saved);
+      assert.equal(saved.payload.destination, "other_conversation");
+      assert.equal(saved.payload.destination_label, "其他对话");
+      assert.equal(saved.payload.title, "每日调研");
+      assert.match(saved.payload.recurrence_label, /每天 09:00/);
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("报告发送至其他对话")), true);
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("当前对话")), false);
+      const page = agentPageHtml();
+      assert.match(page, /schedule-compose/);
+      assert.match(page, /scheduleDraftRef/);
+      assert.match(page, /立即试跑/);
+      assert.match(page, /执行历史/);
+      assert.match(page, /报告发送至：/);
+    } finally { agent.close(); }
+  });
+
+  it("shows the kept schedule snapshot instead of an empty saved card", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    kernel.scheduleTools = async () => true;
+    kernel.listScheduleOperations = async () => [{
+      status: "committed",
+      operation_id: "op-keep",
+      tool: "create_schedule",
+      schedule_id: "flow-7",
+      title: "每日调研 · Regenic",
+      timezone: "Asia/Shanghai",
+      next_run_at: "2026-12-25T01:00:00.000Z",
+      enabled: true,
+      kept: true,
+      destination: "original_conversation",
+      schedule: { frequency: "daily", time: "09:00", timezone: "Asia/Shanghai" },
+    }];
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await agent.start();
+    try {
+      await agent.postMessage("保留现有任务", "keep-existing");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.runs.get(runId).status = "completed";
+      kernel.runs.get(runId).summary = "已保留";
+      kernel.runs.get(runId).result_kind = "message";
+      await agent.poll();
+      await agent.poll();
+      const saved = agent.snapshot().cards.find((item) => item.type === "schedule");
+      assert.ok(saved);
+      assert.equal(saved.payload.schedule_id, "flow-7");
+      assert.equal(saved.payload.title, "每日调研 · Regenic");
+      assert.equal(saved.payload.destination_label, "原对话");
+      assert.match(saved.payload.recurrence_label, /每天 09:00/);
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("已保留现有任务")), true);
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body === "已保存定时任务。"), false);
+      const page = agentPageHtml();
+      assert.match(page, /立即试跑/);
+      assert.match(page, /执行历史/);
+    } finally { agent.close(); }
+  });
+
+  it("keeps an open similar-task confirmation from becoming a saved card", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    kernel.scheduleTools = async () => true;
+    kernel.listScheduleOperations = async () => [{
+      status: "needs_confirmation",
+      operation_id: "op-similar",
+      proposal_id: "prop-similar",
+      version: 1,
+      question: "A similar schedule already exists.",
+      schedule_id: "flow-7",
+      choices: [
+        { id: "keep", label: "Keep the existing schedule" },
+        { id: "edit", label: "Update the existing schedule" },
+        { id: "create", label: "Create another schedule" },
+        { id: "cancel", label: "Cancel" },
+      ],
+    }];
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await agent.start();
+    try {
+      await agent.postMessage("每天早上九点帮我调研 Regenic", "spoken-similar");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.runs.get(runId).status = "completed";
+      kernel.runs.get(runId).summary = "需要确认";
+      kernel.runs.get(runId).result_kind = "message";
+      await agent.poll();
+      await agent.poll();
+      assert.equal(agent.snapshot().cards.some((item) => item.type === "question" && item.status === "open"), true);
+      assert.equal(agent.snapshot().cards.some((item) => item.type === "schedule"), false);
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("已保存定时任务")), false);
+    } finally { agent.close(); }
+  });
+
+  it("shows a later original-conversation receipt as the current chat when the report still lands here", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    kernel.scheduleTools = async () => true;
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await agent.start();
+    try {
+      await agent.postMessage("每天早上九点帮我调研 Regenic", "create-here");
+      const origin = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "create-here").id;
+      kernel.listScheduleOperations = async () => [{
+        status: "committed",
+        operation_id: "op-pause-here",
+        tool: "pause_schedule",
+        schedule_id: "flow-7",
+        title: "每日调研",
+        timezone: "Asia/Shanghai",
+        enabled: false,
+        destination: "original_conversation",
+        report_to: { app_id: "regenic.agent", session_id: origin, request_id: origin },
+        schedule: { frequency: "daily", time: "09:00", timezone: "Asia/Shanghai" },
+      }];
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.runs.get(runId).status = "completed";
+      kernel.runs.get(runId).summary = "已暂停";
+      kernel.runs.get(runId).result_kind = "message";
+      await agent.poll();
+      await agent.poll();
+      const saved = agent.snapshot().cards.find((item) => item.type === "schedule");
+      assert.ok(saved);
+      assert.equal(saved.payload.destination, "current_conversation");
+      assert.equal(saved.payload.destination_label, "当前对话");
+    } finally { agent.close(); }
+  });
+
+  it("offers follow-up actions when a schedule report arrives and carries the task reference", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    kernel.scheduleTools = async () => true;
+    kernel.listScheduleOperations = async () => [{
+      status: "committed",
+      operation_id: "op-create-report",
+      tool: "create_schedule",
+      schedule_id: "flow-7",
+      title: "每日调研",
+      timezone: "Asia/Shanghai",
+      enabled: true,
+      destination: "current_conversation",
+      schedule: { frequency: "daily", time: "09:00", timezone: "Asia/Shanghai" },
+    }];
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await agent.start();
+    try {
+      await agent.postMessage("每天早上九点帮我调研 Regenic", "create-report");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.runs.get(runId).status = "completed";
+      kernel.runs.get(runId).summary = "已保存";
+      kernel.runs.get(runId).result_kind = "message";
+      await agent.poll();
+      const destination = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "create-report").id;
+      kernel.pushDelivery({
+        key: "flow-7/1",
+        schedule_id: "flow-7",
+        run_id: "run-occ",
+        destination_id: destination,
+        request_id: destination,
+        app_id: "regenic.agent",
+        body: "今日结论",
+        disposition: "notify",
+      });
+      await agent.poll();
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.startsWith("今日结论")), true);
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("可以继续追问、修改或暂停")), true);
+      const reportCard = agent.snapshot().cards.find((item) => item.type === "schedule" && item.payload.schedule_id === "flow-7" && item.question_id === "schedule-delivery:flow-7/1");
+      assert.ok(reportCard);
+      await agent.acceptMessages([{ text: "先停一下", clientId: "pause-follow", scheduleRef: "flow-7" }]);
+      await agent.poll();
+      assert.equal(kernel.starts.at(-1).origin.schedule_ref, "flow-7");
+      const pauseRun = kernel.starts.at(-1).returned.run_id;
+      kernel.runs.get(pauseRun).status = "completed";
+      kernel.runs.get(pauseRun).summary = "已暂停";
+      kernel.runs.get(pauseRun).result_kind = "message";
+      await agent.poll();
+      await agent.postMessage("帮我总结（只要重点）", "unrelated-parentheses");
+      assert.equal(kernel.starts.at(-1).origin.schedule_ref, undefined);
+    } finally { agent.close(); }
+  });
+
+  it("restores a saved schedule card from the persisted receipt after restart", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    kernel.scheduleTools = async () => true;
+    kernel.listScheduleOperations = async () => [{
+      status: "committed",
+      operation_id: "op-restart",
+      tool: "create_schedule",
+      schedule_id: "flow-7",
+      title: "每日调研",
+      timezone: "Asia/Shanghai",
+      enabled: true,
+      destination: "current_conversation",
+      schedule: { frequency: "daily", time: "09:00", timezone: "Asia/Shanghai" },
+    }];
+    let agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await agent.start();
+    try {
+      await agent.postMessage("每天早上九点帮我调研 Regenic", "restart-card");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.runs.get(runId).status = "completed";
+      kernel.runs.get(runId).summary = "已保存";
+      kernel.runs.get(runId).result_kind = "message";
+      await agent.poll();
+      assert.equal(agent.snapshot().cards.filter((item) => item.type === "schedule").length, 1);
+      agent.close();
+      kernel.listScheduleOperations = async () => {
+        throw new Error("offline");
+      };
+      agent = new PersonalAgent({
+        dataDir,
+        kernel,
+        now: () => new Date("2026-12-16T07:00:00.000Z"),
+      });
+      await agent.start();
+      assert.equal(agent.snapshot().cards.filter((item) => item.type === "schedule" && item.payload.operation_id === "op-restart").length, 1);
+    } finally { agent.close(); }
+  });
+
+  it("does not treat a list receipt as a saved schedule", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    kernel.scheduleTools = async () => true;
+    kernel.listScheduleOperations = async () => [{
+      status: "committed",
+      operation_id: "op-list",
+      tool: "list_schedules",
+    }];
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await agent.start();
+    try {
+      await agent.postMessage("如何设置每天九点调研？", "advice-list");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.runs.get(runId).status = "completed";
+      kernel.runs.get(runId).summary = "可以每天九点安排只读调研，报告发回这个对话。";
+      kernel.runs.get(runId).result_kind = "message";
+      await agent.poll();
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("已保存定时任务")), false);
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("未确认创建")), false);
+    } finally { agent.close(); }
+  });
+
   it("creates one local-time research flow addressed to the original message", async () => {
     const { agent, kernel } = await openAgent();
     const flows = [];
@@ -1766,7 +2341,7 @@ describe("personal agent", () => {
     restarted.close();
   });
 
-  it("renders activity next to the message and clears it when the reply arrives", async () => {
+  browserIt("renders activity next to the message and clears it when the reply arrives", async () => {
     const { createServer } = require("node:http");
     let state = {
       executor_id: "inst-a", executors: [{ id: "inst-a", label: "DSH", interactive: true }],
@@ -1807,7 +2382,7 @@ describe("personal agent", () => {
     }
   });
 
-  it("keeps a protocol record folded beside the visible answer", async () => {
+  browserIt("keeps a protocol record folded beside the visible answer", async () => {
     const { createServer } = require("node:http");
     const state = {
       executor_id: "inst-a", executors: [{ id: "inst-a", label: "DSH", interactive: true }],
@@ -1860,7 +2435,7 @@ describe("personal agent", () => {
     }
   });
 
-  it("shows a bound note on this turn and leaves an unbound source labeled", async () => {
+  browserIt("shows a bound note on this turn and leaves an unbound source labeled", async () => {
     const { createServer } = require("node:http");
     const state = {
       executor_id: "inst-a", executors: [{ id: "inst-a", label: "DSH", interactive: true }],
@@ -1927,7 +2502,7 @@ describe("personal agent", () => {
     }
   });
 
-  it("shows each bound record in the same turn", async () => {
+  browserIt("shows each bound record in the same turn", async () => {
     const { createServer } = require("node:http");
     const record = {
       association: "bound", display: "record", fold_note: true,
@@ -5702,7 +6277,7 @@ describe("personal agent", () => {
     assert.deepEqual(readOutgoing(dataDir).map((item) => item.text), ["补上"]);
   });
 
-  it("keeps the second message when the page leaves before the first submit returns", async () => {
+  browserIt("keeps the second message when the page leaves before the first submit returns", async () => {
     const { createServer } = require("node:http");
     const { agentPageHtml } = require("../dist/page");
     const stored = [];
@@ -5785,7 +6360,7 @@ describe("personal agent", () => {
     }
   });
 
-  it("sends a failed message again when the page leaves", async () => {
+  browserIt("sends a failed message again when the page leaves", async () => {
     const { createServer } = require("node:http");
     const { agentPageHtml } = require("../dist/page");
     const requests = [];
@@ -5866,7 +6441,7 @@ describe("personal agent", () => {
     }
   });
 
-  it("holds a later message until the failed one is sent again", async () => {
+  browserIt("holds a later message until the failed one is sent again", async () => {
     const { createServer } = require("node:http");
     const { agentPageHtml } = require("../dist/page");
     const requests = [];
@@ -5965,7 +6540,7 @@ describe("personal agent", () => {
     }
   });
 
-  it("shows a message as handed to the app only after the durable save accepts it", async () => {
+  browserIt("shows a message as handed to the app only after the durable save accepts it", async () => {
     const { createServer } = require("node:http");
     const { agentPageHtml } = require("../dist/page");
     const saved = [];
@@ -6077,7 +6652,7 @@ describe("personal agent", () => {
     }
   });
 
-  it("posts a message when the host cannot store the outgoing journal", async () => {
+  browserIt("posts a message when the host cannot store the outgoing journal", async () => {
     const { createServer } = require("node:http");
     const { agentPageHtml } = require("../dist/page");
     const posted = [];
@@ -6725,7 +7300,7 @@ describe("personal agent", () => {
     }
   });
 
-  it("sends a starter suggestion through the same outgoing queue", async () => {
+  browserIt("sends a starter suggestion through the same outgoing queue", async () => {
     const { createServer } = require("node:http");
     const stored = [];
     const dismissed = [];
@@ -7825,35 +8400,26 @@ describe("kernel http client", () => {
   });
 });
 
-function chromeBinary() {
-  const candidates = [
-    process.env.CHROME_PATH,
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/usr/bin/google-chrome",
-    "/usr/bin/chromium-browser",
-    "/usr/bin/chromium",
-  ].filter(Boolean);
-  const found = candidates.find((item) => existsSync(item));
-  if (!found) throw new Error("需要本机 Chrome 才能验证页面关闭前的发送");
-  return found;
-}
-
 async function openChrome(url) {
+  if (!testChrome || chromeStartupFailed) throw new Error("Browser tests are disabled");
   const { createServer } = require("node:http");
-  let lastError = null;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const port = await new Promise((resolve) => {
+  let child;
+  try {
+    const port = await new Promise((resolve, reject) => {
       const probe = createServer();
+      probe.once("error", reject);
       probe.listen(0, "127.0.0.1", () => {
         const value = probe.address().port;
         probe.close(() => resolve(value));
       });
     });
     const profile = await mkdtemp(join(tmpdir(), "regenic-page-"));
-    const child = spawn(chromeBinary(), [
+    child = spawn(testChrome, [
       "--headless=new",
       "--disable-gpu",
+      "--disable-breakpad",
+      "--disable-crash-reporter",
+      "--noerrdialogs",
       "--no-first-run",
       "--no-default-browser-check",
       "--remote-allow-origins=*",
@@ -7861,24 +8427,31 @@ async function openChrome(url) {
       `--user-data-dir=${profile}`,
       "about:blank",
     ], { stdio: "ignore" });
+    let startupError;
+    child.once("error", (error) => { startupError = error; });
+    child.once("exit", (code, signal) => {
+      startupError = new Error(`Chrome exited before connecting: ${signal ?? code}`);
+    });
     let page = null;
     for (let i = 0; i < 150 && !page; i += 1) {
+      if (startupError) throw startupError;
       try {
-        const list = await fetch(`http://127.0.0.1:${port}/json/list`).then((response) => response.json());
+        const list = await fetch(`http://127.0.0.1:${port}/json/list`, {
+          signal: AbortSignal.timeout(1000),
+        }).then((response) => response.json());
         page = list.find((item) => item.type === "page" && item.webSocketDebuggerUrl);
       } catch {
         page = null;
       }
       if (!page) await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    if (!page) {
-      child.kill("SIGKILL");
-      lastError = new Error("Chrome 调试端口没有起来");
-      continue;
-    }
-    return attachChrome(url, child, page);
+    if (!page) throw new Error("Chrome 调试端口没有起来");
+    return await attachChrome(url, child, page);
+  } catch (error) {
+    chromeStartupFailed = true;
+    if (child?.pid && child.exitCode === null && child.signalCode === null) child.kill();
+    throw error;
   }
-  throw lastError ?? new Error("Chrome 调试端口没有起来");
 }
 
 async function attachChrome(url, child, page) {

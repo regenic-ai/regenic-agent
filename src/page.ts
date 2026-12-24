@@ -1,5 +1,6 @@
 import { validateAnswers } from "./questions";
 import { AGENT_PAGE_CSS } from "./page-style";
+import { renderScheduleCard } from "./schedule-card";
 
 /** Keep checked and typed answers when a poll redraws the chat. Identical markup is left alone. */
 export function retainCardChoices(
@@ -139,6 +140,7 @@ ${AGENT_PAGE_CSS}  </style>
     <div class="composer-bottom">
       <div class="composer-tools">
         <select id="executor" aria-label="选择执行器" hidden></select>
+        <button id="schedule-scope" class="quiet" type="button" hidden></button>
         <span class="composer-hint">Enter 发送 · Shift + Enter 换行</span>
         <span id="send-wait" class="note" role="status">正在连接…</span>
       </div>
@@ -148,6 +150,7 @@ ${AGENT_PAGE_CSS}  </style>
   <script>
     const retainCardChoices = ${retainCardChoices.toString()};
     const validateAnswers = ${validateAnswers.toString()};
+    const renderScheduleCard = ${renderScheduleCard.toString()};
     const chat = document.querySelector("#chat");
     const memory = document.querySelector("#memory");
     const executor = document.querySelector("#executor");
@@ -195,6 +198,15 @@ ${AGENT_PAGE_CSS}  </style>
     let known = [];
     let outgoing = [];
     let ready = false;
+    let scheduleDraftRef = "";
+    const scheduleScope = document.querySelector("#schedule-scope");
+    const clearScheduleScope = () => {
+      scheduleDraftRef = "";
+      scheduleScope.hidden = true;
+      scheduleScope.textContent = "";
+      draft.placeholder = "交代一件事…";
+    };
+    scheduleScope.onclick = clearScheduleScope;
     document.querySelector("#composer").onsubmit = (event) => {
       event.preventDefault();
       const text = draft.value.trim();
@@ -202,11 +214,13 @@ ${AGENT_PAGE_CSS}  </style>
       outgoing.push({
         clientId: crypto.randomUUID(),
         text,
+        ...(scheduleDraftRef ? { scheduleRef: scheduleDraftRef } : {}),
         failed: false,
         inflight: false,
         acked: false,
         saved: false,
       });
+      clearScheduleScope();
       draft.value = "";
       fitDraft();
       renderOutgoing();
@@ -218,7 +232,11 @@ ${AGENT_PAGE_CSS}  </style>
     }
     function queueBody() {
       return JSON.stringify({
-        messages: pendingMessages().map((item) => ({ text: item.text, client_id: item.clientId })),
+        messages: pendingMessages().map((item) => ({
+          text: item.text,
+          client_id: item.clientId,
+          ...(item.scheduleRef ? { schedule_ref: item.scheduleRef } : {}),
+        })),
       });
     }
     function deliverableMessages() {
@@ -242,6 +260,7 @@ ${AGENT_PAGE_CSS}  </style>
           await bridge.rememberOutgoing(unsaved.map((item) => ({
             client_id: item.clientId,
             text: item.text,
+            ...(item.scheduleRef ? { schedule_ref: item.scheduleRef } : {}),
           })));
           for (const item of unsaved) item.saved = true;
           renderOutgoing();
@@ -257,7 +276,11 @@ ${AGENT_PAGE_CSS}  </style>
           keepalive: true,
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
-            messages: batch.map((item) => ({ text: item.text, client_id: item.clientId })),
+            messages: batch.map((item) => ({
+              text: item.text,
+              client_id: item.clientId,
+              ...(item.scheduleRef ? { schedule_ref: item.scheduleRef } : {}),
+            })),
           }),
         });
         if (!response.ok) throw new Error("send failed");
@@ -285,6 +308,7 @@ ${AGENT_PAGE_CSS}  </style>
         const saving = bridge.rememberOutgoing(unsaved.map((item) => ({
           client_id: item.clientId,
           text: item.text,
+          ...(item.scheduleRef ? { schedule_ref: item.scheduleRef } : {}),
         })));
         if (saving && typeof saving.catch === "function") saving.catch(() => {});
       }
@@ -352,13 +376,25 @@ ${AGENT_PAGE_CSS}  </style>
         return;
       }
       const card = button.closest("[data-card]");
-      if (button.dataset.act === "suggest") {
+      if (button.dataset.act === "schedule-compose") {
+        const scheduleRef = (button.dataset.scheduleRef || "").trim();
+        if (!scheduleRef) return;
+        const title = (button.dataset.scheduleTitle || "定时任务").trim();
+        scheduleDraftRef = scheduleRef;
+        scheduleScope.textContent = "关于「" + title + "」 ×";
+        scheduleScope.hidden = false;
+        draft.placeholder = "继续追问或修改这个定时任务…";
+        draft.focus();
+        return;
+      }
+      if (button.dataset.act === "suggest" || button.dataset.act === "schedule-act") {
         const text = (button.dataset.text || "").trim();
         if (!text || !ready) return;
         button.disabled = true;
         outgoing.push({
           clientId: crypto.randomUUID(),
           text,
+          scheduleRef: (button.dataset.scheduleRef || "").trim() || undefined,
           failed: false,
           inflight: false,
           acked: false,
@@ -366,7 +402,7 @@ ${AGENT_PAGE_CSS}  </style>
         });
         renderOutgoing();
         void deliverQueue();
-        if (card) {
+        if (card && button.dataset.act === "suggest") {
           await fetch("/api/cards/" + card.dataset.card + "/dismiss", { method: "POST" });
         }
         await refresh();
@@ -661,6 +697,9 @@ ${AGENT_PAGE_CSS}  </style>
       return parts.join(" · ");
     }
     function renderCard(card) {
+      if (card.type === "schedule") {
+        return renderScheduleCard(card, escapeText, escapeAttr);
+      }
       if (card.type === "starter") {
         if (card.status !== "open") return "";
         const suggestions = card.payload && card.payload.suggestions ? card.payload.suggestions : [];
@@ -701,6 +740,7 @@ ${AGENT_PAGE_CSS}  </style>
         ? '<div class="note">' + escapeText(card.payload.notice) + "</div>"
         : "";
       if (card.status !== "open" && card.status !== "failed") {
+        if (card.type === "schedule") return renderCard(card);
         const openThread = card.type === "send" && card.status === "checking" && card.payload && card.payload.review
           ? ' <button class="quiet" data-act="thread" type="button">查看原会话</button>'
           : "";
@@ -730,10 +770,11 @@ ${AGENT_PAGE_CSS}  </style>
         const options = item.options || [];
         const multi = item.multi === true;
         const custom = item.custom === true || options.length === 0;
+        const labels = item.option_labels || {};
         const choices = options.map((option) =>
           '<label><input type="' + (multi ? "checkbox" : "radio") + '" name="'
           + escapeAttr(card.id + ":" + item.id) + '" value="' + escapeAttr(option) + '"> '
-          + escapeText(option) + "</label>"
+          + escapeText(labels[option] || option) + "</label>"
         ).join(" ");
         const field = custom
           ? '<input data-custom type="text" value="" placeholder="' + (options.length ? "其他" : "填写回答") + '">'

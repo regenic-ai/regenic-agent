@@ -1,6 +1,6 @@
 # Regenic Agent architecture
 
-[Overview](../README.md) · [简体中文](ARCHITECTURE.zh-CN.md)
+[Overview](../README.md) · [简体中文](ARCHITECTURE.zh-CN.md) · [Schedule tools proposal](SCHEDULE_TOOLS.md)
 
 A run can finish before its answer arrives. The app tracks execution, the messages it has read, and what the user can see separately. If an executor finishes with an empty summary, the app can show a pending result and later display the answer without starting the task again.
 
