@@ -483,6 +483,19 @@ export function createHttpKernel(options: {
       );
       return Array.isArray(body) ? body as ScheduleToolReceipt[] : [];
     },
+    getScheduleOperation: async (operationId) => {
+      try {
+        return asRecord(await call(
+          request,
+          origin,
+          options.personalKey,
+          "GET",
+          `/v1/me/schedule-operations/${encodeURIComponent(operationId)}`,
+        )) as unknown as ScheduleToolReceipt;
+      } catch {
+        return null;
+      }
+    },
     resolveScheduleProposal: async (proposalId, input) => {
       return asRecord(await call(
         request,

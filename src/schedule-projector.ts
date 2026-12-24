@@ -2,6 +2,17 @@ import type { ScheduleToolReceipt } from "./kernel-port";
 
 const WEEKDAYS = ["", "一", "二", "三", "四", "五", "六", "日"];
 
+export function scheduleDisplayDestination(
+  destination: string | undefined,
+  reportTo: { session_id?: string } | null | undefined,
+  hasLocalBubble: (sessionId: string) => boolean,
+): string | undefined {
+  if (destination === "original_conversation" && reportTo?.session_id && hasLocalBubble(reportTo.session_id)) {
+    return "current_conversation";
+  }
+  return destination;
+}
+
 export function scheduleDestinationLabel(destination?: string | null): string {
   if (destination === "current_conversation") return "当前对话";
   if (destination === "original_conversation") return "原对话";
@@ -51,8 +62,12 @@ export function scheduleReceiptBody(receipt: ScheduleToolReceipt): string {
   const recurrence = scheduleRecurrenceLabel(receipt);
   const destination = scheduleDestinationLabel(receipt.destination);
   const when = receipt.next_run_at ? `，下次 ${scheduleNextRunLabel(receipt.next_run_at, receipt.timezone)}` : "";
-  const status = receipt.enabled === false ? "已暂停" : "已保存";
   const dest = destination ? `。报告发送至${destination}` : "";
+  if (receipt.kept) {
+    const state = receipt.enabled === false ? "已暂停" : receipt.enabled === true ? "已启用" : "";
+    return `已保留现有任务${title}，未重复创建。${recurrence ? `${recurrence}` : ""}${state ? `，状态：${state}` : ""}${when}${dest}。`;
+  }
+  const status = receipt.enabled === false ? "已暂停" : "已保存";
   return `${status}定时任务${title}${recurrence ? `，${recurrence}` : ""}${when}${dest}。`;
 }
 
@@ -72,5 +87,6 @@ export function scheduleCardPayload(receipt: ScheduleToolReceipt): Record<string
     schedule: receipt.schedule ?? null,
     report_to: receipt.report_to ?? null,
     tool: receipt.tool ?? null,
+    kept: receipt.kept === true,
   };
 }

@@ -12,13 +12,13 @@
 2. **Bind context.** The application supplies the origin reference, time zone preference and selected task reference to Core. The model interprets language. Core verifies scope, resolves trusted IDs and injects tool availability on new turns, continued threads and steers. Do not copy tokens or private metadata into model text. Preserve the origin across executor switches.
 3. **Consume typed outcomes.** Add a schedule projection module alongside `message-projector.ts`. Extend `kernel-port.ts` and `kernel.ts` with receipt lookup and proposal resolution using the shared schema. Persist operation, proposal/version, task reference, origin, normalized schedule, enabled state and destination. Keep `agent.ts` responsible for coordination. `command-commit.ts` and `receipt-reconciler.ts` persist and reconcile the same operation across restart. No second write from a tool event.
 4. **Render one card.** In `page.ts` key the card by operation ID. Deduplicate replayed receipts. Bind answers to the proposal ID and version. Preserve scroll, drafts and expanded activity. Keep the visible report in the message projector and tool activity in the progress view. Model prose alone cannot promote a card to success.
-5. **Recover reports.** Reuse `delivery-sync.ts` and `delivery-state.ts`. Resolve legacy destination IDs as before. Persist by delivery key before advancing the page cursor. Defer unknown destinations. A report is separate from setup and a trial. Quiet results stay in history. Cancellation suppresses late reminders. Follow-ups carry the selected task reference into the next tool-enabled conversation.
+5. **Recover reports.** Reuse `delivery-sync.ts` and `delivery-state.ts`. Resolve legacy destination IDs as before. Persist by delivery key before advancing the page cursor. Defer unknown destinations. A report is separate from setup and a trial. When a report arrives, show the task card with follow-up, edit, pause and history. Quiet results stay in history. Cancellation suppresses late reminders. Follow-ups carry the selected task reference into the next tool-enabled conversation. An open confirmation stays a question until the user chooses; listing operations must not turn it into a saved card.
 
 | Receipt | UI and next action |
 | --- | --- |
 | `needs_input` / `needs_confirmation` | Ask only for missing fields or show the proposed change and applicable choices. Cancel closes the proposal without creating a task. |
 | `checking` | Show “Checking schedule”, query by operation ID and keep the composer available. |
-| `committed` | Show title, full recurrence, enabled state, next occurrence and destination as 当前对话 / 原对话 / 其他对话 / 尚未绑定. Offer 立即试跑, 修改, 暂停 or 恢复, and 执行历史. Those buttons send a natural-language request that names the task reference. |
+| `committed` | Show title, full recurrence, enabled state, next occurrence and destination as 当前对话 / 原对话 / 其他对话 / 尚未绑定. A kept existing task uses the same snapshot and says it was not created again. Offer 立即试跑, 修改, 暂停 or 恢复, and 执行历史. Those buttons send a natural-language request that names the task reference. |
 | `conflict` | Expire the original card, refresh the diff and request a new decision. Disable retry of the stale proposal. |
 | `rejected` / `unsupported` | State what did not happen. Offer a correction or the Automations page. Never silently switch to a DSH timer. |
 
@@ -37,6 +37,6 @@
 2. **上下文。** 提交来源引用、时区偏好和选中的任务引用。Core 校验绑定并在新对话、续接和追加时刷新能力。切换执行器不改变原任务去向。不向模型传入令牌。
 3. **投影。** 由 `schedule-projector.ts` 把回执投影成任务卡。通过 `kernel-port.ts` 和 `kernel.ts` 查询操作、提交确认。保存操作、方案版本、任务、来源与目标。`command-commit.ts` 和 `receipt-reconciler.ts` 负责重启对账。`agent.ts` 只协调，不再次创建。
 4. **交互。** `schedule-card.ts` 展示标题、周期、下次执行、投递位置和试跑、修改、暂停、历史入口。`page.ts` 按操作 ID 更新同一张卡。缺信息先问，待确认展示差异，核对中允许继续聊天，提交成功展示实际配置。冲突使旧卡失效并刷新选择。拒绝或能力缺失提供修正或自动化入口。只有模型口头承诺时标为未确认。保留滚动位置、草稿和展开状态。
-5. **补收。** 继续使用 `delivery-sync.ts` 和 `delivery-state.ts`。投递先落库再推进游标，未知归属暂存。创建、试跑、正式报告分开。无变化不打扰，取消后不补发提醒。后续操作携带选定任务引用，改投不改变暂停状态。
+5. **补收。** 继续使用 `delivery-sync.ts` 和 `delivery-state.ts`。投递先落库再推进游标，未知归属暂存。创建、试跑、正式报告分开。报告到达后给出追问、修改、暂停和历史入口。无变化不打扰，取消后不补发提醒。后续操作携带选定任务引用，改投不改变暂停状态。待确认回执在用户选择前保持问题卡，查询操作不能把它显示成已保存。
 
 **验收与迁移。** E01–E03 覆盖多种语言、咨询、多卡、防重复和丢回执。E04–E06 用 Core HTTP、指定连接器和助手验证离线、切换会话、重启两次和结果分类。E07–E09 验证改期、暂停、改投、旧版本降级和桌面草稿。真实到点触发单独留证。待 Core 和 DSH 支持后灰度开放；回滚只关闭新写入，保留旧命令对账和历史读取。旧确认消化完毕后再移除专用路由。

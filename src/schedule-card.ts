@@ -30,7 +30,9 @@ export function renderScheduleCard(
       + '<button class="quiet" data-act="schedule-act" data-text="' + escapeAttr(pauseText) + '" type="button">' + pauseLabel + "</button>"
       + '<button class="quiet" data-act="schedule-act" data-text="' + escapeAttr("查看定时任务" + named + "的执行历史") + '" type="button">执行历史</button>'
       + "</div>"
-    : "";
+    : payload.unconfirmed
+      ? '<div class="card-actions"><button data-act="schedule-act" data-text="' + escapeAttr("查询现有定时任务") + '" type="button">查询现有任务</button></div>'
+      : "";
   return "<div><strong>" + escapeText(title) + "</strong></div>"
     + (lines.length ? "<div>" + escapeText(lines.join(" · ")) + "</div>" : "")
     + actions;
