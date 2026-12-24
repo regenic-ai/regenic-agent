@@ -1,6 +1,7 @@
 /**
  * Browser-side view of one source session that holds unbound entries.
- * Keep this function self-contained so the page can inline it.
+ * Entries are grouped into runs: an optional fired reminder, the steps, and
+ * the replies. Keep this function self-contained so the page can inline it.
  */
 export function renderSourceSession(
   bubbles: Array<{
@@ -8,7 +9,6 @@ export function renderSourceSession(
     kind: string;
     body: string;
     note?: string | null;
-    created_at?: string;
     projection?: {
       speaker?: string;
       occurred_at?: string;
@@ -21,21 +21,33 @@ export function renderSourceSession(
   threadId: string,
   escapeText: (value: unknown) => string,
   escapeAttr: (value: unknown) => string,
+  now?: number,
 ): string {
-  const LONG_CHARS = 480;
-  const LONG_LINES = 8;
+  type Entry = (typeof bubbles)[number];
+  type Run = { trigger: Entry | null; steps: Entry[]; replies: Entry[]; notes: Entry[]; others: Entry[]; start: number | null; end: number | null };
+  const RUNNING_WINDOW = 20 * 60000;
+  const TRIGGER_JOIN = 5 * 60000;
+  const REPLY_GAP = 30 * 60000;
+  const IDLE_GAP = 3 * 60 * 60000;
   const protocol = /(^|\n)(?:SAY|NOTE|QUIET|ASK|SEND|TASK|REMEMBER)(?:\n| )/;
-  const when = (bubble: (typeof bubbles)[number]) => {
-    const at = bubble.projection && bubble.projection.occurred_at;
-    const time = Date.parse(String(at || ""));
+  const noise = /(?:step\/(?:start|end)|delivery-accepted|job\/(?:registered|settled)|retry-started|assistant\/attempt)$/;
+  const clock = typeof now === "number" ? now : Date.now();
+  const when = (entry: Entry) => {
+    const time = Date.parse(String((entry.projection && entry.projection.occurred_at) || ""));
     return Number.isFinite(time) ? time : null;
   };
-  const stamp = (value: string | number | null | undefined) => {
-    const time = typeof value === "number" ? value : Date.parse(String(value || ""));
-    if (!Number.isFinite(time)) return "";
+  const stamp = (time: number | null) => {
+    if (time === null) return "";
     const date = new Date(time);
     const pad = (n: number) => (n < 10 ? "0" : "") + n;
     return (date.getMonth() + 1) + "月" + date.getDate() + "日 " + pad(date.getHours()) + ":" + pad(date.getMinutes());
+  };
+  const span = (start: number | null, end: number | null) => {
+    if (start === null || end === null) return "";
+    const minutes = Math.round((end - start) / 60000);
+    if (minutes < 1) return "用时不到 1 分钟";
+    if (minutes < 60) return "用时 " + minutes + " 分钟";
+    return "用时 " + Math.floor(minutes / 60) + " 小时" + (minutes % 60 ? " " + (minutes % 60) + " 分" : "");
   };
   const rich = (value: string) => {
     const link = (url: string, label: string) =>
@@ -54,82 +66,170 @@ export function renderSourceSession(
       return /^【[^】]+】\s*$/.test(line.trim()) ? '<strong class="source-title">' + html + "</strong>" : html;
     }).join("\n");
   };
-  const long = (text: string) => text.length > LONG_CHARS || text.split("\n").length > LONG_LINES;
-  const clamped = (id: string, html: string, open: boolean) => open
-    ? '<div class="source-text">' + html + "</div>"
-    : '<div class="source-text is-clamped">' + html + "</div>"
-      + '<details class="source-more" data-progress="' + escapeAttr("more:" + id) + '"><summary><span class="when-closed">展开全文</span><span class="when-open">收起</span></summary></details>';
+  const plain = (value: string) => value.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, "$1").replace(/\*\*([^*\n]+)\*\*/g, "$1");
+  const replyText = (entry: Entry) => (entry.projection && entry.projection.reply) || entry.body;
+  const heading = (text: string) => {
+    const first = text.split("\n").map((line) => line.trim()).find((line) => line.length > 0) || "";
+    const match = /^【([^】]+)】$/.exec(first);
+    return match ? match[1]! : "";
+  };
+  const preview = (text: string) => {
+    const lines = text.split("\n").map((line) => line.trim()).filter((line) => line.length > 0);
+    if (lines.length && /^【[^】]+】$/.test(lines[0]!)) lines.shift();
+    return plain(lines.slice(0, 2).join(" "));
+  };
   const rawRecord = (id: string, raw: string, label: string) =>
     '<details class="raw-record" data-progress="' + escapeAttr(id) + '"><summary>' + label + "</summary><pre>"
     + escapeText(raw) + "</pre></details>";
 
   const ordered = bubbles
-    .map((bubble, index) => ({ bubble, index, at: when(bubble) }))
+    .map((entry, index) => ({ entry, index, at: when(entry) }))
     .sort((a, b) => (a.at !== null && b.at !== null && a.at !== b.at ? a.at - b.at : a.index - b.index))
-    .map((item) => item.bubble);
-  const replies = ordered.filter((bubble) => bubble.kind !== "activity" && bubble.projection && bubble.projection.speaker === "assistant");
-  const latestReply = replies.length ? replies[replies.length - 1]!.id : "";
+    .map((item) => item.entry);
 
-  const entries: string[] = [];
-  let steps: typeof ordered = [];
-  const flushSteps = () => {
-    if (!steps.length) return;
-    const tools = steps.filter((item) => /tool\/call/.test(item.body)).length;
-    const summary = "过程 · " + (tools ? tools + " 次工具调用" : steps.length + " 条记录");
-    const key = steps.map((item) => item.id).join(" ");
-    const facts = steps.map((item) => {
-      const text = item.body.indexOf("来源会话 · ") === 0 ? item.body.slice("来源会话 · ".length) : item.body;
-      return item.note
-        ? '<div class="activity-fact"><details data-progress="' + escapeAttr(item.id) + '"><summary>' + escapeText(text) + "</summary><pre>" + escapeText(item.note) + "</pre></details></div>"
-        : '<div class="activity-fact">' + escapeText(text) + "</div>";
-    }).join("");
-    entries.push('<details class="activity-progress source-steps" data-progress="' + escapeAttr(key) + '"><summary>' + escapeText(summary) + "</summary>" + facts + "</details>");
-    steps = [];
+  const runs: Run[] = [];
+  const fresh = (): Run => ({ trigger: null, steps: [], replies: [], notes: [], others: [], start: null, end: null });
+  let run = fresh();
+  const touch = (entry: Entry) => {
+    const time = when(entry);
+    if (time === null) return;
+    if (run.start === null || time < run.start) run.start = time;
+    if (run.end === null || time > run.end) run.end = time;
   };
-
-  for (const bubble of ordered) {
-    if (bubble.kind === "activity") {
-      steps.push(bubble);
+  const begin = () => {
+    if (run.trigger || run.steps.length || run.replies.length || run.notes.length || run.others.length) runs.push(run);
+    run = fresh();
+  };
+  const idle = (entry: Entry) => {
+    const time = when(entry);
+    return run.end !== null && time !== null && time - run.end > IDLE_GAP;
+  };
+  for (const entry of ordered) {
+    const projection = entry.projection || {};
+    if (idle(entry)) begin();
+    if (entry.kind === "activity") {
+      if (run.replies.length && /user\/message/.test(entry.body)) begin();
+      run.steps.push(entry);
+      touch(entry);
       continue;
     }
-    if (!bubble.body) continue;
-    flushSteps();
-    const projection = bubble.projection || {};
-    const time = stamp(when(bubble));
-    const timeTag = time ? '<time class="source-time">' + escapeText(time) + "</time>" : "";
-    const scheduled = projection.scheduled;
-    if (scheduled) {
-      const title = String(scheduled.title || "定时任务");
-      const extra = scheduled.count && scheduled.count > 1 ? " 等 " + scheduled.count + " 项" : "";
-      const fired = stamp(scheduled.at) || time;
-      entries.push('<details class="source-entry is-trigger" data-progress="' + escapeAttr(bubble.id) + '">'
-        + '<summary class="trigger-line" title="查看提示词"><span class="trigger-icon" aria-hidden="true"></span>'
-        + '<span class="trigger-text">定时任务触发 · ' + escapeText(title + extra) + "</span>"
-        + (fired ? '<time class="source-time">' + escapeText(fired) + "</time>" : "")
-        + "</summary><pre>" + escapeText(bubble.body) + "</pre></details>");
+    if (!entry.body) continue;
+    if (projection.scheduled) {
+      const time = when(entry);
+      const joins = !run.trigger && !run.replies.length && run.start !== null && time !== null && time - run.start <= TRIGGER_JOIN;
+      if (!joins) begin();
+      run.trigger = entry;
+      touch(entry);
       continue;
     }
     if (projection.speaker === "assistant") {
-      const text = projection.reply || bubble.body;
-      const raw = projection.reply && projection.reply_record ? bubble.body : "";
-      const open = bubble.id === latestReply || !long(text);
-      entries.push('<article class="source-entry is-reply">' + timeTag + clamped(bubble.id, rich(text), open)
-        + (raw ? rawRecord(bubble.id, raw, "原始记录") : "") + "</article>");
-      continue;
+      const time = when(entry);
+      if (run.replies.length && run.end !== null && time !== null && time - run.end > REPLY_GAP) begin();
+      if (projection.reply || !protocol.test(entry.body)) run.replies.push(entry);
+      else run.notes.push(entry);
+    } else {
+      run.others.push(entry);
     }
-    const raw = projection.fold_note || protocol.test(String(bubble.note || "")) ? String(bubble.note || "") : "";
-    entries.push('<div class="source-entry is-other">' + timeTag + clamped(bubble.id, rich(bubble.body), !long(bubble.body))
-      + (raw ? rawRecord(bubble.id, raw, "原始记录") : "") + "</div>");
+    touch(entry);
   }
-  flushSteps();
+  begin();
 
-  const count = ordered.filter((bubble) => bubble.kind !== "activity" && bubble.body).length;
-  const open = threadId
+  for (const item of runs) {
+    const shaped = item.replies.filter((entry) => entry.projection && entry.projection.reply);
+    if (!shaped.length) continue;
+    item.notes.push(...item.replies.filter((entry) => !(entry.projection && entry.projection.reply)));
+    item.replies = shaped;
+  }
+
+  let lastReplied = -1;
+  runs.forEach((item, index) => { if (item.replies.length) lastReplied = index; });
+  const failed = runs.filter((item, index) => item.trigger && !item.replies.length && index !== runs.length - 1).length;
+
+  const html = runs.map((item, index) => {
+    const latest = index === runs.length - 1;
+    const running = latest && !item.replies.length && item.end !== null && clock - item.end < RUNNING_WINDOW;
+    const state = item.replies.length ? "done" : running ? "running" : item.trigger ? "missing" : "quiet";
+    const tools = item.steps.filter((entry) => /tool\/call/.test(entry.body)).length;
+    const retries = item.steps.filter((entry) => /llm\/retry$/.test(entry.body)).length;
+    const lastReply = item.replies.length ? replyText(item.replies[item.replies.length - 1]!) : "";
+    const scheduled = item.trigger && item.trigger.projection ? item.trigger.projection.scheduled : null;
+    const lead = lastReply || (item.others.length ? item.others[item.others.length - 1]!.body : "");
+    const named = heading(lead)
+      || (scheduled && scheduled.title ? String(scheduled.title) + (scheduled.count && scheduled.count > 1 ? " 等 " + scheduled.count + " 项" : "") : "");
+    const firstLine = plain(lead.split("\n").map((line) => line.trim()).find((line) => line.length > 0) || "");
+    const title = named || firstLine || "执行器的一轮";
+    const status = state === "running" ? "正在执行" : state === "missing" ? "没有产出报告" : "";
+    const finished = item.replies.length ? when(item.replies[item.replies.length - 1]!) : item.end;
+    const meta = [
+      status,
+      state === "missing" && retries ? "模型重试 " + retries + " 次" : "",
+      tools ? tools + " 次工具调用" : "",
+      state === "running" ? "" : span(item.start, finished),
+    ].filter(Boolean).join(" · ");
+    const time = stamp(item.trigger ? when(item.trigger) : item.start);
+    const rest = named ? preview(lead) : plain(lead.split("\n").map((line) => line.trim()).filter((line) => line.length > 0).slice(1, 3).join(" "));
+    const glance = rest;
+    const open = latest || index === lastReplied;
+    const key = "run:" + ((item.trigger || item.replies[0] || item.others[0] || item.notes[0] || item.steps[0]) as Entry).id;
+
+    const replies = item.replies.map((entry) => {
+      const raw = entry.projection && entry.projection.reply && entry.projection.reply_record ? entry.body : "";
+      const text = replyText(entry);
+      const lifted = !!heading(text) && heading(text) === title;
+      const shown = lifted ? text.replace(/^\s*【[^】]+】[ \t]*\n?/, "") : text;
+      return '<article class="source-reply"' + (lifted ? ' data-heading="' + escapeAttr("【" + title + "】") + '"' : "") + '><div class="source-text">' + rich(shown) + "</div>"
+        + '<div class="reply-actions"><button class="quiet" data-act="copy-source" type="button">复制</button></div>'
+        + (raw ? rawRecord(entry.id, raw, "原始记录") : "") + "</article>";
+    }).join("");
+    const others = item.others.map((entry) => {
+      const raw = entry.projection && entry.projection.fold_note || protocol.test(String(entry.note || "")) ? String(entry.note || "") : "";
+      return '<div class="source-quote"><div class="source-text">' + rich(entry.body) + "</div>"
+        + (raw ? rawRecord(entry.id, raw, "原始记录") : "") + "</div>";
+    }).join("");
+    const lines = [
+      ...item.notes.map((entry) => '<div class="activity-fact">说明 · ' + escapeText(plain(entry.body)) + "</div>"),
+      ...item.steps.filter((entry) => !noise.test(entry.body)).map((entry) => {
+        const text = entry.body.indexOf("来源会话 · ") === 0 ? entry.body.slice("来源会话 · ".length) : entry.body;
+        return entry.note
+          ? '<div class="activity-fact"><details data-progress="' + escapeAttr(entry.id) + '"><summary>' + escapeText(text) + "</summary><pre>" + escapeText(entry.note) + "</pre></details></div>"
+          : '<div class="activity-fact">' + escapeText(text) + "</div>";
+      }),
+    ];
+    const hidden = item.steps.filter((entry) => noise.test(entry.body)).length;
+    const process = lines.length || hidden
+      ? '<details class="activity-progress source-steps" data-progress="' + escapeAttr("steps:" + key) + '"><summary>过程'
+        + (tools ? " · " + tools + " 次工具调用" : "") + "</summary>" + lines.join("")
+        + (hidden ? '<div class="activity-fact is-hidden-count">另有 ' + hidden + " 条底层记录，可在原会话查看</div>" : "") + "</details>"
+      : "";
+    const prompt = item.trigger ? rawRecord("prompt:" + item.trigger.id, item.trigger.body, "查看定时提示词") : "";
+    const empty = !item.replies.length && !item.others.length
+      ? '<div class="run-empty">' + (state === "running" ? "执行器还在处理，结果会出现在这里。" : state === "missing" ? "这次执行结束了，但没有留下报告。" : "这一轮没有可显示的回复。")
+        + (state === "missing" && threadId ? ' <button class="quiet" data-act="thread" data-thread="' + escapeAttr(threadId) + '" type="button">打开原会话查看</button>' : "") + "</div>"
+      : "";
+    return '<details class="source-run is-' + state + '" data-progress="' + escapeAttr(key) + '"' + (open ? " open" : "") + ">"
+      + '<summary class="run-head"><span class="run-dot" aria-hidden="true"></span><span class="run-main">'
+      + '<span class="run-line">' + (item.trigger ? '<span class="trigger-icon" aria-label="定时任务"></span>' : "")
+      + '<span class="run-title">' + escapeText(title) + "</span>"
+      + (time ? '<time class="source-time">' + escapeText(time) + "</time>" : "") + "</span>"
+      + (meta ? '<span class="run-meta">' + escapeText(meta) + "</span>" : "")
+      + (glance ? '<span class="run-preview">' + escapeText(glance) + "</span>" : "")
+      + "</span></summary>"
+      + '<div class="run-body">' + replies + others + empty + process + prompt + "</div></details>";
+  }).join("");
+
+  const count = runs.length;
+  const latestAt = runs.length ? runs[runs.length - 1]!.start : null;
+  const hint = [
+    count ? count + " 次执行" : "",
+    failed ? failed + " 次没有产出报告" : "",
+    latestAt !== null ? "最近 " + stamp(latestAt) : "",
+  ].filter(Boolean).join(" · ");
+  const openThread = threadId
     ? '<button class="quiet source-open" data-act="thread" data-thread="' + escapeAttr(threadId) + '" type="button">打开原会话</button>'
     : "";
   return '<section class="source-trail source-section" data-association="unbound">'
     + '<div class="source-head"><div><div class="source-label">来源会话 · 未归属到某一轮</div>'
-    + '<div class="source-hint">' + (count ? count + " 条消息，" : "") + "由执行器在自己的会话里产生，不会在这里执行。</div></div>"
-    + open + "</div>"
-    + '<div class="source-timeline">' + entries.join("") + "</div></section>";
+    + '<div class="source-hint">' + escapeText(hint ? hint + "。" : "") + "执行器在自己的会话里完成，这里只展示，不会在这里执行。</div></div>"
+    + openThread + "</div>"
+    + '<div class="source-timeline">' + html + "</div></section>";
 }

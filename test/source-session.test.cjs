@@ -58,37 +58,73 @@ describe("source session", () => {
     assert.equal(bound.occurred_at, undefined);
   });
 
-  it("orders entries by source time and folds steps between them", () => {
+  const at = (minutes) => new Date(Date.parse("2026-12-24T01:00:00.000Z") + minutes * 60000).toISOString();
+  const trigger = (id, minutes) => ({
+    id, kind: "source", body: reminder([{ reminder_prompt: "每日调研。" }]),
+    projection: { speaker: "other", occurred_at: at(minutes), scheduled: { at: at(minutes), title: "每日调研", count: 1 } },
+  });
+  const step = (id, minutes, label) => ({ id, kind: "activity", body: "来源会话 · " + label, projection: { occurred_at: at(minutes) } });
+  const report = (id, minutes, text) => ({ id, kind: "source", body: "SAY\n" + text, projection: { speaker: "assistant", reply: text, occurred_at: at(minutes) } });
+  const runsOf = (html) => [...html.matchAll(/<details class="source-run is-(\w+)" data-progress="([^"]+)"( open)?>/g)]
+    .map((match) => ({ state: match[1], key: match[2], open: !!match[3] }));
+
+  it("groups a reminder, its steps and its report into one run in source order", () => {
     const html = renderSourceSession([
-      { id: "r2", kind: "source", body: "SAY\n第二份", projection: { speaker: "assistant", reply: "第二份", occurred_at: "2026-12-24T01:05:00.000Z" } },
-      { id: "t1", kind: "source", body: reminder([{ reminder_prompt: "每日调研。" }]), projection: { speaker: "other", occurred_at: "2026-12-24T01:00:00.000Z", scheduled: { at: "2026-12-24T01:00:00.000Z", title: "每日调研", count: 1 } } },
-      { id: "a1", kind: "activity", body: "来源会话 · tool/call · bash", note: "{}", projection: { occurred_at: "2026-12-24T01:01:00.000Z" } },
-      { id: "a2", kind: "activity", body: "来源会话 · step/end", projection: { occurred_at: "2026-12-24T01:02:00.000Z" } },
-    ], "dsh:s", escapeText, escapeAttr);
-    const trigger = html.indexOf("定时任务触发 · 每日调研");
-    const steps = html.indexOf("过程 · 1 次工具调用");
-    const reply = html.indexOf("第二份");
-    assert.ok(trigger > 0 && steps > trigger && reply > steps, html);
-    assert.match(html, /data-act="thread" data-thread="dsh:s"/);
-    assert.match(html, /2 条消息/);
-    assert.doesNotMatch(html, /raw-record/);
+      report("r1", 3, "【每日调研 · 12/24】\n结论：先做预览\n1. 细节"),
+      step("a0", -0.01, "step/start"),
+      trigger("t1", 0),
+      step("a1", 1, "tool/call · bash"),
+      step("a2", 2, "step/end"),
+    ], "dsh:s", escapeText, escapeAttr, Date.parse(at(60)));
+    assert.deepEqual(runsOf(html), [{ state: "done", key: "run:t1", open: true }]);
+    assert.match(html, /<span class="run-title">每日调研 · 12\/24<\/span>/);
+    assert.match(html, /1 次工具调用 · 用时 3 分钟/);
+    assert.match(html, /<span class="run-preview">结论：先做预览 1\. 细节<\/span>/);
+    assert.match(html, /data-heading="【每日调研 · 12\/24】"><div class="source-text">结论/);
+    assert.match(html, /另有 2 条底层记录/);
+    assert.match(html, /data-act="copy-source"/);
+    assert.match(html, /1 次执行/);
+    assert.doesNotMatch(html, /raw-record" data-progress="r1"/);
   });
 
-  it("clamps older long replies, keeps the latest open, and links only http urls", () => {
-    const long = "SAY\n" + Array.from({ length: 12 }, (_, i) => "第" + i + "行").join("\n");
+  it("marks a finished reminder without a report and keeps an active one running", () => {
+    const events = [
+      trigger("t1", 0), step("a1", 1, "llm/retry"), step("a2", 2, "llm/retry"),
+      report("r2", 24 * 60 + 2, "【每日调研 · 12/25】\n结论：补一份"),
+      trigger("t3", 48 * 60), step("a3", 48 * 60 + 1, "tool/call · web_fetch"),
+    ];
+    const later = renderSourceSession(events, "dsh:s", escapeText, escapeAttr, Date.parse(at(48 * 60 + 5)));
+    assert.deepEqual(runsOf(later).map((run) => run.state), ["missing", "done", "running"]);
+    assert.deepEqual(runsOf(later).map((run) => run.open), [false, true, true]);
+    assert.match(later, /没有产出报告 · 模型重试 2 次 · 用时 2 分钟/);
+    assert.match(later, /打开原会话查看/);
+    assert.match(later, /正在执行 · 1 次工具调用/);
+    assert.match(later, /3 次执行 · 1 次没有产出报告/);
+    const stale = renderSourceSession(events, "dsh:s", escapeText, escapeAttr, Date.parse(at(52 * 60)));
+    assert.deepEqual(runsOf(stale).map((run) => run.state), ["missing", "done", "missing"]);
+  });
+
+  it("folds interim narration into the steps of a run that has a report", () => {
     const html = renderSourceSession([
-      { id: "old", kind: "source", body: long, projection: { speaker: "assistant", reply: long.slice(4) } },
+      trigger("t1", 0),
+      { id: "n1", kind: "source", body: "Next I'll search the docs.", projection: { speaker: "assistant", occurred_at: at(1) } },
+      report("r1", 2, "【每日调研】\n结论"),
+    ], "", escapeText, escapeAttr, Date.parse(at(10)));
+    assert.equal(runsOf(html).length, 1);
+    assert.match(html, /<div class="activity-fact">说明 · Next I'll search the docs\.<\/div>/);
+    assert.doesNotMatch(html, /source-reply"><div class="source-text">Next/);
+    assert.doesNotMatch(html, /打开原会话/);
+  });
+
+  it("links only http urls and escapes the rest", () => {
+    const html = renderSourceSession([
       { id: "new", kind: "source", body: "SAY\nx", projection: {
         speaker: "assistant",
-        reply: "【每日调研】\n见 [来源](https://example.com/a?b=1&c=\"2\") 与 [坏](javascript:alert(1)) <b>",
+        reply: "见 [来源](https://example.com/a?b=1&c=\"2\") 与 [坏](javascript:alert(1)) <b>",
       } },
     ], "", escapeText, escapeAttr);
-    assert.match(html, /data-progress="more:old"/);
-    assert.doesNotMatch(html, /data-progress="more:new"/);
-    assert.match(html, /<strong class="source-title">【每日调研】<\/strong>/);
     assert.match(html, /<a href="https:\/\/example\.com\/a\?b=1&amp;c=&quot;2&quot;" target="_blank" rel="noopener noreferrer">来源<\/a>/);
     assert.doesNotMatch(html, /href="javascript/);
     assert.match(html, /&lt;b&gt;/);
-    assert.doesNotMatch(html, /打开原会话/);
   });
 });
