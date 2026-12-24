@@ -43,6 +43,7 @@ export interface BubbleRecord {
   kind: "text" | "card" | "handover" | "memory" | "activity" | "source";
   body: string;
   client_id: string | null;
+  schedule_ref?: string | null;
   task_id: string | null;
   turn_state: "pending" | "running" | "reconciling" | "held" | "done" | "cancelled";
   note: string | null;
@@ -159,6 +160,7 @@ export class AgentStore {
         kind TEXT NOT NULL,
         body TEXT NOT NULL,
         client_id TEXT,
+        schedule_ref TEXT,
         task_id TEXT,
         turn_state TEXT NOT NULL,
         note TEXT,
@@ -310,6 +312,7 @@ export class AgentStore {
     this.ensureColumn("tasks", "start_request", "ALTER TABLE tasks ADD COLUMN start_request TEXT");
     this.ensureColumn("tasks", "parent_command_id", "ALTER TABLE tasks ADD COLUMN parent_command_id TEXT");
     this.ensureColumn("bubbles", "start_request", "ALTER TABLE bubbles ADD COLUMN start_request TEXT");
+    this.ensureColumn("bubbles", "schedule_ref", "ALTER TABLE bubbles ADD COLUMN schedule_ref TEXT");
     this.ensureColumn("bubbles", "target_executor_id", "ALTER TABLE bubbles ADD COLUMN target_executor_id TEXT");
     this.ensureColumn("bubbles", "target_chain_id", "ALTER TABLE bubbles ADD COLUMN target_chain_id TEXT");
     this.ensureColumn("bubbles", "seq", "ALTER TABLE bubbles ADD COLUMN seq INTEGER");
@@ -476,11 +479,11 @@ export class AgentStore {
   insertBubble(row: BubbleRecord): void {
     this.db.prepare(`
       INSERT INTO bubbles (
-        id, role, kind, body, client_id, task_id, turn_state, note, client_request_id, steer_run_id,
+        id, role, kind, body, client_id, schedule_ref, task_id, turn_state, note, client_request_id, steer_run_id,
         start_request, target_executor_id, target_chain_id, waiting_reason, seq, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      row.id, row.role, row.kind, row.body, row.client_id, row.task_id,
+      row.id, row.role, row.kind, row.body, row.client_id, row.schedule_ref ?? null, row.task_id,
       row.turn_state, row.note, row.client_request_id, row.steer_run_id, row.start_request,
       row.target_executor_id ?? null, row.target_chain_id ?? null, row.waiting_reason ?? null,
       row.seq, row.created_at,

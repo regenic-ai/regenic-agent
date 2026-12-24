@@ -168,14 +168,24 @@ function stringField(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
-function messageList(body: Record<string, unknown>): Array<{ text: string; clientId: string }> {
+function messageList(body: Record<string, unknown>): Array<{ text: string; clientId: string; scheduleRef?: string }> {
   if (Array.isArray(body.messages)) {
     return body.messages.flatMap((item) => {
       const record = item && typeof item === "object" ? item as Record<string, unknown> : {};
-      return [{ text: stringField(record.text), clientId: stringField(record.client_id) }];
+      const scheduleRef = stringField(record.schedule_ref);
+      return [{
+        text: stringField(record.text),
+        clientId: stringField(record.client_id),
+        ...(scheduleRef ? { scheduleRef } : {}),
+      }];
     });
   }
-  return [{ text: stringField(body.text), clientId: stringField(body.client_id) }];
+  const scheduleRef = stringField(body.schedule_ref);
+  return [{
+    text: stringField(body.text),
+    clientId: stringField(body.client_id),
+    ...(scheduleRef ? { scheduleRef } : {}),
+  }];
 }
 
 function readJson(request: IncomingMessage): Promise<Record<string, unknown>> {

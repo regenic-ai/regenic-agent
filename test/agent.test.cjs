@@ -47,6 +47,8 @@ describe("personal agent", () => {
       proposal_id: "prop-1",
       version: 2,
       question: "A similar schedule already exists.",
+      changes: { instruction: "Research with citations" },
+      expected_destination: { app_id: "regenic.agent", session_id: "b-origin" },
       choices: [
         { id: "keep", label: "Keep the existing schedule" },
         { id: "edit", label: "Update the existing schedule" },
@@ -77,6 +79,8 @@ describe("personal agent", () => {
       assert.deepEqual(card.payload.items[0].options, ["keep", "edit", "create", "cancel"]);
       assert.equal(card.payload.items[0].option_labels.create, "另建一条");
       assert.equal(card.payload.items[0].option_labels.edit, "按这次要求调整");
+      assert.match(agent.snapshot().bubbles.find((bubble) => bubble.id === card.bubble_id).body, /Research with citations/);
+      assert.match(agent.snapshot().bubbles.find((bubble) => bubble.id === card.bubble_id).body, /发送至：当前对话/);
       await agent.answer(card.id, [{ id: "decision", selected: ["create"] }]);
       assert.deepEqual(decisions, [{ proposalId: "prop-1", decision: "create", version: 2 }]);
       assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("已保存定时任务")), true);
@@ -84,6 +88,43 @@ describe("personal agent", () => {
       assert.ok(saved);
       assert.equal(saved.payload.operation_id, "op-confirm");
       assert.equal(saved.payload.timezone, "Asia/Shanghai");
+    } finally { agent.close(); }
+  });
+
+  it("reopens a schedule confirmation when submission is uncertain", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    const proposal = {
+      status: "needs_confirmation",
+      operation_id: "op-uncertain",
+      proposal_id: "prop-uncertain",
+      version: 1,
+      question: "A similar schedule already exists.",
+      choices: [
+        { id: "keep", label: "Keep" },
+        { id: "create", label: "Create" },
+      ],
+    };
+    kernel.scheduleTools = async () => true;
+    kernel.listScheduleOperations = async () => [proposal];
+    kernel.resolveScheduleProposal = async () => { throw new Error("network lost"); };
+    const agent = new PersonalAgent({ dataDir, kernel });
+    await agent.start();
+    try {
+      await agent.postMessage("创建相似定时任务", "uncertain-confirm");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.runs.get(runId).status = "completed";
+      kernel.runs.get(runId).summary = "需要确认";
+      kernel.runs.get(runId).result_kind = "message";
+      await agent.poll();
+      await agent.poll();
+      const card = agent.snapshot().cards.find((item) => item.question_id === "prop-uncertain");
+      assert.ok(card);
+      await agent.answer(card.id, [{ id: "decision", selected: ["create"] }]);
+      assert.equal(agent.snapshot().cards.find((item) => item.id === card.id).status, "open");
+      assert.match(agent.snapshot().cards.find((item) => item.id === card.id).payload.notice, /无法确认/);
+      await agent.poll();
+      assert.equal(agent.snapshot().cards.find((item) => item.id === card.id).status, "open");
     } finally { agent.close(); }
   });
 
@@ -370,8 +411,16 @@ describe("personal agent", () => {
       assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("可以继续追问、修改或暂停")), true);
       const reportCard = agent.snapshot().cards.find((item) => item.type === "schedule" && item.payload.schedule_id === "flow-7" && item.question_id === "schedule-delivery:flow-7/1");
       assert.ok(reportCard);
-      await agent.postMessage("先停一下", "pause-follow");
+      await agent.acceptMessages([{ text: "先停一下", clientId: "pause-follow", scheduleRef: "flow-7" }]);
+      await agent.poll();
       assert.equal(kernel.starts.at(-1).origin.schedule_ref, "flow-7");
+      const pauseRun = kernel.starts.at(-1).returned.run_id;
+      kernel.runs.get(pauseRun).status = "completed";
+      kernel.runs.get(pauseRun).summary = "已暂停";
+      kernel.runs.get(pauseRun).result_kind = "message";
+      await agent.poll();
+      await agent.postMessage("帮我总结（只要重点）", "unrelated-parentheses");
+      assert.equal(kernel.starts.at(-1).origin.schedule_ref, undefined);
     } finally { agent.close(); }
   });
 

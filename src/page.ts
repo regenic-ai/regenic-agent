@@ -220,7 +220,11 @@ ${AGENT_PAGE_CSS}  </style>
     }
     function queueBody() {
       return JSON.stringify({
-        messages: pendingMessages().map((item) => ({ text: item.text, client_id: item.clientId })),
+        messages: pendingMessages().map((item) => ({
+          text: item.text,
+          client_id: item.clientId,
+          ...(item.scheduleRef ? { schedule_ref: item.scheduleRef } : {}),
+        })),
       });
     }
     function deliverableMessages() {
@@ -244,6 +248,7 @@ ${AGENT_PAGE_CSS}  </style>
           await bridge.rememberOutgoing(unsaved.map((item) => ({
             client_id: item.clientId,
             text: item.text,
+            ...(item.scheduleRef ? { schedule_ref: item.scheduleRef } : {}),
           })));
           for (const item of unsaved) item.saved = true;
           renderOutgoing();
@@ -259,7 +264,11 @@ ${AGENT_PAGE_CSS}  </style>
           keepalive: true,
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
-            messages: batch.map((item) => ({ text: item.text, client_id: item.clientId })),
+            messages: batch.map((item) => ({
+              text: item.text,
+              client_id: item.clientId,
+              ...(item.scheduleRef ? { schedule_ref: item.scheduleRef } : {}),
+            })),
           }),
         });
         if (!response.ok) throw new Error("send failed");
@@ -287,6 +296,7 @@ ${AGENT_PAGE_CSS}  </style>
         const saving = bridge.rememberOutgoing(unsaved.map((item) => ({
           client_id: item.clientId,
           text: item.text,
+          ...(item.scheduleRef ? { schedule_ref: item.scheduleRef } : {}),
         })));
         if (saving && typeof saving.catch === "function") saving.catch(() => {});
       }
@@ -361,6 +371,7 @@ ${AGENT_PAGE_CSS}  </style>
         outgoing.push({
           clientId: crypto.randomUUID(),
           text,
+          scheduleRef: (button.dataset.scheduleRef || "").trim() || undefined,
           failed: false,
           inflight: false,
           acked: false,

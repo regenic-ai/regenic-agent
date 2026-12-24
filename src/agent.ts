@@ -298,11 +298,12 @@ export class PersonalAgent {
   }
 
   /** Store every message, in order, and return. Turns are scheduled after the caller is released. */
-  async acceptMessages(entries: Array<{ text: string; clientId: string }>): Promise<void> {
+  async acceptMessages(entries: Array<{ text: string; clientId: string; scheduleRef?: string }>): Promise<void> {
     const items = entries.flatMap((item) => {
       const text = item.text.trim();
       const clientId = item.clientId.trim();
-      return text && clientId ? [{ text, clientId }] : [];
+      const scheduleRef = item.scheduleRef?.trim();
+      return text && clientId ? [{ text, clientId, ...(scheduleRef ? { scheduleRef } : {}) }] : [];
     });
     if (items.length === 0) throw new AgentError("消息是空的");
     await this.enqueue(async () => {
@@ -310,7 +311,7 @@ export class PersonalAgent {
       this.store.transaction(() => {
         for (const item of items) {
           if (this.store.bubbleByClient(item.clientId)) continue;
-          this.insertUserTurn(this.userBubble(item.text, item.clientId, this.nextUserSeq()));
+          this.insertUserTurn(this.userBubble(item.text, item.clientId, this.nextUserSeq(), item.scheduleRef));
           this.markFollowUp();
         }
       });
@@ -1219,7 +1220,6 @@ export class PersonalAgent {
     answers: QuestionAnswer[],
   ): Promise<void> {
     const selected = answers[0]?.selected[0]?.trim() || answers[0]?.custom?.trim() || "";
-    this.store.updateCard(card.id, { status: "done" });
     if (!selected) return;
     const proposalId = payload.proposal_id ?? card.question_id;
     if (proposalId && this.kernel.resolveScheduleProposal && payload.items[0]?.custom !== true) {
@@ -1229,14 +1229,24 @@ export class PersonalAgent {
         this.saveQuestion(card.id, { notice: "请按卡片上的选项确认" });
         return;
       }
-      const receipt = await this.kernel.resolveScheduleProposal(proposalId, {
-        decision: selected,
-        ...(payload.version ? { version: payload.version } : {}),
-      });
-      const run = card.run_id ? this.store.run(card.run_id) : undefined;
-      if (run) this.showScheduleReceipt(run, receipt);
+      this.store.updateCard(card.id, { status: "submitting" });
+      try {
+        const receipt = await this.kernel.resolveScheduleProposal(proposalId, {
+          decision: selected,
+          ...(payload.version ? { version: payload.version } : {}),
+        });
+        const run = card.run_id ? this.store.run(card.run_id) : undefined;
+        if (run) this.showScheduleReceipt(run, receipt);
+        if (receipt.status !== "needs_confirmation" && receipt.status !== "needs_input") {
+          this.store.updateCard(card.id, { status: "done" });
+        }
+      } catch {
+        this.store.updateCard(card.id, { status: "open" });
+        this.saveQuestion(card.id, { notice: "提交结果暂时无法确认，请重试或稍后核对" });
+      }
       return;
     }
+    this.store.updateCard(card.id, { status: "done" });
     const bubble = this.userBubble(selected, `schedule-answer-${card.id}`, this.nextUserSeq());
     this.insertUserTurn(bubble);
     this.markFollowUp();
@@ -1414,7 +1424,7 @@ export class PersonalAgent {
       origin: {
         session_id: bubble.id,
         request_id: bubble.id,
-        ...(this.selectedScheduleRef(bubble.body) ? { schedule_ref: this.selectedScheduleRef(bubble.body) } : {}),
+        ...(bubble.schedule_ref ? { schedule_ref: bubble.schedule_ref } : {}),
       },
       ...(context ? { context } : {}),
       ...(turn.resume ? { continue: true } : {}),
@@ -3029,14 +3039,36 @@ export class PersonalAgent {
     if (visible.status === "needs_input" || visible.status === "needs_confirmation") {
       receipt = visible;
       const proposalId = receipt.proposal_id ?? receipt.operation_id;
+      const prompt = scheduleQuestionText(receipt);
+      const choices = receipt.choices ?? [];
+      const questionPayload = {
+        source: "schedule",
+        proposal_id: receipt.proposal_id,
+        version: receipt.version,
+        task_id: null,
+        chain_id: run.chain_id,
+        notice: null,
+        changes: receipt.changes,
+        expected_destination: receipt.expected_destination,
+        items: [{
+          id: "decision",
+          prompt,
+          options: choices.map((choice) => choice.id),
+          option_labels: Object.fromEntries(choices.map((choice) => [choice.id, scheduleChoiceLabel(choice)])),
+          multi: false,
+          custom: receipt.status === "needs_input",
+        }],
+      };
       const existing = this.store.cards().find((card) =>
         card.type === "question" && card.question_id === proposalId && this.readQuestion(card).source === "schedule");
       if (existing) {
-        if (existing.status === "expired") this.store.updateCard(existing.id, { status: "open" });
+        this.store.updateCard(existing.id, {
+          status: "open",
+          payload: JSON.stringify(questionPayload),
+        });
+        this.store.updateBubble(existing.bubble_id, { body: prompt });
         return;
       }
-      const prompt = scheduleQuestionText(receipt);
-      const choices = receipt.choices ?? [];
       const bubble = this.system("card", prompt);
       const cardId = `card-${randomUUID()}`;
       this.store.insertCard({
@@ -3047,22 +3079,7 @@ export class PersonalAgent {
         run_id: run.run_id,
         question_id: receipt.proposal_id ?? receipt.operation_id,
         client_request_id: null,
-        payload: JSON.stringify({
-          source: "schedule",
-          proposal_id: receipt.proposal_id,
-          version: receipt.version,
-          task_id: null,
-          chain_id: run.chain_id,
-          notice: null,
-          items: [{
-            id: "decision",
-            prompt,
-            options: choices.map((choice) => choice.id),
-            option_labels: Object.fromEntries(choices.map((choice) => [choice.id, scheduleChoiceLabel(choice)])),
-            multi: false,
-            custom: receipt.status === "needs_input",
-          }],
-        }),
+        payload: JSON.stringify(questionPayload),
       });
       return;
     }
@@ -3143,17 +3160,7 @@ export class PersonalAgent {
   private rememberSchedule(receipt: ScheduleToolReceipt): void {
     if (!receipt.schedule_id) return;
     if (receipt.title?.trim()) this.store.setMeta(dailyTitleKey(receipt.schedule_id), receipt.title.trim());
-    this.store.setMeta("selected_schedule_id", receipt.schedule_id);
     this.store.setMeta(`schedule_snapshot:${receipt.schedule_id}`, JSON.stringify(scheduleCardPayload(receipt)));
-  }
-
-  private selectedScheduleRef(text: string): string | undefined {
-    const named = /（([^）]+)）/.exec(text);
-    if (named?.[1]) {
-      this.store.setMeta("selected_schedule_id", named[1]);
-      return named[1];
-    }
-    return this.store.meta("selected_schedule_id")?.trim() || undefined;
   }
 
   private expireScheduleProposal(receipt: ScheduleToolReceipt): void {
@@ -3166,7 +3173,6 @@ export class PersonalAgent {
   }
 
   private showDeliveredSchedule(row: { key: string; schedule_id: string }): void {
-    this.store.setMeta("selected_schedule_id", row.schedule_id);
     const cardKey = `schedule-delivery:${row.key}`;
     if (this.store.cards().some((card) => card.question_id === cardKey)) return;
     const snapshot = this.readScheduleSnapshot(row.schedule_id);
@@ -3295,7 +3301,7 @@ export class PersonalAgent {
       this.store.transaction(() => {
         for (const item of missing) {
           if (this.store.bubbleByClient(item.clientId)) continue;
-          this.insertUserTurn(this.userBubble(item.text, item.clientId, this.nextUserSeq()));
+          this.insertUserTurn(this.userBubble(item.text, item.clientId, this.nextUserSeq(), item.scheduleRef));
           this.markFollowUp();
         }
       });
@@ -3531,7 +3537,7 @@ export class PersonalAgent {
     return card;
   }
 
-  private userBubble(body: string, clientId: string, seq: number | null): BubbleRecord {
+  private userBubble(body: string, clientId: string, seq: number | null, scheduleRef?: string): BubbleRecord {
     const id = `b-${this.createId()}`;
     return {
       id,
@@ -3539,6 +3545,7 @@ export class PersonalAgent {
       kind: "text",
       body,
       client_id: clientId,
+      schedule_ref: scheduleRef ?? null,
       task_id: null,
       turn_state: "pending",
       note: null,
@@ -3949,11 +3956,26 @@ function scheduleWriteReceipt(receipt: ScheduleToolReceipt): boolean {
 
 function scheduleQuestionText(receipt: ScheduleToolReceipt): string {
   const raw = receipt.question || receipt.message || "需要确认这项定时任务";
-  if (raw === "What time should this run?") return "这个任务几点执行？";
-  if (raw === "A similar schedule already exists.") return "已有相似的定时任务。";
-  if (raw === "A similar paused schedule already exists.") return "已有相似且已暂停的定时任务。";
-  if (raw === "What should this schedule do?") return "这个定时任务要做什么？";
-  return raw;
+  const prompt = raw === "What time should this run?" ? "这个任务几点执行？"
+    : raw === "A similar schedule already exists." ? "已有相似的定时任务。"
+      : raw === "A similar paused schedule already exists." ? "已有相似且已暂停的定时任务。"
+        : raw === "What should this schedule do?" ? "这个定时任务要做什么？"
+          : raw;
+  const details: string[] = [];
+  if (receipt.title) details.push(`任务：${receipt.title}`);
+  if (receipt.changes && Object.keys(receipt.changes).length > 0) {
+    const labels: Record<string, string> = {
+      title: "名称",
+      instruction: "内容",
+      schedule: "时间",
+      enabled: "状态",
+    };
+    details.push(`变更：${Object.entries(receipt.changes)
+      .map(([key, value]) => `${labels[key] ?? key}=${typeof value === "string" ? value : JSON.stringify(value)}`)
+      .join("；")}`);
+  }
+  if (receipt.expected_destination) details.push("发送至：当前对话");
+  return details.length ? `${prompt}\n${details.join("\n")}` : prompt;
 }
 
 function scheduleChoiceLabel(choice: { id: string; label: string }): string {

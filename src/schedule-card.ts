@@ -18,6 +18,9 @@ export function renderScheduleCard(
     payload.enabled === false ? "状态：已暂停" : payload.enabled === true ? "状态：已启用" : "",
   ].filter(Boolean);
   const ref = payload.schedule_id ? "（" + String(payload.schedule_id) + "）" : "";
+  const refAttr = payload.schedule_id
+    ? ' data-schedule-ref="' + escapeAttr(String(payload.schedule_id)) + '"'
+    : "";
   const named = "「" + title + "」" + ref;
   const pauseLabel = payload.enabled === false ? "恢复" : "暂停";
   const pauseText = payload.enabled === false
@@ -25,10 +28,10 @@ export function renderScheduleCard(
     : "暂停定时任务" + named;
   const actions = payload.schedule_id
     ? '<div class="card-actions">'
-      + '<button data-act="schedule-act" data-text="' + escapeAttr("立即试跑定时任务" + named) + '" type="button">立即试跑</button>'
-      + '<button class="quiet" data-act="schedule-act" data-text="' + escapeAttr("修改定时任务" + named) + '" type="button">修改</button>'
-      + '<button class="quiet" data-act="schedule-act" data-text="' + escapeAttr(pauseText) + '" type="button">' + pauseLabel + "</button>"
-      + '<button class="quiet" data-act="schedule-act" data-text="' + escapeAttr("查看定时任务" + named + "的执行历史") + '" type="button">执行历史</button>'
+      + '<button data-act="schedule-act"' + refAttr + ' data-text="' + escapeAttr("立即试跑定时任务" + named) + '" type="button">立即试跑</button>'
+      + '<button class="quiet" data-act="schedule-act"' + refAttr + ' data-text="' + escapeAttr("修改定时任务" + named) + '" type="button">修改</button>'
+      + '<button class="quiet" data-act="schedule-act"' + refAttr + ' data-text="' + escapeAttr(pauseText) + '" type="button">' + pauseLabel + "</button>"
+      + '<button class="quiet" data-act="schedule-act"' + refAttr + ' data-text="' + escapeAttr("查看定时任务" + named + "的执行历史") + '" type="button">执行历史</button>'
       + "</div>"
     : payload.unconfirmed
       ? '<div class="card-actions"><button data-act="schedule-act" data-text="' + escapeAttr("查询现有定时任务") + '" type="button">查询现有任务</button></div>'
