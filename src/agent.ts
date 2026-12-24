@@ -271,6 +271,7 @@ export class PersonalAgent {
   /** Replies that arrived after the first verified result. Restart shows each once. */
   private recoverLaterMessages(): void {
     for (const run of this.store.runs()) {
+      if (this.notedQuiet(run.run_id)) continue;
       this.messages.showAdditional(run);
       this.retireEmptyNotices(run);
     }
@@ -1623,6 +1624,7 @@ export class PersonalAgent {
         this.store.transaction(() => {
           this.commitPulledItems(current, pulled);
           const latest = this.store.run(run.run_id) ?? current;
+          if (this.notedQuiet(latest.run_id)) return;
           const summary = latest.summary?.trim() ?? "";
           if (!summary && !this.messages.usesResultList(latest)) return;
           this.projectSealedReplies(latest, summary);
@@ -2132,6 +2134,7 @@ export class PersonalAgent {
   /** A verified result item is the answer. The run can still be open. */
   private async projectOpenResult(run: RunRecord): Promise<void> {
     const latest = this.store.run(run.run_id) ?? run;
+    if (this.notedQuiet(latest.run_id)) return;
     const summary = latest.summary?.trim() ? latest.summary : "";
     if (!summary || latest.applied) return;
     this.showFinal(latest, summary);
@@ -2144,6 +2147,11 @@ export class PersonalAgent {
     if (run.applied) return;
     const caughtUp = await this.pullItems(run);
     const latest = this.store.run(run.run_id) ?? run;
+    if (this.notedQuiet(latest.run_id)) {
+      this.store.updateRun(run.run_id, { applied: 1, summary: "QUIET", result_kind: "quiet", more_messages: null });
+      this.finishRun(this.store.run(run.run_id) ?? latest);
+      return;
+    }
     const summary = latest.summary?.trim() ? latest.summary : "";
     if (!summary || !caughtUp) return;
     this.showFinal(latest, summary);
@@ -2207,9 +2215,11 @@ export class PersonalAgent {
       if (local.bubble_id) this.store.updateBubble(local.bubble_id, { note: "正在同步运行结果" });
       return;
     }
+    const notedQuiet = this.notedQuiet(local.run_id) && snapshot.status === "completed";
+    if (notedQuiet) this.store.updateRun(local.run_id, { summary: "QUIET", result_kind: "quiet", more_messages: null });
     const latest = this.store.run(local.run_id) ?? local;
-    const summary = snapshot.summary?.trim() ? snapshot.summary : latest.summary ?? "";
-    const outcome = resolveOutcome({
+    const summary = notedQuiet ? "QUIET" : (snapshot.summary?.trim() ? snapshot.summary : latest.summary ?? "");
+    const outcome = notedQuiet ? "quiet" : resolveOutcome({
       status: snapshot.status,
       summary,
       result_kind: snapshot.result_kind ?? latest.result_kind,
@@ -2247,7 +2257,7 @@ export class PersonalAgent {
     }
     if (summary.trim()) this.clearUnresolved(local.run_id);
     this.store.transaction(() => {
-      this.messages.showAdditional(this.store.run(local.run_id) ?? local);
+      if (!this.notedQuiet(local.run_id)) this.messages.showAdditional(this.store.run(local.run_id) ?? local);
       const projected = this.store.run(local.run_id) ?? local;
       this.retireEmptyNotices(projected);
       const finished = this.store.run(local.run_id) ?? local;
@@ -2371,9 +2381,15 @@ export class PersonalAgent {
     return typeof raw.ordinal === "number" ? raw.ordinal : 0;
   }
 
+  private notedQuiet(runId: string): boolean {
+    return this.store.meta(`quiet:${runId}`) === "1";
+  }
+
   private showFinal(run: RunRecord, summary: string): void {
+    const current = this.store.run(run.run_id) ?? run;
+    if (this.notedQuiet(current.run_id)) return;
     const text = summary.trim();
-    if (!text || !mayExecute(resolveOutcome(this.store.run(run.run_id) ?? run))) return;
+    if (!text || !mayExecute(resolveOutcome(current))) return;
     this.messages.showPrimary(run, 0, text, run.task_id);
   }
 
@@ -2391,22 +2407,27 @@ export class PersonalAgent {
     }
     if (call.name === "remember") {
       const kind = call.arguments.kind;
-      const text = typeof call.arguments.text === "string" ? call.arguments.text : "";
-      if (kind === "about" || kind === "rule" || kind === "log") this.rememberOnce(kind, text, this.now());
+      const text = typeof call.arguments.text === "string" ? call.arguments.text.trim() : "";
+      if ((kind !== "about" && kind !== "rule" && kind !== "log") || !text) {
+        await this.finishPending(run, call, undefined, "remember needs kind about, rule, or log and a line of text");
+        return;
+      }
+      this.rememberOnce(kind, text, this.now());
       await this.finishPending(run, call, { status: "saved" });
       return;
     }
     if (call.name === "stay_quiet") {
+      this.store.setMeta(`quiet:${run.run_id}`, "1");
       if (run.task_id) this.store.updateTask(run.task_id, { status_line: "无新内容" });
       await this.finishPending(run, call, { status: "noted" });
       return;
     }
     if (call.name === "ask_user") {
-      this.openAskCall(run, call);
+      await this.openAskCall(run, call);
       return;
     }
     if (call.name === "send_message") {
-      this.openSendCall(run, call);
+      await this.openSendCall(run, call);
       return;
     }
     if (call.name === "start_task") {
@@ -2416,26 +2437,28 @@ export class PersonalAgent {
     await this.finishPending(run, call, undefined, `unknown tool ${call.name}`);
   }
 
-  private openAskCall(run: RunRecord, call: PendingCall): void {
+  private async openAskCall(run: RunRecord, call: PendingCall): Promise<void> {
     const cardId = `card-${call.call_id}`;
     if (this.store.card(cardId)) return;
     const questions = Array.isArray(call.arguments.questions) ? call.arguments.questions : [];
-    const items = questionItems({
-      items: questions.flatMap((item, index) => {
-        if (!item || typeof item !== "object" || Array.isArray(item)) return [];
-        const row = item as Record<string, unknown>;
-        const prompt = typeof row.prompt === "string" ? row.prompt : "";
-        const options = Array.isArray(row.options) ? row.options.filter((option): option is string => typeof option === "string") : [];
-        return prompt ? [{
-          id: `q${index + 1}`,
-          prompt,
-          options,
-          multi: row.multi === true,
-          custom: row.custom === true || options.length === 0,
-        }] : [];
-      }),
+    const asked = questions.flatMap((item, index) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+      const row = item as Record<string, unknown>;
+      const prompt = typeof row.prompt === "string" ? row.prompt.trim() : "";
+      const options = Array.isArray(row.options) ? row.options.filter((option): option is string => typeof option === "string") : [];
+      return prompt ? [{
+        id: `q${index + 1}`,
+        prompt,
+        options,
+        multi: row.multi === true,
+        custom: row.custom === true || options.length === 0,
+      }] : [];
     });
-    if (items.length === 0) return;
+    if (asked.length === 0) {
+      await this.finishPending(run, call, undefined, "ask_user needs at least one question");
+      return;
+    }
+    const items = questionItems({ items: asked });
     const task = run.task_id ? this.store.task(run.task_id) : undefined;
     const bubble = this.within(run.bubble_id, () => this.system(
       "card",
@@ -2461,12 +2484,15 @@ export class PersonalAgent {
     });
   }
 
-  private openSendCall(run: RunRecord, call: PendingCall): void {
+  private async openSendCall(run: RunRecord, call: PendingCall): Promise<void> {
     const cardId = `card-${call.call_id}`;
     if (this.store.card(cardId)) return;
-    const threadId = typeof call.arguments.thread_id === "string" ? call.arguments.thread_id : "";
-    const text = typeof call.arguments.text === "string" ? call.arguments.text : "";
-    if (!threadId || !text) return;
+    const threadId = typeof call.arguments.thread_id === "string" ? call.arguments.thread_id.trim() : "";
+    const text = typeof call.arguments.text === "string" ? call.arguments.text.trim() : "";
+    if (!threadId || !text) {
+      await this.finishPending(run, call, undefined, "send_message needs thread_id and text");
+      return;
+    }
     const bubble = this.within(run.bubble_id, () => this.system("card", `发给 ${threadId}`));
     this.store.insertCard({
       id: cardId,

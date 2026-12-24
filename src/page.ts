@@ -155,11 +155,13 @@ ${AGENT_PAGE_CSS}  </style>
     <div class="conversation" id="conversation">
       <div class="content">
         <section id="memory" hidden>
-          <p class="memory-lead">每次开始新一轮，执行器都会先读到这里的内容。对话里让助手「记住」的话也会写到这里。</p>
-          <div class="memory-field"><span class="memory-head"><span class="memory-name">助手设定</span><span class="memory-tools"><button class="memory-link" id="memory-role-reset" type="button">恢复默认</button><span class="memory-count" data-count="role"></span></span></span><span class="memory-hint">助手的角色和说话方式</span><textarea data-memory="role" data-limit="${MEMORY_LIMITS.role}" rows="3" aria-label="助手设定"></textarea></div>
-          <label class="memory-field"><span class="memory-head"><span class="memory-name">关于你</span><span class="memory-count" data-count="about"></span></span><span class="memory-hint">称呼、时区、工作背景这类长期事实</span><textarea data-memory="about" data-limit="${MEMORY_LIMITS.about}" rows="4" placeholder="例如：叫我阿年；时区 Asia/Shanghai" aria-label="关于你"></textarea></label>
-          <label class="memory-field"><span class="memory-head"><span class="memory-name">规则</span><span class="memory-count" data-count="rules"></span></span><span class="memory-hint">希望执行器一直遵守的做法，一行一条</span><textarea data-memory="rules" data-limit="${MEMORY_LIMITS.rules}" rows="6" placeholder="例如：先给结论；对外发消息前先给我确认" aria-label="规则"></textarea></label>
-          <label class="memory-field"><span class="memory-head"><span class="memory-name">今天</span><span class="memory-count" data-count="log"></span></span><span class="memory-hint">今天做过的事，明天换一页</span><textarea data-memory="log" data-limit="${MEMORY_LIMITS.log}" rows="4" placeholder="例如：- 汇总了本周发票" aria-label="今天"></textarea></label>
+          <p class="memory-lead">你写的三段会写进提示词。今天的记录和这一轮之前的对话放在后面的 CONTEXT 里，有变化才附上。对话里让助手记住的话也会写到这里。</p>
+          <h2 class="memory-layer">你写的</h2>
+          <div class="memory-field"><span class="memory-head"><span class="memory-name">助手设定</span><span class="memory-tools"><button class="memory-link" id="memory-role-reset" type="button">恢复默认</button><span class="memory-count" data-count="role"></span></span></span><span class="memory-hint">角色和说话方式，可以恢复默认</span><textarea data-memory="role" data-limit="${MEMORY_LIMITS.role}" rows="3" aria-label="助手设定"></textarea></div>
+          <label class="memory-field"><span class="memory-head"><span class="memory-name">关于你</span><span class="memory-count" data-count="about"></span></span><span class="memory-hint">称呼、时区、工作背景</span><textarea data-memory="about" data-limit="${MEMORY_LIMITS.about}" rows="4" placeholder="例如：叫我阿年；时区 Asia/Shanghai" aria-label="关于你"></textarea></label>
+          <label class="memory-field"><span class="memory-head"><span class="memory-name">规则</span><span class="memory-count" data-count="rules"></span></span><span class="memory-hint">一行一条，执行器一直遵守</span><textarea data-memory="rules" data-limit="${MEMORY_LIMITS.rules}" rows="6" placeholder="例如：先给结论；对外发消息前先给我确认" aria-label="规则"></textarea></label>
+          <h2 class="memory-layer">每轮变化</h2>
+          <label class="memory-field"><span class="memory-head"><span class="memory-name">今天</span><span class="memory-count" data-count="log"></span></span><span class="memory-hint">今天做过的事，明天换一页，放进 CONTEXT 的 today</span><textarea data-memory="log" data-limit="${MEMORY_LIMITS.log}" rows="4" placeholder="例如：- 汇总了本周发票" aria-label="今天"></textarea></label>
           <div class="memory-recent" id="memory-recent" hidden><span class="memory-name">助手最近记下</span><ul></ul></div>
           <details class="memory-preview"><summary>查看执行器收到的提示</summary><div id="memory-prompt"></div></details>
           <div class="memory-actions">

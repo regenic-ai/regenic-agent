@@ -6,7 +6,7 @@ const TOOL_GUIDE = [
   "# 工具",
   "向用户提问用 ask_user。对外发消息用 send_message，用户确认后才会发出。耗时的事用 start_task。",
   "用户说出长期偏好或事实时用 remember。这一轮没有需要告诉用户的内容时用 stay_quiet。",
-  "汇报发送、记住、开始任务这类结果时，以工具返回的结果为准。",
+  "汇报发送、记住、开始任务这类结果时，以工具返回的结果为准。stay_quiet 的结果是 noted，到了就结束，不要再写给用户。",
 ].join("\n");
 
 /** Who owns a prompt section: fixed by the app, written by the user, or new each turn. */

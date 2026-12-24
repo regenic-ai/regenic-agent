@@ -17,6 +17,7 @@ describe("assistant instruction", () => {
     const text = composeInstruction({ envelope, intro: true, tools: true, profile });
     assert.equal(text.startsWith(`# 你的角色\n${DEFAULT_ROLE}`), true);
     assert.match(text, /# 工具\n.*ask_user/);
+    assert.match(text, /stay_quiet 的结果是 noted/);
     assert.match(text, /# 关于用户\n用户在上海/);
     assert.match(text, /# 规则\n一直遵守：\n先给结论/);
     assert.match(text, /# 本轮\n用户消息/);

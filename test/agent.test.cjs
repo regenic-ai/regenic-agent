@@ -4631,6 +4631,52 @@ describe("personal agent", () => {
     }
   });
 
+  it("returns an error when a client tool call cannot be carried out", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("处理一下", "bad-calls");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.pending(runId, "ask_user", { questions: [] });
+      kernel.pending(runId, "send_message", { thread_id: "", text: "草稿" });
+      kernel.pending(runId, "remember", { kind: "note", text: "不该保存" });
+      await agent.poll();
+      assert.equal(agent.snapshot().cards.some((card) => card.question_id?.startsWith("call-")), false);
+      assert.equal(agent.snapshot().memory.rules.includes("不该保存"), false);
+      assert.deepEqual(kernel.answers.map((item) => item.input.error), [
+        "ask_user needs at least one question",
+        "send_message needs thread_id and text",
+        "remember needs kind about, rule, or log and a line of text",
+      ]);
+      assert.equal(kernel.runs.get(runId).status, "running");
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("hides the reply after stay_quiet", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    try {
+      await agent.postMessage("没有要说的", "quiet-call");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.pending(runId, "stay_quiet", {});
+      await agent.poll();
+      assert.deepEqual(kernel.answers.at(-1).input.result, { status: "noted" });
+      kernel.complete(runId, "这句话不该出现");
+      await agent.poll();
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("这句话不该出现")), false);
+    } finally {
+      agent.close();
+    }
+    const restarted = new PersonalAgent({ dataDir, kernel });
+    await restarted.start();
+    try {
+      await restarted.poll();
+      assert.equal(restarted.snapshot().bubbles.some((bubble) => bubble.body.includes("这句话不该出现")), false);
+    } finally {
+      restarted.close();
+    }
+  });
+
   it("records a remembered line from the protocol", async () => {
     const { agent, kernel } = await openAgent();
     try {

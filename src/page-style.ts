@@ -335,6 +335,7 @@ export const AGENT_PAGE_CSS = `
     /* Memory */
     #memory { display: flex; flex-direction: column; gap: 14px; margin: 0 0 20px; }
     .memory-lead { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.6; }
+    .memory-layer { margin: 4px 0 0; color: var(--subtle); font-size: 12px; font-weight: 600; letter-spacing: 0.04em; }
     .memory-field { display: flex; flex-direction: column; gap: 4px; }
     .memory-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
     .memory-name { color: var(--ink); font-size: 14px; font-weight: 600; }
