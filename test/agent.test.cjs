@@ -158,6 +158,51 @@ describe("personal agent", () => {
     } finally { agent.close(); }
   });
 
+  it("shows the real report destination on a saved schedule card", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    kernel.scheduleTools = async () => true;
+    kernel.listScheduleOperations = async () => [{
+      status: "committed",
+      operation_id: "op-pause",
+      tool: "pause_schedule",
+      schedule_id: "flow-7",
+      title: "每日调研",
+      timezone: "Asia/Shanghai",
+      next_run_at: "2026-12-25T01:00:00.000Z",
+      enabled: false,
+      destination: "other_conversation",
+      schedule: { frequency: "daily", time: "09:00", timezone: "Asia/Shanghai" },
+    }];
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await agent.start();
+    try {
+      await agent.postMessage("先停一下", "pause-other");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.runs.get(runId).status = "completed";
+      kernel.runs.get(runId).summary = "已暂停";
+      kernel.runs.get(runId).result_kind = "message";
+      await agent.poll();
+      await agent.poll();
+      const saved = agent.snapshot().cards.find((item) => item.type === "schedule");
+      assert.ok(saved);
+      assert.equal(saved.payload.destination, "other_conversation");
+      assert.equal(saved.payload.destination_label, "其他对话");
+      assert.equal(saved.payload.title, "每日调研");
+      assert.match(saved.payload.recurrence_label, /每天 09:00/);
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("报告发送至其他对话")), true);
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("当前对话")), false);
+      const page = agentPageHtml();
+      assert.match(page, /立即试跑/);
+      assert.match(page, /执行历史/);
+      assert.match(page, /报告发送至：/);
+    } finally { agent.close(); }
+  });
+
   it("does not treat a list receipt as a saved schedule", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
     const kernel = new FakeKernel();

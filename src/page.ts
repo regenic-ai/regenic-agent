@@ -1,5 +1,6 @@
 import { validateAnswers } from "./questions";
 import { AGENT_PAGE_CSS } from "./page-style";
+import { renderScheduleCard } from "./schedule-card";
 
 /** Keep checked and typed answers when a poll redraws the chat. Identical markup is left alone. */
 export function retainCardChoices(
@@ -148,6 +149,7 @@ ${AGENT_PAGE_CSS}  </style>
   <script>
     const retainCardChoices = ${retainCardChoices.toString()};
     const validateAnswers = ${validateAnswers.toString()};
+    const renderScheduleCard = ${renderScheduleCard.toString()};
     const chat = document.querySelector("#chat");
     const memory = document.querySelector("#memory");
     const executor = document.querySelector("#executor");
@@ -352,7 +354,7 @@ ${AGENT_PAGE_CSS}  </style>
         return;
       }
       const card = button.closest("[data-card]");
-      if (button.dataset.act === "suggest") {
+      if (button.dataset.act === "suggest" || button.dataset.act === "schedule-act") {
         const text = (button.dataset.text || "").trim();
         if (!text || !ready) return;
         button.disabled = true;
@@ -366,7 +368,7 @@ ${AGENT_PAGE_CSS}  </style>
         });
         renderOutgoing();
         void deliverQueue();
-        if (card) {
+        if (card && button.dataset.act === "suggest") {
           await fetch("/api/cards/" + card.dataset.card + "/dismiss", { method: "POST" });
         }
         await refresh();
@@ -662,14 +664,7 @@ ${AGENT_PAGE_CSS}  </style>
     }
     function renderCard(card) {
       if (card.type === "schedule") {
-        const payload = card.payload || {};
-        const lines = [
-          payload.timezone ? "时区 " + payload.timezone : "",
-          payload.next_run_at ? "下次 " + payload.next_run_at : "",
-          payload.enabled === false ? "已暂停" : payload.enabled === true ? "已启用" : "",
-          payload.destination === "current_conversation" ? "报告回到当前对话" : "",
-        ].filter(Boolean);
-        return lines.length ? "<div>" + escapeText(lines.join(" · ")) + "</div>" : "";
+        return renderScheduleCard(card, escapeText, escapeAttr);
       }
       if (card.type === "starter") {
         if (card.status !== "open") return "";

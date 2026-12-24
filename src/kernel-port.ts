@@ -49,6 +49,14 @@ export interface ScheduleToolReceipt {
   timezone?: string;
   next_run_at?: string;
   destination?: string;
+  title?: string;
+  report_to?: { app_id: string; session_id: string; request_id?: string } | null;
+  schedule?: {
+    frequency: "daily" | "weekly";
+    time: string;
+    weekdays?: number[];
+    timezone: string;
+  };
   question?: string;
   choices?: Array<{ id: string; label: string }>;
   message?: string;

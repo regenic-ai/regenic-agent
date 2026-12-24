@@ -15,6 +15,7 @@ import { deliveryFeedAction, nextDeliveryDelay } from "./delivery-state";
 import { KernelRequestError, sameReportTarget, sourceClaim, sourceOutputUnresolved, sourceRequestId, sourceThreadId, transcriptActivityState, transcriptShowsWork, type AnswerReceipt, type DailyFlowResult, type DailyTryResult, type InputReceipt, type KernelPort, type RunItemView, type RunQuestion, type RunSnapshot, type ScheduleToolReceipt, type StartRunInput } from "./kernel";
 import type { EntryProjection } from "./projection";
 import { MessageProjector, collectResults } from "./message-projector";
+import { scheduleCardPayload, scheduleReceiptBody } from "./schedule-projector";
 import { nextTaskFace } from "./task-state";
 import { arrivedAnswer, mayExecute, resolveOutcome } from "./outcome";
 import { parseStartRequest, serializeStartRequest, startRequestId } from "./start-request";
@@ -3045,11 +3046,7 @@ export class PersonalAgent {
     }
     if (receipt.status === "committed") {
       if (!scheduleWriteReceipt(receipt)) return;
-      const when = receipt.next_run_at ? `，下次 ${receipt.next_run_at}` : "";
-      const zone = receipt.timezone ? `（${receipt.timezone}）` : "";
-      const body = receipt.tool === "run_schedule"
-        ? "已单独试跑，不影响下次定时。"
-        : `已保存定时任务${zone}${when}。报告会回到当前对话。`;
+      const body = scheduleReceiptBody(receipt);
       const bubble = this.system("card", body);
       this.store.insertCard({
         id: `card-${randomUUID()}`,
@@ -3059,16 +3056,7 @@ export class PersonalAgent {
         run_id: run.run_id,
         question_id: receipt.operation_id,
         client_request_id: null,
-        payload: JSON.stringify({
-          source: "schedule",
-          operation_id: receipt.operation_id,
-          schedule_id: receipt.schedule_id ?? null,
-          timezone: receipt.timezone ?? null,
-          next_run_at: receipt.next_run_at ?? null,
-          enabled: receipt.enabled ?? null,
-          destination: receipt.destination ?? "current_conversation",
-          tool: receipt.tool,
-        }),
+        payload: JSON.stringify(scheduleCardPayload(receipt)),
       });
       return;
     }
