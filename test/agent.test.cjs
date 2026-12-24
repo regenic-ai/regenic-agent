@@ -8332,6 +8332,9 @@ async function openChrome(url) {
     child = spawn(testChrome, [
       "--headless=new",
       "--disable-gpu",
+      "--disable-breakpad",
+      "--disable-crash-reporter",
+      "--noerrdialogs",
       "--no-first-run",
       "--no-default-browser-check",
       "--remote-allow-origins=*",
