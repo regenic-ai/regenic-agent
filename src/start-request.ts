@@ -26,6 +26,7 @@ export function parseStartRequest(raw: string): StartRunInput | null {
     task: parsed.task,
     clientRequestId: parsed.clientRequestId,
     ...(context ? { context } : {}),
+    ...(Array.isArray(parsed.clientTools) ? { clientTools: parsed.clientTools } : {}),
     ...(parsed.continue ? { continue: true } : {}),
     ...(parsed.origin?.session_id
       ? { origin: {

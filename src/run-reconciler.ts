@@ -8,7 +8,7 @@ export type CommandState =
   | "reconciling"
   | "cancelled";
 
-export type CommandOperation = "start" | "continue" | "steer" | "daily";
+export type CommandOperation = "start" | "continue" | "steer";
 
 export type StartFailure = "reconciling" | "rejected" | "busy" | "conflict";
 

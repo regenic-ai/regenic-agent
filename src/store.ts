@@ -1,7 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { dailyRequest } from "./daily";
 import {
   commandStateFromAttempt,
   isUnresolvedAttempt,
@@ -18,7 +17,7 @@ export type CommandState =
   | "reconciling"
   | "cancelled";
 
-export type CommandOperation = "start" | "continue" | "steer" | "daily" | "daily-try";
+export type CommandOperation = "start" | "continue" | "steer";
 
 export interface CommandRecord {
   command_id: string;
@@ -148,7 +147,7 @@ export interface DeliveryRecord {
 export interface CardRecord {
   id: string;
   bubble_id: string;
-  type: "question" | "send" | "starter" | "source" | "schedule";
+  type: "question" | "send" | "starter" | "continue" | "unresolved" | "session" | "schedule";
   status: string;
   run_id: string | null;
   question_id: string | null;
@@ -353,71 +352,8 @@ export class AgentStore {
     this.backfillDeliveryOrder();
     this.backfillCommands();
     this.backfillAttempts();
-    this.migrateDailyTryIdentity();
     this.recoverClaimedCommands();
     this.recoverClaimedAttempts();
-  }
-
-  /** Repair try-run records claimed as daily by the previous writer. Repeatable. */
-  migrateDailyTryIdentity(): void {
-    this.transaction(() => {
-      for (const command of this.commands()) {
-        const trySource = command.source_message_id.startsWith("try:");
-        const originFromSource = trySource ? command.source_message_id.slice("try:".length) : "";
-        let payload: { kind?: string; flowId?: string; commandId?: string; bubbleId?: string; origin_bubble_id?: string } | null = null;
-        if (command.payload) {
-          try {
-            payload = JSON.parse(command.payload) as { kind?: string; flowId?: string; commandId?: string; bubbleId?: string; origin_bubble_id?: string };
-          } catch {
-            payload = null;
-          }
-        }
-        const originId = payload?.origin_bubble_id
-          || (payload?.bubbleId && !payload.bubbleId.startsWith("try:") ? payload.bubbleId : "")
-          || originFromSource;
-        const origin = originId ? this.bubble(originId) : null;
-        const tryPayload = payload?.kind === "try";
-        if (!trySource && !tryPayload && command.operation !== "daily-try") continue;
-        const complete = trySource
-          && tryPayload
-          && Boolean(payload?.flowId)
-          && Boolean(command.client_request_id)
-          && Boolean(origin);
-        if (complete) {
-          if (command.operation !== "daily-try") {
-            this.updateCommand(command.command_id, { operation: "daily-try", waiting_reason: command.waiting_reason === "verify" ? null : command.waiting_reason });
-          }
-          const repaired = {
-            ...payload,
-            bubbleId: originId,
-            origin_bubble_id: originId,
-          };
-          this.updateCommand(command.command_id, { payload: JSON.stringify(repaired) });
-          this.db.prepare(`UPDATE attempts SET operation = 'daily-try' WHERE command_id = ? AND operation != 'daily-try'`).run(command.command_id);
-          for (const attempt of this.attempts().filter((row) => row.command_id === command.command_id)) {
-            let attemptPayload: { kind?: string; bubbleId?: string; origin_bubble_id?: string } | null = null;
-            try {
-              attemptPayload = JSON.parse(attempt.payload) as { kind?: string; bubbleId?: string; origin_bubble_id?: string };
-            } catch {
-              attemptPayload = null;
-            }
-            if (!attemptPayload) continue;
-            if (attemptPayload.bubbleId === originId && attemptPayload.origin_bubble_id === originId) continue;
-            this.db.prepare(`UPDATE attempts SET payload = ? WHERE attempt_id = ?`).run(JSON.stringify({
-              ...attemptPayload,
-              bubbleId: originId,
-              origin_bubble_id: originId,
-            }), attempt.attempt_id);
-          }
-          if (command.state === "accepted" && origin && origin.turn_state !== "cancelled" && origin.turn_state !== "done") {
-            this.setTurn(originId, "done");
-          }
-          continue;
-        }
-        if (command.state === "accepted" || command.state === "cancelled" || command.state === "rejected") continue;
-        this.updateCommand(command.command_id, { waiting_reason: "verify" });
-      }
-    });
   }
 
   /** Rows saved before feed order existed keep their previous created_at, key order. */
@@ -616,11 +552,6 @@ export class AgentStore {
     if (delivery) {
       const saved = this.delivery(delivery[1]!);
       const found = saved ? ofBubble(saved.destination_id) ?? ofThread(saved.destination_id) : null;
-      if (found) return found;
-    }
-    const origin = /^daily-(?:choice-ambiguous-|choice-|try-|fail-)?(.+)$/.exec(row.id);
-    if (origin) {
-      const found = ofBubble(origin[1]);
       if (found) return found;
     }
     return this.activeConversation();
@@ -1124,7 +1055,7 @@ export class AgentStore {
         attempt_id: `att-${command.command_id}-${String(this.attemptsFor(command.command_id).length + 1).padStart(4, "0")}`,
         command_id: command.command_id,
         predecessor_attempt_id: prior?.attempt_id ?? null,
-        operation: command.operation === "daily-try" ? "daily-try" : meta.operation,
+        operation: meta.operation,
         executor_id: meta.executorId,
         chain_id: meta.chainId,
         target_run_id: null,
@@ -1141,7 +1072,7 @@ export class AgentStore {
     } catch {
       return false;
     }
-    const operation = command.operation === "daily-try" ? "daily-try" : meta.operation;
+    const operation = meta.operation;
     const result = this.db.prepare(`
       UPDATE commands
       SET state = 'submitting', operation = ?, payload = ?, client_request_id = ?, executor_id = ?, chain_id = ?,
@@ -1266,11 +1197,7 @@ export class AgentStore {
       if (this.commandByRequest(requestId)) continue;
       const operation = bubble.client_id?.startsWith("continue-") || requestId.startsWith("continue-")
         ? "continue"
-        : this.meta("schedule_tools_v1") === "1"
-          ? "start"
-          : dailyRequest(bubble.body)
-            ? "daily"
-            : "start";
+        : "start";
       this.insertCommand({
         command_id: `cmd-${bubble.id}`,
         client_request_id: requestId,

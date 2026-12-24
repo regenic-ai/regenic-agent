@@ -28,14 +28,14 @@ describe("outcome projection", () => {
       seq: 2,
       kind: "result",
       body: {
-        summary: "SAY\n补回的回答\nTASK 不该重放\n不要做\nREMEMBER rule\n不该记住",
+        summary: "补回的回答\nTASK 不该重放\n不要做\nREMEMBER rule\n不该记住",
         evidence_event_ids: ["m-t10"],
         revision: 1,
         source: { thread_id: "sess-t10" },
       },
     });
     await agent.poll();
-    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body === "补回的回答").length, 1);
+    assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body.includes("补回的回答")).length, 1);
     assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.id === `b-${runId}-close`), false);
     assert.equal(agent.snapshot().bubbles.some((bubble) => (bubble.body ?? "").includes("这一轮没有新的回答")), false);
     assert.equal(agent.snapshot().tasks.length, 0);
@@ -45,7 +45,7 @@ describe("outcome projection", () => {
     const restarted = new PersonalAgent({ dataDir, kernel, now: () => new Date("2026-12-16T07:00:00.000Z") });
     await restarted.start();
     await restarted.poll();
-    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body === "补回的回答").length, 1);
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body.includes("补回的回答")).length, 1);
     assert.equal(restarted.snapshot().bubbles.some((bubble) => bubble.id === `b-${runId}-close`), false);
     assert.equal(restarted.snapshot().tasks.length, 0);
     assert.equal(memoryText(dataDir).includes("不该记住"), false);
@@ -63,7 +63,9 @@ describe("outcome projection", () => {
     kernel.runs.get(frontId).result_reason = "max-tokens";
     await agent.poll();
     await agent.postMessage("汇总一下", "t11-task");
-    kernel.complete(kernel.starts[kernel.starts.length - 1].returned.run_id, "TASK 汇总发票\n读报销\nSAY\n我去汇总");
+    kernel.pending(kernel.starts[kernel.starts.length - 1].returned.run_id, "start_task", {"title": "汇总发票", "instruction": "读报销"});
+    await agent.poll();
+    kernel.complete(kernel.starts[kernel.starts.length - 1].returned.run_id, "我去汇总");
     await agent.poll();
     const taskRun = kernel.starts[kernel.starts.length - 1].returned.run_id;
     kernel.runs.get(taskRun).status = "completed";
@@ -71,7 +73,7 @@ describe("outcome projection", () => {
     kernel.runs.get(taskRun).result_kind = "truncated";
     kernel.runs.get(taskRun).result_reason = "max-tokens";
     await agent.poll();
-    assert.equal(agent.snapshot().tasks.some((task) => /别执行/.test(`${task.title ?? ""}${task.status_line ?? ""}`)), false);
+    assert.equal(agent.snapshot().tasks.some((task) => (task.title ?? "").includes("别执行")), false);
     assert.equal(memoryText(dataDir).includes("不该记"), false);
     assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.id === `b-${frontId}-empty`).length, 0);
     assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.id === `b-${taskRun}-empty`).length, 0);
@@ -79,7 +81,7 @@ describe("outcome projection", () => {
     agent.close();
     const restarted = new PersonalAgent({ dataDir, kernel, now: () => new Date("2026-12-16T07:00:00.000Z") });
     await restarted.start();
-    assert.equal(restarted.snapshot().tasks.some((task) => /别执行/.test(`${task.title ?? ""}${task.status_line ?? ""}`)), false);
+    assert.equal(restarted.snapshot().tasks.some((task) => (task.title ?? "").includes("别执行")), false);
     assert.equal(memoryText(dataDir).includes("不该记"), false);
     assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.id === `b-${frontId}-empty`).length, 0);
     restarted.close();
@@ -89,13 +91,13 @@ describe("outcome projection", () => {
     const { agent, kernel, dataDir } = await openAgent();
     await agent.postMessage("第一轮", "t12-a");
     const first = kernel.starts[0].returned.run_id;
-    kernel.complete(first, "SAY\n同一句");
+    kernel.complete(first, "同一句");
     kernel.runs.get(first).result_kind = "message";
     kernel.runs.get(first).source_thread_id = "sess-t12";
     await agent.poll();
     await agent.postMessage("第二轮", "t12-b");
     const second = kernel.starts[1].returned.run_id;
-    kernel.complete(second, "SAY\n同一句");
+    kernel.complete(second, "同一句");
     kernel.runs.get(second).result_kind = "message";
     kernel.runs.get(second).source_thread_id = "sess-t12";
     await agent.poll();
@@ -107,17 +109,17 @@ describe("outcome projection", () => {
     kernel.pushItem(revised, {
       seq: 1,
       kind: "result",
-      body: { summary: "SAY\n第一版", evidence_event_ids: ["m-t12"], revision: 1 },
+      body: { summary: "第一版", evidence_event_ids: ["m-t12"], revision: 1 },
     });
     kernel.pushItem(revised, {
       seq: 2,
       kind: "result",
-      body: { summary: "SAY\n第三版", evidence_event_ids: ["m-t12"], revision: 3 },
+      body: { summary: "第三版", evidence_event_ids: ["m-t12"], revision: 3 },
     });
     kernel.pushItem(revised, {
       seq: 3,
       kind: "result",
-      body: { summary: "SAY\n第二版不该留下", evidence_event_ids: ["m-t12"], revision: 2 },
+      body: { summary: "第二版不该留下", evidence_event_ids: ["m-t12"], revision: 2 },
     });
     await agent.poll();
     kernel.pushThreadEvent("sess-t12", assistantLine("unknown-t12", "来源不明的同一句", undefined, "2026-12-18T04:00:00.000Z"));
@@ -149,7 +151,7 @@ describe("outcome projection", () => {
     kernel.pushItem(runId, {
       seq: 101,
       kind: "result",
-      body: { summary: "SAY\n分页回答", evidence_event_ids: ["m-t13"], revision: 1, result_kind: "message" },
+      body: { summary: "分页回答", evidence_event_ids: ["m-t13"], revision: 1, result_kind: "message" },
     });
     kernel.complete(runId, "");
     kernel.deliveryPage = 1;
@@ -217,7 +219,7 @@ describe("outcome projection", () => {
     const { agent, kernel, dataDir } = await openAgent();
     await agent.postMessage("看连续失败", "t14-dest");
     const runId = kernel.starts[0].returned.run_id;
-    kernel.complete(runId, "SAY\n收到");
+    kernel.complete(runId, "收到");
     kernel.runs.get(runId).result_kind = "message";
     await agent.poll();
     const destination = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "t14-dest").id;
@@ -298,7 +300,7 @@ describe("outcome projection", () => {
           chain_id: "front",
           executor_id: "inst-a",
           status: "completed",
-          result: { kind: "message", summary: "SAY\nHTTP 回答" },
+          result: { kind: "message", summary: "HTTP 回答" },
           questions: [],
         }));
         return;
@@ -307,7 +309,7 @@ describe("outcome projection", () => {
         response.setHeader("content-type", "application/json");
         response.end(JSON.stringify({
           cursor: 1,
-          items: [{ seq: 1, kind: "result", body: { summary: "SAY\nHTTP 回答", revision: 1 } }],
+          items: [{ seq: 1, kind: "result", body: { summary: "HTTP 回答", revision: 1 } }],
         }));
         return;
       }
@@ -379,7 +381,7 @@ class FakeKernel {
 
   async listExecutors() {
     return [
-      { id: "inst-a", label: "DSH", interactive: true, steer: false, continue: false, cancel: false, prompts: true },
+      { id: "inst-a", label: "DSH", interactive: true, steer: false, continue: false, cancel: false, prompts: true, client_tools: true },
     ];
   }
 
@@ -390,6 +392,7 @@ class FakeKernel {
       executor_id: input.executorId,
       status: "running",
       questions: [],
+      pending_calls: [],
     };
     this.runs.set(run.run_id, run);
     this.starts.push({ ...input, returned: run });
@@ -456,8 +459,35 @@ class FakeKernel {
     return null;
   }
 
-  async answerRun() {
+  async answerRun(runId, input) {
+    if (input?.callId) this.settleCall(runId, input.callId);
     return { status: "accepted" };
+  }
+
+  settleCall(runId, callId) {
+    const run = this.runs.get(runId);
+    if (!run) return;
+    run.pending_calls = (run.pending_calls ?? []).filter((call) => call.call_id !== callId);
+    if (run.pending_calls.length === 0 && run.status === "waiting_human" && (run.questions ?? []).length === 0) {
+      run.status = "running";
+      this.statusMoves.add(runId);
+    }
+  }
+
+  pending(runId, name, args) {
+    const run = this.runs.get(runId);
+    this.callSeq = (this.callSeq ?? 0) + 1;
+    const call = {
+      call_id: `call-${this.callSeq}`,
+      run_id: runId,
+      name,
+      arguments: args,
+      created_at: "2026-12-24T00:00:00.000Z",
+    };
+    run.status = "waiting_human";
+    run.pending_calls = [...(run.pending_calls ?? []), call];
+    this.statusMoves.add(runId);
+    return call;
   }
 
   async getAnswer() {
@@ -492,6 +522,7 @@ class FakeKernel {
     run.status = "completed";
     run.summary = summary;
     run.questions = [];
+    run.pending_calls = [];
     this.statusMoves.add(runId);
   }
 }

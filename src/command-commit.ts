@@ -108,59 +108,6 @@ export class CommandCommitter {
     });
   }
 
-  acceptDaily(bubbleId: string, attempt: AttemptRecord, keepOpen: boolean, flowId?: string): boolean {
-    let accepted = false;
-    this.store.transaction(() => {
-      const current = this.store.commandByBubble(bubbleId);
-      const unresolved = this.store.attempt(attempt.attempt_id);
-      if (!current || current.state === "cancelled" || !unresolved) return;
-      if (unresolved.state !== "submitting" && unresolved.state !== "reconciling") return;
-      const committed = this.store.commitAttempt(unresolved.attempt_id, unresolved.version, {
-        state: "accepted",
-        waiting_reason: null,
-        next_check_at: null,
-      });
-      if (!committed) return;
-      let payload = current.payload;
-      if (flowId) {
-        try {
-          payload = JSON.stringify({ ...(current.payload ? JSON.parse(current.payload) as Record<string, unknown> : {}), flowId });
-        } catch {
-          payload = JSON.stringify({ flowId });
-        }
-      }
-      this.store.updateCommand(current.command_id, { state: "accepted", waiting_reason: null, payload });
-      if (keepOpen) {
-        this.store.updateBubble(bubbleId, { turn_state: "reconciling", note: "配置已保存", waiting_reason: "reconciling" });
-      } else {
-        this.store.setTurn(bubbleId, "done");
-      }
-      accepted = true;
-    });
-    return accepted;
-  }
-
-  acceptDailyTry(bubbleId: string, attempt: AttemptRecord): boolean {
-    let accepted = false;
-    this.store.transaction(() => {
-      const current = this.store.command(attempt.command_id);
-      const unresolved = this.store.attempt(attempt.attempt_id);
-      const bubble = this.store.bubble(bubbleId);
-      if (!current || current.state === "cancelled" || !unresolved) return;
-      if (unresolved.state !== "submitting" && unresolved.state !== "reconciling") return;
-      const committed = this.store.commitAttempt(unresolved.attempt_id, unresolved.version, {
-        state: "accepted",
-        waiting_reason: null,
-        next_check_at: null,
-      });
-      if (!committed) return;
-      this.store.updateCommand(current.command_id, { state: "accepted", waiting_reason: null });
-      if (bubble && bubble.turn_state !== "cancelled") this.store.setTurn(bubbleId, "done");
-      accepted = true;
-    });
-    return accepted;
-  }
-
   markStartReconciling(bubbleId: string, note?: string): void {
     this.store.transaction(() => {
       const command = this.store.commandByBubble(bubbleId);
@@ -290,69 +237,6 @@ export class CommandCommitter {
       payload: patch.payload,
       executor_id: patch.executor_id,
       chain_id: patch.chain_id,
-    });
-  }
-
-  rejectDaily(bubbleId: string, attempt: AttemptRecord): void {
-    this.store.transaction(() => {
-      const command = this.store.commandByBubble(bubbleId);
-      const current = this.store.attempt(attempt.attempt_id) ?? attempt;
-      if (current.state === "submitting" || current.state === "reconciling") {
-        this.store.commitAttempt(current.attempt_id, current.version, {
-          state: "rejected",
-          waiting_reason: null,
-          next_check_at: null,
-        });
-      }
-      if (command && command.state !== "cancelled") {
-        this.store.updateCommand(command.command_id, { state: "rejected", waiting_reason: null });
-      }
-      this.store.setTurn(bubbleId, "done");
-    });
-  }
-
-  /** A conflicted retarget did not save config. The next step is the new card, not a retry of the stale address. */
-  closeDailyConflict(bubbleId: string, attempt: AttemptRecord): void {
-    this.store.transaction(() => {
-      const command = this.store.commandByBubble(bubbleId);
-      const current = this.store.attempt(attempt.attempt_id) ?? attempt;
-      if (current.state === "submitting" || current.state === "reconciling") {
-        this.store.commitAttempt(current.attempt_id, current.version, {
-          state: "rejected",
-          waiting_reason: null,
-          next_check_at: null,
-        });
-      }
-      this.store.setTurn(bubbleId, "done");
-      if (command && command.state !== "cancelled") {
-        this.store.updateCommand(command.command_id, { state: "rejected", waiting_reason: "conflict" });
-      }
-    });
-  }
-
-  requeueDaily(bubbleId: string, phrase: string): void {
-    this.store.transaction(() => {
-      const command = this.store.commandByBubble(bubbleId);
-      if (!command || command.state !== "rejected") return;
-      this.store.updateBubble(bubbleId, {
-        body: phrase,
-        turn_state: "pending",
-        note: null,
-        waiting_reason: null,
-      });
-      this.store.updateCommand(command.command_id, { state: "queued", waiting_reason: null });
-    });
-  }
-
-  holdDaily(bubbleId: string, attempt: AttemptRecord, note: string): void {
-    this.store.transaction(() => {
-      const latest = this.store.attempt(attempt.attempt_id) ?? attempt;
-      commitCheckingBackoff(this.store, this.now(), latest, "reconciling");
-      this.store.updateBubble(bubbleId, {
-        turn_state: "reconciling",
-        note,
-        waiting_reason: "checking",
-      });
     });
   }
 

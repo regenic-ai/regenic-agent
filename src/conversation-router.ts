@@ -1,18 +1,18 @@
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
 
-/** Conversation day rolls at 4am Asia/Shanghai. */
-export function chainDay(now: Date): string {
+/** Conversation day rolls at 4am in the user's time zone. */
+export function chainDay(now: Date, timeZone: string): string {
   const shifted = new Date(now.getTime() - 4 * 60 * 60 * 1000);
   return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Shanghai",
+    timeZone,
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
   }).format(shifted);
 }
 
-export function openFrontChain(createId: () => string, now: Date): { chainId: string; day: string } {
-  return { chainId: `front-${createId()}`, day: chainDay(now) };
+export function openFrontChain(createId: () => string, now: Date, timeZone: string): { chainId: string; day: string } {
+  return { chainId: `front-${createId()}`, day: chainDay(now, timeZone) };
 }
 
 /**

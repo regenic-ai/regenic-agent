@@ -1,6 +1,5 @@
-import { activityFactLabel, resultEvidenceIds, resultItemSummary, type RunItemView, type ThreadActivityFact, type ThreadSourceMessage } from "./kernel";
+import { activityFactLabel, resultEvidenceIds, type RunItemView, type ThreadActivityFact, type ThreadSourceMessage } from "./kernel";
 import { activityFactId, linkedMessageId, projectEntry, sourceMessageId, type EntryProjection } from "./projection";
-import { displayReply, parseAgentText, silentProtocol } from "./protocol";
 import { parseStartRequest } from "./start-request";
 import type { AgentStore, BubbleRecord, RunRecord } from "./store";
 
@@ -70,28 +69,20 @@ function readPlan(raw: string | null): ResultPlan {
 }
 
 function sayParts(text: string): string[] {
-  return parseAgentText(text).flatMap((action) => action.type === "say" ? [action.text] : []);
+  const body = text.trim();
+  if (!body || body === "QUIET") return [];
+  return [body];
 }
 
-/**
- * The folded record stays with the paragraph that came from it.
- * A multi-part answer keeps that record on its first paragraph.
- */
-function keptProtocolNote(body: string, raw: string | null | undefined): string | null {
-  if (!raw) return null;
-  const shown = displayReply(raw);
-  if (!shown.detail) return null;
-  if (shown.body === body) return shown.detail;
-  const first = parseAgentText(raw).find((action) => action.type === "say");
-  return first && first.text === body ? shown.detail : null;
-}
-
-/** A confirmed protocol message with no visible SAY and no execution receipt. */
-function pendingOperation(text: string): boolean {
-  const actions = parseAgentText(text);
-  if (actions.some((action) => action.type === "say" && action.text.trim())) return false;
-  return actions.some((action) =>
-    action.type === "ask" || action.type === "send" || action.type === "task" || action.type === "remember");
+function citedResult(item: RunItemView): { text: string; entry: string | null; revision: number } | null {
+  if (item.kind !== "result" || item.body.identity === "ambiguous") return null;
+  const entry = linkedMessageId(resultEvidenceIds(item));
+  const revision = resultRevision(item);
+  const summary = typeof item.body.summary === "string" ? item.body.summary : "";
+  if (summary.trim()) return { text: summary, entry, revision };
+  // A newer cited revision with no visible text withdraws the message.
+  if (entry && typeof item.body.revision === "number") return { text: "", entry, revision };
+  return null;
 }
 
 function resultRevision(item: RunItemView): number {
@@ -166,9 +157,9 @@ function legacyReplies(plan: ResultPlan): Reply[] {
 
 /** Persist each summary's own identity alongside the page cursor, including an unlinked first reply. */
 export function collectResults(run: RunRecord, items: RunItemView[]): { summary?: string; more?: string } {
-  const results = items.flatMap(item => {
-    const text = resultItemSummary(item);
-    return text ? [{ text, entry: linkedMessageId(resultEvidenceIds(item)), revision: resultRevision(item) }] : [];
+  const results = items.flatMap((item) => {
+    const cited = citedResult(item);
+    return cited ? [cited] : [];
   });
   if (!results.length) return {};
   const plan = readPlan(run.more_messages);
@@ -178,7 +169,7 @@ export function collectResults(run: RunRecord, items: RunItemView[]): { summary?
   for (const result of results) {
     const parts = sayParts(result.text);
     // A quiet result with no message id ends an empty wait. It does not hide another answer.
-    if (!result.entry && parts.length === 0 && silentProtocol(result.text)) {
+    if (!result.entry && parts.length === 0 && result.text.trim() === "QUIET") {
       const summaryVisible = sayParts(run.summary?.trim() ?? "").length > 0;
       if (!plan.messages && list.length === 0 && !summaryVisible) changed = true;
       continue;
@@ -233,11 +224,7 @@ export class MessageProjector {
     if (plan.messages) return plan.messages.length > 0 ? "visible" : "silent";
     const summary = run.summary?.trim() ?? "";
     if (!summary) return "missing";
-    if (sayParts(summary).length > 0) return "visible";
-    const actions = parseAgentText(summary);
-    if (actions.length > 0 && actions.every((action) => action.type === "quiet" || action.type === "note")) {
-      return "silent";
-    }
+    if (summary === "QUIET") return "silent";
     return "visible";
   }
 
@@ -373,82 +360,15 @@ export class MessageProjector {
     });
   }
 
-  /**
-   * A bound detail for this turn. It is not an answer and it does not run an action.
-   * QUIET leaves no bubble. NOTE and an operation without a receipt stay folded.
-   */
-  private keepSilentRecord(
-    id: string,
-    threadId: string,
-    message: ThreadSourceMessage,
-    kind: "quiet" | "note",
-  ): void {
-    if (kind === "quiet") {
-      if (this.store.bubble(id)) this.store.deleteBubble(id);
-      return;
-    }
-    this.keepBoundRecord(id, threadId, message, "");
-  }
-
-  private keepBoundRecord(id: string, threadId: string, message: ThreadSourceMessage, body: string): void {
-    this.store.setMeta(`fact_record:${id}`, "1");
-    this.store.setMeta(`fact_verified:${id}`, "1");
-    const existing = this.store.bubble(id);
-    const at = this.factAt(threadId, message.request_id, message.occurred_at, message.id)
-      ?? existing?.created_at
-      ?? this.stamp();
-    if (existing) {
-      if (existing.kind !== "source" || existing.role !== "system" || existing.body !== body || existing.note !== message.text || existing.created_at !== at) {
-        this.store.updateBubble(id, { kind: "source", role: "system", body, note: message.text, created_at: at });
-      }
-      return;
-    }
-    this.store.insertBubble({
-      id,
-      role: "system",
-      kind: "source",
-      body,
-      client_id: null,
-      task_id: null,
-      turn_state: "done",
-      note: message.text,
-      client_request_id: null,
-      steer_run_id: null,
-      start_request: null,
-      seq: null,
-      created_at: at,
-    });
-  }
-
   showSourceMessage(threadId: string, message: ThreadSourceMessage): void {
     if (!message.id || !message.text.trim()) return;
     const id = sourceMessageId(message.id);
     if (this.store.meta(`fact_text:${id}`) !== message.text) this.store.setMeta(`fact_text:${id}`, message.text);
-    const shown = displayReply(message.text);
     const existing = this.store.bubble(id);
-    // Source replay cannot downgrade a rendered answer to its raw protocol body.
-    if (this.store.meta(`rendered:${id}`) === "1") {
-      const note = existing ? keptProtocolNote(existing.body, message.text) : null;
-      if (existing && note && existing.note !== note) {
-        this.store.setMeta(`fact_record:${id}`, "1");
-        this.store.updateBubble(id, { note });
-      }
-      return;
-    }
+    if (this.store.meta(`rendered:${id}`) === "1") return;
     const associated = message.speaker === "assistant" && this.requestOwned(threadId, message.request_id);
     this.rememberFact(id, threadId, message.request_id, message.occurred_at, message.speaker);
-    if (associated && silentProtocol(message.text)) {
-      this.keepSilentRecord(id, threadId, message, silentProtocol(message.text)!);
-      return;
-    }
-    if (associated && pendingOperation(message.text)) {
-      this.keepBoundRecord(id, threadId, message, "没有执行回执，不会在这里执行。");
-      return;
-    }
-    // A visible SAY is the bubble. The raw protocol stays in the note and is not executed here.
-    const visible = associated && shown.body && shown.detail
-      ? shown
-      : { body: message.text, detail: null as string | null };
+    const visible = { body: message.text.replace(/\r\n/g, "\n").trim(), detail: null as string | null };
     if (this.store.meta(`fact_verified:${id}`) === "1") {
       const verified = this.store.bubble(id);
       if (verified && (verified.body !== visible.body || verified.note !== visible.detail)) {
@@ -576,29 +496,10 @@ export class MessageProjector {
       }
       if (speaker !== "assistant" || !owned) continue;
       const text = this.store.meta(`fact_text:${bubble.id}`) || bubble.body;
-      const source: ThreadSourceMessage = {
-        id: eventId,
-        text,
-        request_id: requestId,
-        occurred_at: occurredAt,
-        speaker: "assistant",
-      };
-      const silent = silentProtocol(text);
-      if (silent) {
-        this.keepSilentRecord(bubble.id, thread, source, silent);
-        continue;
-      }
-      if (pendingOperation(text)) {
-        this.keepBoundRecord(bubble.id, thread, source, "没有执行回执，不会在这里执行。");
-        continue;
-      }
-      const shown = displayReply(text);
-      const body = shown.detail && shown.body ? shown.body : text;
-      const note = shown.detail && shown.body ? shown.detail : null;
+      const body = text.replace(/\r\n/g, "\n").trim();
       this.store.setMeta(`fact_verified:${bubble.id}`, "1");
-      if (note) this.store.setMeta(`fact_record:${bubble.id}`, "1");
-      if (bubble.kind !== "text" || bubble.role !== "agent" || bubble.body !== body || bubble.note !== note || bubble.created_at !== at) {
-        this.store.updateBubble(bubble.id, { kind: "text", role: "agent", body, note, created_at: at });
+      if (bubble.kind !== "text" || bubble.role !== "agent" || bubble.body !== body || bubble.note !== null || bubble.created_at !== at) {
+        this.store.updateBubble(bubble.id, { kind: "text", role: "agent", body, note: null, created_at: at });
       }
     }
   }
@@ -646,11 +547,9 @@ export class MessageProjector {
     this.store.setMeta(`fact_verified:${id}`, "1");
     const existing = this.store.bubble(id);
     const at = position ?? existing?.created_at ?? this.stamp();
-    const note = keptProtocolNote(body, existing?.note);
-    if (note) this.store.setMeta(`fact_record:${id}`, "1");
     if (existing) {
-      if (existing.body !== body || existing.kind !== "text" || existing.role !== "agent" || existing.note !== note || existing.task_id !== taskId || existing.created_at !== at) {
-        this.store.updateBubble(id, { body, kind: "text", role: "agent", note, task_id: taskId, created_at: at });
+      if (existing.body !== body || existing.kind !== "text" || existing.role !== "agent" || existing.note !== null || existing.task_id !== taskId || existing.created_at !== at) {
+        this.store.updateBubble(id, { body, kind: "text", role: "agent", note: null, task_id: taskId, created_at: at });
       }
       return;
     }

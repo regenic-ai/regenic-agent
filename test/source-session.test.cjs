@@ -27,15 +27,15 @@ describe("source session", () => {
     assert.equal(scheduledPrompt("每天提醒我"), null);
   });
 
-  it("offers the raw record only when it carries more than SAY", () => {
-    assert.deepEqual(sourceReply("SAY\n日报正文"), { text: "日报正文", record: false });
-    assert.deepEqual(sourceReply("SAY\n正文\nNOTE\n内部"), { text: "正文", record: true });
-    assert.equal(sourceReply("普通句子"), null);
+  it("shows the source line as written", () => {
+    assert.deepEqual(sourceReply("日报正文"), { text: "日报正文", record: false });
+    assert.deepEqual(sourceReply("SAY\n正文\nNOTE\n内部"), { text: "SAY\n正文\nNOTE\n内部", record: false });
+    assert.deepEqual(sourceReply("普通句子"), { text: "普通句子", record: false });
   });
 
   it("projects speaker, time, reply and reminder on unbound sources only", () => {
     const reply = projectEntry({
-      id: "b-src-1", kind: "source", body: "SAY\n日报", threadId: "dsh:s", verified: false,
+      id: "b-src-1", kind: "source", body: "日报", threadId: "dsh:s", verified: false,
       speaker: "assistant", occurredAt: "2026-12-24T01:00:00.000Z",
     });
     assert.equal(reply.association, "unbound");
@@ -64,7 +64,7 @@ describe("source session", () => {
     projection: { speaker: "other", occurred_at: at(minutes), scheduled: { at: at(minutes), title: "每日调研", count: 1 } },
   });
   const step = (id, minutes, label) => ({ id, kind: "activity", body: "来源会话 · " + label, projection: { occurred_at: at(minutes) } });
-  const report = (id, minutes, text) => ({ id, kind: "source", body: "SAY\n" + text, projection: { speaker: "assistant", reply: text, occurred_at: at(minutes) } });
+  const report = (id, minutes, text) => ({ id, kind: "source", body: "" + text, projection: { speaker: "assistant", reply: text, occurred_at: at(minutes) } });
   const runsOf = (html) => [...html.matchAll(/<details class="source-run is-(\w+)" data-progress="([^"]+)"( open)?>/g)]
     .map((match) => ({ state: match[1], key: match[2], open: !!match[3] }));
 
@@ -119,7 +119,7 @@ describe("source session", () => {
 
   it("links only http urls and escapes the rest", () => {
     const html = renderSourceSession([
-      { id: "new", kind: "source", body: "SAY\nx", projection: {
+      { id: "new", kind: "source", body: "x", projection: {
         speaker: "assistant",
         reply: "见 [来源](https://example.com/a?b=1&c=\"2\") 与 [坏](javascript:alert(1)) <b>",
       } },

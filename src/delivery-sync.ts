@@ -1,6 +1,5 @@
-import { dailyRequest, dailyTitleKey } from "./daily";
+import { scheduleTitleKey } from "./schedule-projector";
 import type { ScheduleDelivery } from "./kernel";
-import { displayReply } from "./protocol";
 import type { AgentStore, BubbleRecord } from "./store";
 
 /** Reads after a non-empty page. One page is not proof that the feed has settled. */
@@ -63,8 +62,8 @@ export class DeliverySync {
         return;
       }
       if (revision === (existing.revision ?? 0)) {
-        const storedVisible = displayReply(existing.body ?? "").body.trim();
-        const incomingVisible = displayReply(body).body.trim();
+        const storedVisible = (existing.body ?? "").trim();
+        const incomingVisible = body.trim();
         if (storedVisible || !incomingVisible) {
           if (identity) this.store.updateDelivery(key, { message_id: identity });
           return;
@@ -117,13 +116,13 @@ export class DeliverySync {
       if (!body) continue;
       // Unattended flows use REPLY as a standalone header. Routing and
       // disposition come exclusively from the delivery record.
-      const visible = displayReply(body.replace(/^REPLY[ \t]*\r?\n/, "")).body.trim();
+      const visible = body.replace(/^REPLY[ \t]*\r?\n/, "").trim();
       if (!visible) continue;
       if (row.app_id && row.app_id !== "regenic.agent") continue;
       if (this.held(row)) continue;
       const target = this.resolve(row.destination_id, row.schedule_id);
       if (!target.known) continue;
-      const title = this.store.meta(dailyTitleKey(row.schedule_id))?.trim() || "";
+      const title = this.store.meta(scheduleTitleKey(row.schedule_id))?.trim() || "";
       const citation = deliveryCitation(title, row.request_id, target.bubble);
       const text = row.result_kind === "truncated"
         ? cited(`${visible}\n回答已截断`, citation)
@@ -147,7 +146,7 @@ export class DeliverySync {
     if (row.app_id && row.app_id !== "regenic.agent") return;
     const target = this.resolve(row.destination_id, row.schedule_id);
     if (!target.known) return;
-    const title = this.store.meta(dailyTitleKey(row.schedule_id))?.trim() || "定时任务";
+    const title = this.store.meta(scheduleTitleKey(row.schedule_id))?.trim() || "定时任务";
     const reason = row.body?.trim() || "failed";
     const earlier = this.failureStreak(row) > 0;
     const body = earlier
@@ -242,8 +241,6 @@ function holdKey(row: {
 }
 
 function deliveryCitation(title: string, requestId: string | null | undefined, bubble: BubbleRecord | null): string | null {
-  const request = bubble?.body.trim() ?? "";
-  if (request && dailyRequest(request)) return request;
   return title || verifiedRequest(requestId, bubble);
 }
 

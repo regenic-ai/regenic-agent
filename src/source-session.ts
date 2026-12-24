@@ -30,7 +30,6 @@ export function renderSourceSession(
   const TRIGGER_JOIN = 5 * 60000;
   const REPLY_GAP = 30 * 60000;
   const IDLE_GAP = 3 * 60 * 60000;
-  const protocol = /(^|\n)(?:SAY|NOTE|QUIET|ASK|SEND|TASK|REMEMBER)(?:\n| )/;
   const noise = /(?:step\/(?:start|end)|delivery-accepted|job\/(?:registered|settled)|retry-started|assistant\/attempt)$/;
   const clock = typeof now === "number" ? now : Date.now();
   const when = (entry: Entry) => {
@@ -127,8 +126,7 @@ export function renderSourceSession(
     if (projection.speaker === "assistant") {
       const time = when(entry);
       if (run.replies.length && run.end !== null && time !== null && time - run.end > REPLY_GAP) begin();
-      if (projection.reply || !protocol.test(entry.body)) run.replies.push(entry);
-      else run.notes.push(entry);
+      run.replies.push(entry);
     } else {
       run.others.push(entry);
     }
@@ -186,7 +184,7 @@ export function renderSourceSession(
         + (raw ? rawRecord(entry.id, raw, "原始记录") : "") + "</article>";
     }).join("");
     const others = item.others.map((entry) => {
-      const raw = entry.projection && entry.projection.fold_note || protocol.test(String(entry.note || "")) ? String(entry.note || "") : "";
+      const raw = entry.projection && entry.projection.fold_note ? String(entry.note || "") : "";
       return '<div class="source-quote"><div class="source-text">' + rich(entry.body) + "</div>"
         + (raw ? rawRecord(entry.id, raw, "原始记录") : "") + "</div>";
     }).join("");

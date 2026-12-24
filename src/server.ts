@@ -61,7 +61,7 @@ async function handle(
       return;
     }
     const body = request.method === "POST" ? await readJson(request) : {};
-    const card = url.pathname.match(/^\/api\/cards\/([^/]+)\/(answer|confirm|cancel|dismiss|release|leave)$/);
+    const card = url.pathname.match(/^\/api\/cards\/([^/]+)\/(answer|confirm|cancel|dismiss|continue|release|leave)$/);
     if (request.method === "POST" && url.pathname === "/api/messages") {
       await agent.acceptMessages(messageList(body), stringField(body.conversation_id) || undefined);
       send(response, 201, agent.snapshot());
@@ -113,6 +113,41 @@ async function handle(
     }
     if (request.method === "POST" && url.pathname === "/api/executor") {
       await agent.switchExecutor(stringField(body.executor_id));
+      send(response, 200, agent.snapshot());
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/memory") {
+      await agent.saveMemory(memoryDraft(body));
+      send(response, 200, agent.snapshot());
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/memory/preview") {
+      send(response, 200, { preview: agent.promptPreview(memoryDraft(body)) });
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/memory/forget") {
+      await agent.forgetMemory(stringField(body.id));
+      send(response, 200, agent.snapshot());
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/schedules") {
+      await agent.listSchedules();
+      send(response, 200, agent.snapshot());
+      return;
+    }
+    const schedule = url.pathname.match(/^\/api\/schedules\/([^/]+)\/(try|enabled|history)$/);
+    if (request.method === "POST" && schedule?.[1] && schedule[2] === "try") {
+      await agent.trySchedule(decodeURIComponent(schedule[1]));
+      send(response, 200, agent.snapshot());
+      return;
+    }
+    if (request.method === "POST" && schedule?.[1] && schedule[2] === "enabled") {
+      await agent.setScheduleEnabled(decodeURIComponent(schedule[1]), body.enabled === true);
+      send(response, 200, agent.snapshot());
+      return;
+    }
+    if (request.method === "POST" && schedule?.[1] && schedule[2] === "history") {
+      await agent.showScheduleHistory(decodeURIComponent(schedule[1]));
       send(response, 200, agent.snapshot());
       return;
     }
@@ -175,6 +210,12 @@ function answersOf(value: unknown): QuestionAnswer[] {
 
 function stringField(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
+}
+
+function memoryDraft(body: Record<string, unknown>): Partial<Record<"role" | "about" | "rules" | "log", string>> {
+  return Object.fromEntries(["role", "about", "rules", "log"]
+    .filter((key) => typeof body[key] === "string")
+    .map((key) => [key, body[key] as string]));
 }
 
 function messageList(body: Record<string, unknown>): Array<{ text: string; clientId: string; scheduleRef?: string }> {

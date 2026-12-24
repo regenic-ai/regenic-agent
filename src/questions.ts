@@ -19,7 +19,7 @@ export interface QuestionAnswer {
 }
 
 export interface QuestionPayload {
-  source: "run" | "protocol" | "daily" | "schedule";
+  source: "run" | "schedule";
   proposal_id?: string;
   operation_id?: string;
   version?: number;
@@ -66,29 +66,6 @@ export function questionItems(payload: {
     multi: false,
     custom: options.length === 0,
   }];
-}
-
-/** Text protocol: options are a single choice. No options means a free-text answer. */
-export function protocolQuestion(prompt: string, options: readonly string[]): QuestionItem {
-  const choices = options.map((option) => option.trim()).filter((option) => option.length > 0);
-  return {
-    id: "choice",
-    prompt,
-    options: choices,
-    multi: false,
-    custom: choices.length === 0,
-  };
-}
-
-export function protocolFollowUp(items: readonly QuestionItem[], answers: readonly QuestionAnswer[]): string {
-  const body = items.map((item) => {
-    const answer = answers.find((entry) => entry.id === item.id);
-    const parts = [...(answer?.selected ?? [])];
-    const custom = answer?.custom?.trim();
-    if (custom) parts.push(custom);
-    return `${item.prompt}\n答案：${parts.join("、") || "（空）"}`;
-  }).join("\n\n");
-  return `用户回答了这个问题：\n${body}\n请按文字协议继续这项任务。`;
 }
 
 /** Returns the reasons a card should stay open. An empty list is safe to submit. */

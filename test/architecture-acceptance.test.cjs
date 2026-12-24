@@ -228,10 +228,10 @@ class FakeKernel {
 
   async listExecutors() {
     return [
-      { id: "inst-a", label: "DSH", interactive: true, steer: false, continue: false, cancel: false, prompts: true },
-      { id: "inst-b", label: "Cursor", interactive: true, steer: true, continue: true, cancel: true, prompts: true },
+      { id: "inst-a", label: "DSH", interactive: true, steer: false, continue: false, cancel: false, prompts: true, client_tools: true },
+      { id: "inst-b", label: "Cursor", interactive: true, steer: true, continue: true, cancel: true, prompts: true, client_tools: true },
       ...this.extraExecutors.map((id) => (
-        { id, label: id, interactive: true, steer: true, continue: true, cancel: true, prompts: true }
+        { id, label: id, interactive: true, steer: true, continue: true, cancel: true, prompts: true, client_tools: true }
       )),
     ].filter((item) => !this.offline.has(item.id));
   }
@@ -250,6 +250,7 @@ class FakeKernel {
       executor_id: input.executorId,
       status: "running",
       questions: [],
+      pending_calls: [],
     };
     this.runs.set(run.run_id, run);
     this.starts.push({ ...input, returned: run });
