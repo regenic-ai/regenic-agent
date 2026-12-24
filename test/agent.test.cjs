@@ -135,6 +135,89 @@ describe("personal agent", () => {
       assert.match(agent.snapshot().cards.find((item) => item.id === card.id).payload.notice, /无法确认/);
       await agent.poll();
       assert.equal(agent.snapshot().cards.find((item) => item.id === card.id).status, "open");
+      assert.match(agent.snapshot().cards.find((item) => item.id === card.id).payload.notice, /无法确认/);
+      assert.deepEqual(agent.snapshot().cards.find((item) => item.id === card.id).payload.answer, [
+        { id: "decision", selected: ["create"] },
+      ]);
+    } finally { agent.close(); }
+  });
+
+  it("reconciles an uncertain schedule confirmation before offering a retry", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    const proposal = {
+      status: "needs_confirmation",
+      operation_id: "op-reconciled",
+      proposal_id: "prop-reconciled",
+      version: 1,
+      question: "Create this schedule?",
+      choices: [{ id: "create", label: "Create" }],
+    };
+    kernel.scheduleTools = async () => true;
+    kernel.listScheduleOperations = async () => [proposal];
+    kernel.resolveScheduleProposal = async () => { throw new Error("response lost"); };
+    kernel.getScheduleOperation = async (operationId) => ({
+      status: "committed",
+      operation_id: operationId,
+      tool: "create_schedule",
+      schedule_id: "flow-reconciled",
+      title: "Reconciled schedule",
+      version: 2,
+    });
+    const agent = new PersonalAgent({ dataDir, kernel });
+    await agent.start();
+    try {
+      await agent.postMessage("创建定时任务", "reconciled-confirm");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.runs.get(runId).status = "completed";
+      kernel.runs.get(runId).summary = "需要确认";
+      kernel.runs.get(runId).result_kind = "message";
+      await agent.poll();
+      await agent.poll();
+      const card = agent.snapshot().cards.find((item) => item.question_id === "prop-reconciled");
+      assert.ok(card);
+      assert.equal(card.payload.operation_id, "op-reconciled");
+      await agent.answer(card.id, [{ id: "decision", selected: ["create"] }]);
+      assert.equal(agent.snapshot().cards.find((item) => item.id === card.id).status, "done");
+      assert.equal(agent.snapshot().cards.some((item) =>
+        item.type === "schedule" && item.payload.schedule_id === "flow-reconciled"), true);
+      assert.equal(agent.snapshot().cards.find((item) => item.id === card.id).payload.notice, null);
+    } finally { agent.close(); }
+  });
+
+  it("expires an operation-keyed confirmation after a terminal receipt", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    let receipt = {
+      status: "needs_confirmation",
+      operation_id: "op-only-confirmation",
+      version: 1,
+      question: "Confirm the schedule?",
+      choices: [{ id: "create", label: "Create" }],
+    };
+    kernel.scheduleTools = async () => true;
+    kernel.listScheduleOperations = async () => [receipt];
+    const agent = new PersonalAgent({ dataDir, kernel });
+    await agent.start();
+    try {
+      await agent.postMessage("创建定时任务", "operation-confirm");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.runs.get(runId).status = "completed";
+      kernel.runs.get(runId).summary = "需要确认";
+      kernel.runs.get(runId).result_kind = "message";
+      await agent.poll();
+      await agent.poll();
+      const card = agent.snapshot().cards.find((item) => item.question_id === "op-only-confirmation");
+      assert.ok(card);
+      receipt = {
+        status: "committed",
+        operation_id: "op-only-confirmation",
+        tool: "create_schedule",
+        schedule_id: "flow-operation-only",
+        version: 2,
+      };
+      await agent.poll();
+      assert.equal(agent.snapshot().cards.find((item) => item.id === card.id).status, "expired");
     } finally { agent.close(); }
   });
 
@@ -250,6 +333,8 @@ describe("personal agent", () => {
       assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("报告发送至其他对话")), true);
       assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("当前对话")), false);
       const page = agentPageHtml();
+      assert.match(page, /schedule-compose/);
+      assert.match(page, /scheduleDraftRef/);
       assert.match(page, /立即试跑/);
       assert.match(page, /执行历史/);
       assert.match(page, /报告发送至：/);

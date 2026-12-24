@@ -28,6 +28,7 @@ export function renderScheduleCard(
     : "暂停定时任务" + named;
   const actions = payload.schedule_id
     ? '<div class="card-actions">'
+      + '<button class="quiet" data-act="schedule-compose"' + refAttr + ' data-schedule-title="' + escapeAttr(title) + '" type="button">继续追问</button>'
       + '<button data-act="schedule-act"' + refAttr + ' data-text="' + escapeAttr("立即试跑定时任务" + named) + '" type="button">立即试跑</button>'
       + '<button class="quiet" data-act="schedule-act"' + refAttr + ' data-text="' + escapeAttr("修改定时任务" + named) + '" type="button">修改</button>'
       + '<button class="quiet" data-act="schedule-act"' + refAttr + ' data-text="' + escapeAttr(pauseText) + '" type="button">' + pauseLabel + "</button>"

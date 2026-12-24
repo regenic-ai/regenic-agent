@@ -1241,6 +1241,26 @@ export class PersonalAgent {
           this.store.updateCard(card.id, { status: "done" });
         }
       } catch {
+        const run = card.run_id ? this.store.run(card.run_id) : undefined;
+        if (payload.operation_id && this.kernel.getScheduleOperation) {
+          try {
+            const receipt = await this.kernel.getScheduleOperation(payload.operation_id);
+            if (receipt) {
+              if (run) this.showScheduleReceipt(run, receipt);
+              if (receipt.status === "checking") {
+                this.store.updateCard(card.id, { status: "checking" });
+                this.saveQuestion(card.id, { notice: "提交结果暂时无法确认，正在核对" });
+                return;
+              }
+              if (receipt.status !== "needs_confirmation" && receipt.status !== "needs_input") {
+                this.store.updateCard(card.id, { status: "done" });
+                return;
+              }
+            }
+          } catch {
+            // Keep the original confirmation open when even reconciliation is unavailable.
+          }
+        }
         this.store.updateCard(card.id, { status: "open" });
         this.saveQuestion(card.id, { notice: "提交结果暂时无法确认，请重试或稍后核对" });
       }
@@ -3044,6 +3064,7 @@ export class PersonalAgent {
       const questionPayload = {
         source: "schedule",
         proposal_id: receipt.proposal_id,
+        operation_id: receipt.operation_id,
         version: receipt.version,
         task_id: null,
         chain_id: run.chain_id,
@@ -3062,9 +3083,14 @@ export class PersonalAgent {
       const existing = this.store.cards().find((card) =>
         card.type === "question" && card.question_id === proposalId && this.readQuestion(card).source === "schedule");
       if (existing) {
+        const current = this.readQuestion(existing);
         this.store.updateCard(existing.id, {
           status: "open",
-          payload: JSON.stringify(questionPayload),
+          payload: JSON.stringify({
+            ...questionPayload,
+            notice: current.notice,
+            ...(current.answer ? { answer: current.answer } : {}),
+          }),
         });
         this.store.updateBubble(existing.bubble_id, { body: prompt });
         return;
@@ -3164,11 +3190,12 @@ export class PersonalAgent {
   }
 
   private expireScheduleProposal(receipt: ScheduleToolReceipt): void {
-    const proposalId = receipt.proposal_id;
-    if (!proposalId) return;
+    const ids = new Set([receipt.proposal_id, receipt.operation_id].filter((id): id is string => Boolean(id)));
     for (const card of this.store.cards()) {
-      if (card.type !== "question" || card.question_id !== proposalId) continue;
-      if (card.status === "open" || card.status === "continuing") this.store.updateCard(card.id, { status: "expired" });
+      if (card.type !== "question" || !card.question_id || !ids.has(card.question_id)) continue;
+      if (card.status !== "done" && card.status !== "expired" && card.status !== "cancelled") {
+        this.store.updateCard(card.id, { status: "expired" });
+      }
     }
   }
 
@@ -3514,6 +3541,7 @@ export class PersonalAgent {
         ? parsed.source
         : "run",
       ...(typeof parsed.proposal_id === "string" ? { proposal_id: parsed.proposal_id } : {}),
+      ...(typeof parsed.operation_id === "string" ? { operation_id: parsed.operation_id } : {}),
       ...(typeof parsed.version === "number" ? { version: parsed.version } : {}),
       task_id: parsed.task_id ?? null,
       chain_id: parsed.chain_id ?? null,

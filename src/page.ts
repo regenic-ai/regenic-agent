@@ -140,6 +140,7 @@ ${AGENT_PAGE_CSS}  </style>
     <div class="composer-bottom">
       <div class="composer-tools">
         <select id="executor" aria-label="选择执行器" hidden></select>
+        <button id="schedule-scope" class="quiet" type="button" hidden></button>
         <span class="composer-hint">Enter 发送 · Shift + Enter 换行</span>
         <span id="send-wait" class="note" role="status">正在连接…</span>
       </div>
@@ -197,6 +198,15 @@ ${AGENT_PAGE_CSS}  </style>
     let known = [];
     let outgoing = [];
     let ready = false;
+    let scheduleDraftRef = "";
+    const scheduleScope = document.querySelector("#schedule-scope");
+    const clearScheduleScope = () => {
+      scheduleDraftRef = "";
+      scheduleScope.hidden = true;
+      scheduleScope.textContent = "";
+      draft.placeholder = "交代一件事…";
+    };
+    scheduleScope.onclick = clearScheduleScope;
     document.querySelector("#composer").onsubmit = (event) => {
       event.preventDefault();
       const text = draft.value.trim();
@@ -204,11 +214,13 @@ ${AGENT_PAGE_CSS}  </style>
       outgoing.push({
         clientId: crypto.randomUUID(),
         text,
+        ...(scheduleDraftRef ? { scheduleRef: scheduleDraftRef } : {}),
         failed: false,
         inflight: false,
         acked: false,
         saved: false,
       });
+      clearScheduleScope();
       draft.value = "";
       fitDraft();
       renderOutgoing();
@@ -364,6 +376,17 @@ ${AGENT_PAGE_CSS}  </style>
         return;
       }
       const card = button.closest("[data-card]");
+      if (button.dataset.act === "schedule-compose") {
+        const scheduleRef = (button.dataset.scheduleRef || "").trim();
+        if (!scheduleRef) return;
+        const title = (button.dataset.scheduleTitle || "定时任务").trim();
+        scheduleDraftRef = scheduleRef;
+        scheduleScope.textContent = "关于「" + title + "」 ×";
+        scheduleScope.hidden = false;
+        draft.placeholder = "继续追问或修改这个定时任务…";
+        draft.focus();
+        return;
+      }
       if (button.dataset.act === "suggest" || button.dataset.act === "schedule-act") {
         const text = (button.dataset.text || "").trim();
         if (!text || !ready) return;

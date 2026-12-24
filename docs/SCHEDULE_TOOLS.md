@@ -10,7 +10,7 @@
 
 1. **Route once.** In `src/command-service.ts` and `src/agent.ts` choose a single writer before enqueue. Persist the negotiated mode across retries. With `schedule_tools_v1` send the original utterance through the ordinary run. Bypass `dailyRequest()` and automatic daily creation. Keep explicit legacy commands behind the old mode. A failed tool call never falls through to legacy creation.
 2. **Bind context.** The application supplies the origin reference, time zone preference and selected task reference to Core. The model interprets language. Core verifies scope, resolves trusted IDs and injects tool availability on new turns, continued threads and steers. Do not copy tokens or private metadata into model text. Preserve the origin across executor switches.
-3. **Consume typed outcomes.** Add a schedule projection module alongside `message-projector.ts`. Extend `kernel-port.ts` and `kernel.ts` with receipt lookup and proposal resolution using the shared schema. Persist operation, proposal/version, task reference, origin, normalized schedule, enabled state and destination. Keep `agent.ts` responsible for coordination. `command-commit.ts` and `receipt-reconciler.ts` persist and reconcile the same operation across restart. No second write from a tool event.
+3. **Consume typed outcomes.** Extend `kernel-port.ts` and `kernel.ts` with receipt lookup and proposal resolution using the shared schema. Persist the latest receipts in `AgentStore` metadata under `schedule-ops:*`; `agent.ts` projects them and reconciles uncertain operations through Core's operation lookup across restart. No second write comes from a tool event.
 4. **Render one card.** In `page.ts` key the card by operation ID. Deduplicate replayed receipts. Bind answers to the proposal ID and version. Preserve scroll, drafts and expanded activity. Keep the visible report in the message projector and tool activity in the progress view. Model prose alone cannot promote a card to success.
 5. **Recover reports.** Reuse `delivery-sync.ts` and `delivery-state.ts`. Resolve legacy destination IDs as before. Persist by delivery key before advancing the page cursor. Defer unknown destinations. A report is separate from setup and a trial. When a report arrives, show the task card with follow-up, edit, pause and history. Quiet results stay in history. Cancellation suppresses late reminders. Follow-ups carry the selected task reference into the next tool-enabled conversation. An open confirmation stays a question until the user chooses; listing operations must not turn it into a saved card.
 
@@ -35,7 +35,7 @@
 
 1. **路由。** 在 `command-service.ts` 和 `agent.ts` 入队前确定工具模式或兼容模式，随命令持久化。工具模式把原话交给模型，绕过固定句式识别。工具失败不能再从旧路径创建。确认按钮提交结构化选择，不能依赖本地化按钮文案。
 2. **上下文。** 提交来源引用、时区偏好和选中的任务引用。Core 校验绑定并在新对话、续接和追加时刷新能力。切换执行器不改变原任务去向。不向模型传入令牌。
-3. **投影。** 由 `schedule-projector.ts` 把回执投影成任务卡。通过 `kernel-port.ts` 和 `kernel.ts` 查询操作、提交确认。保存操作、方案版本、任务、来源与目标。`command-commit.ts` 和 `receipt-reconciler.ts` 负责重启对账。`agent.ts` 只协调，不再次创建。
+3. **投影。** 通过 `kernel-port.ts` 和 `kernel.ts` 查询操作、提交确认。`agent.ts` 将最新回执保存到 `AgentStore` 的 `schedule-ops:*` 元数据并投影成任务卡；不确定操作通过 Core 操作查询跨重启对账，不再次创建。
 4. **交互。** `schedule-card.ts` 展示标题、周期、下次执行、投递位置和试跑、修改、暂停、历史入口。`page.ts` 按操作 ID 更新同一张卡。缺信息先问，待确认展示差异，核对中允许继续聊天，提交成功展示实际配置。冲突使旧卡失效并刷新选择。拒绝或能力缺失提供修正或自动化入口。只有模型口头承诺时标为未确认。保留滚动位置、草稿和展开状态。
 5. **补收。** 继续使用 `delivery-sync.ts` 和 `delivery-state.ts`。投递先落库再推进游标，未知归属暂存。创建、试跑、正式报告分开。报告到达后给出追问、修改、暂停和历史入口。无变化不打扰，取消后不补发提醒。后续操作携带选定任务引用，改投不改变暂停状态。待确认回执在用户选择前保持问题卡，查询操作不能把它显示成已保存。
 
