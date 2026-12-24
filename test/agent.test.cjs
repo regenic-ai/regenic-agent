@@ -36,6 +36,155 @@ describe("personal agent", () => {
     } finally { agent.close(); }
   });
 
+  it("submits a schedule confirmation by Core choice id", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    const decisions = [];
+    kernel.scheduleTools = async () => true;
+    kernel.listScheduleOperations = async () => [{
+      status: "needs_confirmation",
+      operation_id: "op-confirm",
+      proposal_id: "prop-1",
+      version: 2,
+      question: "A similar schedule already exists.",
+      choices: [
+        { id: "keep", label: "Keep the existing schedule" },
+        { id: "create", label: "Create another schedule" },
+        { id: "cancel", label: "Cancel" },
+      ],
+    }];
+    kernel.resolveScheduleProposal = async (proposalId, input) => {
+      decisions.push({ proposalId, ...input });
+      return { status: "committed", operation_id: "op-confirm", tool: "create_schedule", timezone: "Asia/Shanghai" };
+    };
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await agent.start();
+    try {
+      await agent.postMessage("每天早上九点帮我调研 Regenic", "spoken-confirm");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.runs.get(runId).status = "completed";
+      kernel.runs.get(runId).summary = "需要确认";
+      kernel.runs.get(runId).result_kind = "message";
+      await agent.poll();
+      await agent.poll();
+      const card = agent.snapshot().cards.find((item) => item.type === "question" && item.status === "open");
+      assert.ok(card);
+      assert.deepEqual(card.payload.items[0].options, ["keep", "create", "cancel"]);
+      assert.equal(card.payload.items[0].option_labels.create, "另建一条");
+      await agent.answer(card.id, [{ id: "decision", selected: ["create"] }]);
+      assert.deepEqual(decisions, [{ proposalId: "prop-1", decision: "create", version: 2 }]);
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("已保存定时任务")), true);
+      const saved = agent.snapshot().cards.find((item) => item.type === "schedule");
+      assert.ok(saved);
+      assert.equal(saved.payload.operation_id, "op-confirm");
+      assert.equal(saved.payload.timezone, "Asia/Shanghai");
+    } finally { agent.close(); }
+  });
+
+  it("retires a protocol ask after Core already issued a schedule proposal", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    kernel.scheduleTools = async () => true;
+    kernel.listScheduleOperations = async () => [{
+      status: "rejected",
+      operation_id: "op-declined",
+      proposal_id: "pr-declined",
+      tool: "create_schedule",
+      message: "The proposal was cancelled. Nothing was created.",
+    }];
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await agent.start();
+    try {
+      await agent.postMessage("每天早上九点帮我调研 Regenic", "spoken-protocol");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.complete(runId, "ASK\n系统里已有相似任务，你想怎么处理？\n- 保留现有任务\n- 另建一条\n- 取消");
+      await agent.poll();
+      await agent.poll();
+      const protocol = agent.snapshot().cards.find((card) => card.type === "question" && card.payload.source === "protocol");
+      assert.ok(protocol);
+      assert.equal(protocol.status, "expired");
+    } finally { agent.close(); }
+  });
+
+  it("does not intercept a legacy daily choice phrase in schedule tool mode", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    const flows = [];
+    kernel.scheduleTools = async () => true;
+    kernel.ensureDailyFlow = async (flow) => { flows.push(flow); };
+    kernel.listScheduleOperations = async () => [];
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await agent.start();
+    try {
+      await agent.postMessage("另建一条", "tool-mode-create");
+      assert.equal(flows.length, 0);
+      assert.equal(kernel.starts.length, 1);
+      assert.match(kernel.starts[0].task, /另建一条/);
+    } finally { agent.close(); }
+  });
+
+  it("marks a model schedule claim without a Core receipt as unconfirmed", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    kernel.scheduleTools = async () => true;
+    kernel.listScheduleOperations = async () => [];
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await agent.start();
+    try {
+      await agent.postMessage("每天早上九点帮我调研 Regenic", "spoken-unconfirmed");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.runs.get(runId).status = "completed";
+      kernel.runs.get(runId).summary = "已保存定时任务，每天九点执行。";
+      kernel.runs.get(runId).result_kind = "message";
+      await agent.poll();
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("未确认创建")), true);
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("报告会回到当前对话")), false);
+    } finally { agent.close(); }
+  });
+
+  it("does not treat a list receipt as a saved schedule", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const kernel = new FakeKernel();
+    kernel.scheduleTools = async () => true;
+    kernel.listScheduleOperations = async () => [{
+      status: "committed",
+      operation_id: "op-list",
+      tool: "list_schedules",
+    }];
+    const agent = new PersonalAgent({
+      dataDir,
+      kernel,
+      now: () => new Date("2026-12-16T07:00:00.000Z"),
+    });
+    await agent.start();
+    try {
+      await agent.postMessage("如何设置每天九点调研？", "advice-list");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.runs.get(runId).status = "completed";
+      kernel.runs.get(runId).summary = "可以每天九点安排只读调研，报告发回这个对话。";
+      kernel.runs.get(runId).result_kind = "message";
+      await agent.poll();
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("已保存定时任务")), false);
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("未确认创建")), false);
+    } finally { agent.close(); }
+  });
+
   it("creates one local-time research flow addressed to the original message", async () => {
     const { agent, kernel } = await openAgent();
     const flows = [];

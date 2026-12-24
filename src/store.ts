@@ -133,7 +133,7 @@ export interface DeliveryRecord {
 export interface CardRecord {
   id: string;
   bubble_id: string;
-  type: "question" | "send" | "starter" | "source";
+  type: "question" | "send" | "starter" | "source" | "schedule";
   status: string;
   run_id: string | null;
   question_id: string | null;
@@ -1118,9 +1118,11 @@ export class AgentStore {
       if (this.commandByRequest(requestId)) continue;
       const operation = bubble.client_id?.startsWith("continue-") || requestId.startsWith("continue-")
         ? "continue"
-        : dailyRequest(bubble.body)
-          ? "daily"
-          : "start";
+        : this.meta("schedule_tools_v1") === "1"
+          ? "start"
+          : dailyRequest(bubble.body)
+            ? "daily"
+            : "start";
       this.insertCommand({
         command_id: `cmd-${bubble.id}`,
         client_request_id: requestId,

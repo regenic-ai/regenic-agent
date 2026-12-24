@@ -661,6 +661,16 @@ ${AGENT_PAGE_CSS}  </style>
       return parts.join(" · ");
     }
     function renderCard(card) {
+      if (card.type === "schedule") {
+        const payload = card.payload || {};
+        const lines = [
+          payload.timezone ? "时区 " + payload.timezone : "",
+          payload.next_run_at ? "下次 " + payload.next_run_at : "",
+          payload.enabled === false ? "已暂停" : payload.enabled === true ? "已启用" : "",
+          payload.destination === "current_conversation" ? "报告回到当前对话" : "",
+        ].filter(Boolean);
+        return lines.length ? "<div>" + escapeText(lines.join(" · ")) + "</div>" : "";
+      }
       if (card.type === "starter") {
         if (card.status !== "open") return "";
         const suggestions = card.payload && card.payload.suggestions ? card.payload.suggestions : [];
@@ -701,6 +711,7 @@ ${AGENT_PAGE_CSS}  </style>
         ? '<div class="note">' + escapeText(card.payload.notice) + "</div>"
         : "";
       if (card.status !== "open" && card.status !== "failed") {
+        if (card.type === "schedule") return renderCard(card);
         const openThread = card.type === "send" && card.status === "checking" && card.payload && card.payload.review
           ? ' <button class="quiet" data-act="thread" type="button">查看原会话</button>'
           : "";
@@ -730,10 +741,11 @@ ${AGENT_PAGE_CSS}  </style>
         const options = item.options || [];
         const multi = item.multi === true;
         const custom = item.custom === true || options.length === 0;
+        const labels = item.option_labels || {};
         const choices = options.map((option) =>
           '<label><input type="' + (multi ? "checkbox" : "radio") + '" name="'
           + escapeAttr(card.id + ":" + item.id) + '" value="' + escapeAttr(option) + '"> '
-          + escapeText(option) + "</label>"
+          + escapeText(labels[option] || option) + "</label>"
         ).join(" ");
         const field = custom
           ? '<input data-custom type="text" value="" placeholder="' + (options.length ? "其他" : "填写回答") + '">'

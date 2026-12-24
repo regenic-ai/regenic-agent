@@ -4,6 +4,8 @@ export interface QuestionItem {
   id: string;
   prompt: string;
   options: string[];
+  /** Display text for a submitted option id. The page still submits the option value. */
+  option_labels?: Record<string, string>;
   multi: boolean;
   custom: boolean;
   /** Shown, not submitted. A missing or repeated host id stays on the card. */
@@ -30,7 +32,7 @@ export interface QuestionPayload {
 }
 
 export function questionItems(payload: {
-  items?: ReadonlyArray<{ id?: string; prompt?: string; options?: readonly string[]; multi?: boolean; custom?: boolean; read_only?: boolean }>;
+  items?: ReadonlyArray<{ id?: string; prompt?: string; options?: readonly string[]; option_labels?: Record<string, string>; multi?: boolean; custom?: boolean; read_only?: boolean }>;
   question?: string;
   prompt?: string;
   options?: readonly string[];
@@ -43,10 +45,12 @@ export function questionItems(payload: {
       if (!id && !prompt) return [];
       const options = [...(item.options ?? [])].filter((option) => option.length > 0);
       const readOnly = item.read_only === true || !id;
+      const labels = item.option_labels && typeof item.option_labels === "object" ? item.option_labels : undefined;
       return [{
         id,
         prompt,
         options,
+        ...(labels ? { option_labels: labels } : {}),
         multi: item.multi === true,
         custom: item.custom === true || options.length === 0,
         ...(readOnly ? { read_only: true } : {}),

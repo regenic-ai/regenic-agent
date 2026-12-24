@@ -1221,13 +1221,14 @@ export class PersonalAgent {
     if (!selected) return;
     const proposalId = payload.proposal_id ?? card.question_id;
     if (proposalId && this.kernel.resolveScheduleProposal && payload.items[0]?.custom !== true) {
-      const decision = selected.includes("另") || selected.toLowerCase().includes("create")
-        ? "create"
-        : selected.includes("取消") || selected.toLowerCase().includes("cancel")
-          ? "cancel"
-          : "keep";
+      const allowed = new Set((payload.items[0]?.options ?? []).filter(Boolean));
+      if (!allowed.has(selected)) {
+        this.store.updateCard(card.id, { status: "open" });
+        this.saveQuestion(card.id, { notice: "请按卡片上的选项确认" });
+        return;
+      }
       const receipt = await this.kernel.resolveScheduleProposal(proposalId, {
-        decision,
+        decision: selected,
         ...(payload.version ? { version: payload.version } : {}),
       });
       const run = card.run_id ? this.store.run(card.run_id) : undefined;
@@ -1242,6 +1243,7 @@ export class PersonalAgent {
 
   /** A similar task is a question, not a receipt. Only the bound choice can change it. */
   private async consumeDailyChoice(bubble: BubbleRecord): Promise<boolean> {
+    if (this.scheduleTools) return false;
     const phrase = bubble.body.trim();
     if (phrase !== "保留原任务" && phrase !== "改投到这里" && phrase !== "另建一条") return false;
     const choice = this.commands.choiceForBubble(bubble);
@@ -2552,6 +2554,8 @@ export class PersonalAgent {
     }
     for (const card of this.store.cardsForRun(run.run_id)) {
       if (card.status !== "open" || !card.question_id) continue;
+      // A Core schedule proposal stays open after the model turn ends.
+      if (this.readQuestion(card).source === "schedule") continue;
       if (!open.has(card.question_id)) {
         this.store.updateCard(card.id, { status: "expired" });
         continue;
@@ -2635,6 +2639,7 @@ export class PersonalAgent {
       }
       if (action) await this.applyAction(run, action, index);
     }
+    if (this.scheduleTools) await this.projectScheduleReceipts(this.store.run(run.run_id) ?? run);
   }
 
   private async applyAction(run: RunRecord, action: AgentAction, index: number): Promise<void> {
@@ -2967,14 +2972,48 @@ export class PersonalAgent {
       return;
     }
     for (const receipt of receipts) this.showScheduleReceipt(run, receipt);
+    this.retireProtocolAsksForScheduleProposal(run, receipts);
+    this.noteUnconfirmedScheduleClaim(run, receipts);
+  }
+
+  /** Core confirmation is the schedule decision. A later protocol ASK must not reopen it. */
+  private retireProtocolAsksForScheduleProposal(run: RunRecord, receipts: ScheduleToolReceipt[]): void {
+    if (!receipts.some((receipt) => Boolean(receipt.proposal_id))) return;
+    for (const card of this.store.cardsForRun(run.run_id)) {
+      if (card.type !== "question" || (card.status !== "open" && card.status !== "continuing")) continue;
+      if (this.readQuestion(card).source !== "protocol") continue;
+      this.store.updateCard(card.id, { status: "expired" });
+    }
+  }
+
+  private noteUnconfirmedScheduleClaim(run: RunRecord, receipts: ScheduleToolReceipt[]): void {
+    if (receipts.some((receipt) => scheduleWriteReceipt(receipt) && (receipt.status === "committed" || receipt.status === "needs_input" || receipt.status === "needs_confirmation"))) {
+      return;
+    }
+    const reply = displayReply(run.summary ?? "").body.trim();
+    if (!reply || !/(已(保存|设置|创建).{0,12}(定时|计划)|schedule (was )?created|created a (daily |recurring )?schedule)/i.test(reply)) {
+      return;
+    }
+    const key = `schedule-unconfirmed:${run.run_id}`;
+    if (this.store.meta(key) === "1") return;
+    this.store.setMeta(key, "1");
+    this.system("text", "未确认创建。只有 Core 回执能证明定时任务已保存，可以查询现有任务。", null, key);
   }
 
   private showScheduleReceipt(run: RunRecord, receipt: ScheduleToolReceipt): void {
     const key = `schedule-op:${receipt.operation_id}`;
-    if (this.store.meta(key) === receipt.status) return;
+    if (this.store.meta(key) === receipt.status && receipt.status !== "needs_input" && receipt.status !== "needs_confirmation") return;
     this.store.setMeta(key, receipt.status);
     if (receipt.status === "needs_input" || receipt.status === "needs_confirmation") {
-      const prompt = receipt.question || receipt.message || "需要确认这项定时任务";
+      const proposalId = receipt.proposal_id ?? receipt.operation_id;
+      const existing = this.store.cards().find((card) =>
+        card.type === "question" && card.question_id === proposalId && this.readQuestion(card).source === "schedule");
+      if (existing) {
+        if (existing.status === "expired") this.store.updateCard(existing.id, { status: "open" });
+        return;
+      }
+      const prompt = scheduleQuestionText(receipt);
+      const choices = receipt.choices ?? [];
       const bubble = this.system("card", prompt);
       const cardId = `card-${randomUUID()}`;
       this.store.insertCard({
@@ -2995,7 +3034,8 @@ export class PersonalAgent {
           items: [{
             id: "decision",
             prompt,
-            options: (receipt.choices ?? []).map((choice) => choice.label),
+            options: choices.map((choice) => choice.id),
+            option_labels: Object.fromEntries(choices.map((choice) => [choice.id, scheduleChoiceLabel(choice)])),
             multi: false,
             custom: receipt.status === "needs_input",
           }],
@@ -3004,11 +3044,32 @@ export class PersonalAgent {
       return;
     }
     if (receipt.status === "committed") {
+      if (!scheduleWriteReceipt(receipt)) return;
       const when = receipt.next_run_at ? `，下次 ${receipt.next_run_at}` : "";
       const zone = receipt.timezone ? `（${receipt.timezone}）` : "";
-      this.system("text", receipt.tool === "run_schedule"
+      const body = receipt.tool === "run_schedule"
         ? "已单独试跑，不影响下次定时。"
-        : `已保存定时任务${zone}${when}。报告会回到当前对话。`);
+        : `已保存定时任务${zone}${when}。报告会回到当前对话。`;
+      const bubble = this.system("card", body);
+      this.store.insertCard({
+        id: `card-${randomUUID()}`,
+        bubble_id: bubble.id,
+        type: "schedule",
+        status: "done",
+        run_id: run.run_id,
+        question_id: receipt.operation_id,
+        client_request_id: null,
+        payload: JSON.stringify({
+          source: "schedule",
+          operation_id: receipt.operation_id,
+          schedule_id: receipt.schedule_id ?? null,
+          timezone: receipt.timezone ?? null,
+          next_run_at: receipt.next_run_at ?? null,
+          enabled: receipt.enabled ?? null,
+          destination: receipt.destination ?? "current_conversation",
+          tool: receipt.tool,
+        }),
+      });
       return;
     }
     if (receipt.message) this.system("text", receipt.message);
@@ -3753,6 +3814,26 @@ function finishedStopLine(status: string): string {
   if (status === "completed") return "已完成";
   if (status === "failed") return "已结束";
   return "已停止";
+}
+
+function scheduleWriteReceipt(receipt: ScheduleToolReceipt): boolean {
+  return receipt.tool !== "list_schedules" && receipt.tool !== "get_schedule_history";
+}
+
+function scheduleQuestionText(receipt: ScheduleToolReceipt): string {
+  const raw = receipt.question || receipt.message || "需要确认这项定时任务";
+  if (raw === "What time should this run?") return "这个任务几点执行？";
+  if (raw === "A similar schedule already exists.") return "已有相似的定时任务。";
+  if (raw === "What should this schedule do?") return "这个定时任务要做什么？";
+  return raw;
+}
+
+function scheduleChoiceLabel(choice: { id: string; label: string }): string {
+  if (choice.id === "keep") return "保留现有任务";
+  if (choice.id === "create") return "另建一条";
+  if (choice.id === "cancel" || choice.id === "decline") return "取消";
+  if (choice.id === "confirm") return "确认";
+  return choice.label;
 }
 
 function startErrorMessage(error: KernelRequestError): string {

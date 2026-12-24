@@ -125,7 +125,7 @@ export class ConversationLoop {
       if (next.note === SEQUENCE_WAIT_NOTE || next.waiting_reason === "sequence") {
         this.host.store.updateBubble(next.id, { note: null, waiting_reason: null });
       }
-      if (!next.start_request && await this.host.consumeDailyChoice(next)) continue;
+      if (!this.host.scheduleTools() && !next.start_request && await this.host.consumeDailyChoice(next)) continue;
       const daily = !this.host.scheduleTools() && !next.start_request && dailyRequest(next.body);
       if (daily) {
         const executor = selectExecutor(
