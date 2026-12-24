@@ -226,6 +226,10 @@ class FakeKernel {
     this.statusMoves = new Set();
   }
 
+  async clientTools() {
+    return true;
+  }
+
   async listExecutors() {
     return [
       { id: "inst-a", label: "DSH", interactive: true, steer: false, continue: false, cancel: false, prompts: true, client_tools: true },

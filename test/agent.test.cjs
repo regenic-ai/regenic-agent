@@ -4653,6 +4653,66 @@ describe("personal agent", () => {
     }
   });
 
+  it("rejects a later client tool call after stay_quiet", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("没有要说的", "quiet-then-ask");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.pending(runId, "stay_quiet", {});
+      await agent.poll();
+      kernel.pending(runId, "ask_user", { questions: [{ prompt: "还要问吗？" }] });
+      await agent.poll();
+      assert.equal(agent.snapshot().cards.some((card) => card.question_id?.startsWith("call-")), false);
+      assert.equal(kernel.answers.at(-1).input.error, "this turn is already quiet");
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("treats a scheduled stay_quiet as silent", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("看日报", "quiet-dest");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.complete(runId, "收到");
+      await agent.poll();
+      const destination = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "quiet-dest").id;
+      kernel.pushExternalCall("run-sched-quiet", "stay_quiet", {}, destination);
+      kernel.pushDelivery({
+        key: "daily/item-quiet/run-sched-quiet",
+        schedule_id: "daily",
+        run_id: "run-sched-quiet",
+        destination_id: destination,
+        request_id: destination,
+        app_id: "regenic.agent",
+        body: "这句话不该出现",
+        disposition: "notify",
+        result_kind: "message",
+      });
+      await agent.poll();
+      assert.deepEqual(kernel.answers.at(-1).input.result, { status: "noted" });
+      assert.equal(kernel.answers.at(-1).input.quiet, true);
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("这句话不该出现")), false);
+      assert.equal(agent.snapshot().deliveries.some((row) => row.run_id === "run-sched-quiet" && row.disposition === "quiet"), true);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("does not declare client tools when Core lacks the capability", async () => {
+    const { agent, kernel } = await openAgent();
+    kernel.clientTools = async () => false;
+    try {
+      await agent.start();
+      await agent.postMessage("你好", "no-core-tools");
+      assert.equal(kernel.starts[0].clientTools, undefined);
+      assert.equal(kernel.starts[0].task.includes("# 工具"), false);
+      assert.equal(agent.snapshot().executors.every((item) => item.client_tools !== true), true);
+    } finally {
+      agent.close();
+    }
+  });
+
   it("hides the reply after stay_quiet", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     try {
@@ -8237,6 +8297,7 @@ class FakeKernel {
     this.stops = [];
     this.steerStatus = "delivered";
     this.runs = new Map();
+    this.externalCalls = [];
     this.sequence = 0;
     this.holds = {};
     this.threads = [];
@@ -8283,6 +8344,10 @@ class FakeKernel {
     } finally {
       if (this.gated === name) this.gated = null;
     }
+  }
+
+  async clientTools() {
+    return true;
   }
 
   async listExecutors() {
@@ -8441,10 +8506,16 @@ class FakeKernel {
       throw error;
     }
     if (input.callId) this.settleCall(runId, input.callId);
+    if (input.quiet) {
+      this.deliveryLog = this.deliveryLog.map((delivery) => delivery.run_id === runId
+        ? { ...delivery, disposition: "quiet", body: null, result_kind: "quiet" }
+        : delivery);
+    }
     return { status: "accepted" };
   }
 
   settleCall(runId, callId) {
+    this.externalCalls = this.externalCalls.filter((call) => call.call_id !== callId);
     const run = this.runs.get(runId);
     if (!run) return;
     run.pending_calls = (run.pending_calls ?? []).filter((call) => call.call_id !== callId);
@@ -8452,6 +8523,25 @@ class FakeKernel {
       run.status = "running";
       this.statusMoves.add(runId);
     }
+  }
+
+  async listClientCalls() {
+    const pending = [...this.runs.values()].flatMap((run) => run.pending_calls ?? []);
+    return [...pending, ...this.externalCalls];
+  }
+
+  pushExternalCall(runId, name, args, destinationId) {
+    this.callSeq = (this.callSeq ?? 0) + 1;
+    const call = {
+      call_id: `call-${this.callSeq}`,
+      run_id: runId,
+      name,
+      arguments: args,
+      created_at: "2026-12-24T00:00:00.000Z",
+      ...(destinationId ? { destination_id: destinationId } : {}),
+    };
+    this.externalCalls.push(call);
+    return call;
   }
 
   pending(runId, name, args) {

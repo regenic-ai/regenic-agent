@@ -16,6 +16,7 @@ export const CLIENT_TOOLS: ClientToolDefinition[] = [
       properties: {
         questions: {
           type: "array",
+          minItems: 1,
           items: {
             type: "object",
             additionalProperties: false,
@@ -82,4 +83,6 @@ export interface PendingCall {
   name: string;
   arguments: Record<string, unknown>;
   created_at: string;
+  /** Bubble the scheduled run reports to, when Core recorded one. */
+  destination_id?: string;
 }

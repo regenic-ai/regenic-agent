@@ -1186,6 +1186,10 @@ class FakeKernel {
     this.statusMoves = new Set();
   }
 
+  async clientTools() {
+    return true;
+  }
+
   async listExecutors() {
     if (this.holdListExecutors) {
       this.listHeld = true;
@@ -1976,6 +1980,10 @@ class ReplayKernel {
     this.itemLog = new Map();
     this.loseNextStart = false;
     this.statusMoves = new Set();
+  }
+
+  async clientTools() {
+    return true;
   }
 
   async listExecutors() {

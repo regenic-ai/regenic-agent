@@ -81,6 +81,8 @@ export interface AnswerInput {
   answers?: Array<{ id: string; selected: string[]; custom?: string }>;
   result?: unknown;
   error?: string;
+  /** The client handled this run as having no user-facing result. */
+  quiet?: boolean;
 }
 
 export interface AnswerReceipt {
@@ -313,6 +315,8 @@ export interface KernelPort {
   /** True when Core advertises schedule_tools_v1. */
   scheduleTools?(): Promise<boolean>;
   clientTools?(): Promise<boolean>;
+  /** Waiting client-tool calls, including runs this assistant did not start. */
+  listClientCalls?(): Promise<PendingCall[]>;
   listScheduleOperations?(runId: string): Promise<ScheduleToolReceipt[]>;
   getScheduleOperation?(operationId: string): Promise<ScheduleToolReceipt | null>;
   resolveScheduleProposal?(proposalId: string, input: { decision: string; version?: number }): Promise<ScheduleToolReceipt>;

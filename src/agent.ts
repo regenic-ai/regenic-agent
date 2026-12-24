@@ -64,6 +64,13 @@ const APPLY_WAIT_NOTE = "结果还没写完，正在重试";
 const START_WAIT_NOTE = "还没发出去，正在重试";
 const SEND_UNCONFIRMED_NOTE = "结果还没确认，先看原会话";
 const UNCONFIRMED_SEND = new Set(["send_uncertain", "send_recovery_unavailable"]);
+
+interface CallPlace {
+  run_id: string;
+  bubble_id: string | null;
+  task_id: string | null;
+  chain_id: string;
+}
 const FRONT_TURN_LIMIT = 200;
 
 export class AgentError extends Error {
@@ -125,6 +132,7 @@ export class PersonalAgent {
   private holdReceiptHorizon = false;
   private closed = false;
   private scheduleTools = false;
+  private coreClientTools = false;
   private readonly dispatchLoop: IndependentLoop;
   private readonly observeLoop: IndependentLoop;
   private readonly reconcileLoop: IndependentLoop;
@@ -237,6 +245,7 @@ export class PersonalAgent {
     this.recoverLaterMessages();
     this.recoverClosedContinues();
     await this.refreshScheduleTools();
+    await this.refreshClientTools();
     await this.poll();
   }
 
@@ -382,6 +391,7 @@ export class PersonalAgent {
 
   async poll(): Promise<void> {
     await this.refreshScheduleTools();
+    await this.refreshClientTools();
     if (!this.holdReceiptHorizon) {
       this.receiptHorizon = this.pendingReceiptIds();
       this.knownAttempts = this.knownAttemptIds();
@@ -726,7 +736,10 @@ export class PersonalAgent {
     }
     return {
       executor_id: this.store.meta("executor_id"),
-      executors: this.executors,
+      executors: this.executors.map((item) => ({
+        ...item,
+        client_tools: this.toolsReady(item),
+      })),
       bubbles: orderBubbles(this.store.bubbles()).map((bubble) => {
         const projection = this.messages.entryProjection(bubble);
         const command = this.store.commandByBubble(bubble.id);
@@ -771,7 +784,7 @@ export class PersonalAgent {
     const sections = promptSections({
       envelope: chatEnvelope(this.now(), "（你的消息）", this.timeZone),
       intro: true,
-      tools: executor?.client_tools === true,
+      tools: this.toolsReady(executor),
       profile: memoryProfile(page),
       context,
     });
@@ -1033,6 +1046,7 @@ export class PersonalAgent {
 
   private commitFrontRun(bubbleId: string, run: RunSnapshot, attempt?: AttemptRecord | null): void {
     this.loop.commitFrontRun(bubbleId, run, attempt);
+    this.commitChainMemory(bubbleId);
   }
 
   private applySteer(bubbleId: string, receipt: InputReceipt, attempt?: AttemptRecord | null): void {
@@ -1101,7 +1115,7 @@ export class PersonalAgent {
       task: composeInstruction({
         envelope,
         intro: !turn.resume,
-        tools: executor.client_tools,
+        tools: this.toolsReady(executor),
         ...(sent && JSON.stringify(sent.profile) === JSON.stringify(profile) ? {} : { profile }),
         context,
       }),
@@ -1112,7 +1126,7 @@ export class PersonalAgent {
         ...(bubble.schedule_ref ? { schedule_ref: bubble.schedule_ref } : {}),
       },
       ...(context ? { context } : {}),
-      ...(executor.client_tools ? { clientTools: CLIENT_TOOLS } : {}),
+      ...(this.toolsReady(executor) ? { clientTools: CLIENT_TOOLS } : {}),
       ...(turn.resume ? { continue: true } : {}),
     };
     const payload = serializeStartRequest(request);
@@ -1123,7 +1137,7 @@ export class PersonalAgent {
         target_executor_id: executor.id,
         target_chain_id: turn.chainId,
       });
-      this.store.setMeta(memoryKey, memoryText);
+      this.store.setMeta(`pending_memory:${bubble.id}`, memoryText);
       const command = this.store.commandByBubble(bubble.id);
       if (command && command.state === "queued") {
         this.committer.freezeQueued(command.command_id, {
@@ -2394,50 +2408,77 @@ export class PersonalAgent {
   }
 
   private async syncPendingCalls(run: RunRecord, calls: PendingCall[]): Promise<void> {
-    for (const call of calls) await this.applyPendingCall(run, call);
+    for (const call of calls) await this.applyPendingCall(this.placeForCall(call, run), call);
     if (this.scheduleTools) await this.projectScheduleReceipts(this.store.run(run.run_id) ?? run);
   }
 
-  private async applyPendingCall(run: RunRecord, call: PendingCall): Promise<void> {
+  private placeForCall(call: PendingCall, run?: RunRecord): CallPlace {
+    const local = run ?? this.store.run(call.run_id);
+    if (local) {
+      return {
+        run_id: local.run_id,
+        bubble_id: local.bubble_id,
+        task_id: local.task_id,
+        chain_id: local.chain_id,
+      };
+    }
+    const destination = call.destination_id?.trim() || "";
+    return {
+      run_id: call.run_id,
+      bubble_id: destination && this.store.bubble(destination) ? destination : null,
+      task_id: null,
+      chain_id: "",
+    };
+  }
+
+  private canPlaceCard(place: CallPlace): boolean {
+    return Boolean(this.store.run(place.run_id) || place.bubble_id);
+  }
+
+  private async applyPendingCall(place: CallPlace, call: PendingCall): Promise<void> {
     const saved = this.store.meta(`call:${call.call_id}`);
     if (saved) {
-      const accepted = await this.submitCall(run.run_id, call.call_id, JSON.parse(saved) as { result?: unknown; error?: string });
+      const accepted = await this.submitCall(place.run_id, call.call_id, JSON.parse(saved) as { result?: unknown; error?: string; quiet?: boolean });
       if (accepted) this.markCallCardsDone(call.call_id);
+      return;
+    }
+    if (this.notedQuiet(place.run_id)) {
+      await this.finishPending(place, call, undefined, "this turn is already quiet");
       return;
     }
     if (call.name === "remember") {
       const kind = call.arguments.kind;
       const text = typeof call.arguments.text === "string" ? call.arguments.text.trim() : "";
       if ((kind !== "about" && kind !== "rule" && kind !== "log") || !text) {
-        await this.finishPending(run, call, undefined, "remember needs kind about, rule, or log and a line of text");
+        await this.finishPending(place, call, undefined, "remember needs kind about, rule, or log and a line of text");
         return;
       }
       this.rememberOnce(kind, text, this.now());
-      await this.finishPending(run, call, { status: "saved" });
+      await this.finishPending(place, call, { status: "saved" });
       return;
     }
     if (call.name === "stay_quiet") {
-      this.store.setMeta(`quiet:${run.run_id}`, "1");
-      if (run.task_id) this.store.updateTask(run.task_id, { status_line: "无新内容" });
-      await this.finishPending(run, call, { status: "noted" });
+      this.store.setMeta(`quiet:${place.run_id}`, "1");
+      if (place.task_id) this.store.updateTask(place.task_id, { status_line: "无新内容" });
+      await this.finishPending(place, call, { status: "noted" }, undefined, true);
       return;
     }
     if (call.name === "ask_user") {
-      await this.openAskCall(run, call);
+      await this.openAskCall(place, call);
       return;
     }
     if (call.name === "send_message") {
-      await this.openSendCall(run, call);
+      await this.openSendCall(place, call);
       return;
     }
     if (call.name === "start_task") {
-      await this.startTaskCall(run, call);
+      await this.startTaskCall(place, call);
       return;
     }
-    await this.finishPending(run, call, undefined, `unknown tool ${call.name}`);
+    await this.finishPending(place, call, undefined, `unknown tool ${call.name}`);
   }
 
-  private async openAskCall(run: RunRecord, call: PendingCall): Promise<void> {
+  private async openAskCall(place: CallPlace, call: PendingCall): Promise<void> {
     const cardId = `card-${call.call_id}`;
     if (this.store.card(cardId)) return;
     const questions = Array.isArray(call.arguments.questions) ? call.arguments.questions : [];
@@ -2455,12 +2496,16 @@ export class PersonalAgent {
       }] : [];
     });
     if (asked.length === 0) {
-      await this.finishPending(run, call, undefined, "ask_user needs at least one question");
+      await this.finishPending(place, call, undefined, "ask_user needs at least one question");
+      return;
+    }
+    if (!this.canPlaceCard(place)) {
+      await this.finishPending(place, call, undefined, "ask_user has nowhere to ask");
       return;
     }
     const items = questionItems({ items: asked });
-    const task = run.task_id ? this.store.task(run.task_id) : undefined;
-    const bubble = this.within(run.bubble_id, () => this.system(
+    const task = place.task_id ? this.store.task(place.task_id) : undefined;
+    const bubble = this.within(place.bubble_id, () => this.system(
       "card",
       task ? `${task.title}需要你确认` : (items[0]?.prompt || "需要你回答"),
       task?.id ?? null,
@@ -2471,44 +2516,54 @@ export class PersonalAgent {
       bubble_id: bubble.id,
       type: "question",
       status: "open",
-      run_id: run.run_id,
+      run_id: place.run_id,
       question_id: call.call_id,
       client_request_id: null,
       payload: JSON.stringify({
         source: "run",
         task_id: task?.id ?? null,
-        chain_id: run.chain_id,
+        chain_id: place.chain_id,
         notice: null,
         items,
       }),
     });
   }
 
-  private async openSendCall(run: RunRecord, call: PendingCall): Promise<void> {
+  private async openSendCall(place: CallPlace, call: PendingCall): Promise<void> {
     const cardId = `card-${call.call_id}`;
     if (this.store.card(cardId)) return;
     const threadId = typeof call.arguments.thread_id === "string" ? call.arguments.thread_id.trim() : "";
     const text = typeof call.arguments.text === "string" ? call.arguments.text.trim() : "";
     if (!threadId || !text) {
-      await this.finishPending(run, call, undefined, "send_message needs thread_id and text");
+      await this.finishPending(place, call, undefined, "send_message needs thread_id and text");
       return;
     }
-    const bubble = this.within(run.bubble_id, () => this.system("card", `发给 ${threadId}`));
+    if (!this.canPlaceCard(place)) {
+      await this.finishPending(place, call, undefined, "send_message has nowhere to confirm");
+      return;
+    }
+    const bubble = this.within(place.bubble_id, () => this.system("card", `发给 ${threadId}`));
     this.store.insertCard({
       id: cardId,
       bubble_id: bubble.id,
       type: "send",
       status: "open",
-      run_id: run.run_id,
+      run_id: place.run_id,
       question_id: call.call_id,
       client_request_id: null,
       payload: JSON.stringify({ thread_id: threadId, text, call_id: call.call_id }),
     });
   }
 
-  private async finishPending(run: RunRecord, call: PendingCall, result: unknown, error?: string): Promise<void> {
-    this.store.setMeta(`call:${call.call_id}`, JSON.stringify(error ? { error } : { result }));
-    await this.submitCall(run.run_id, call.call_id, error ? { error } : { result });
+  private async finishPending(
+    place: CallPlace,
+    call: PendingCall,
+    result: unknown,
+    error?: string,
+    quiet?: boolean,
+  ): Promise<void> {
+    this.store.setMeta(`call:${call.call_id}`, JSON.stringify(error ? { error } : { result, ...(quiet ? { quiet: true } : {}) }));
+    await this.submitCall(place.run_id, call.call_id, error ? { error } : { result, ...(quiet ? { quiet: true } : {}) });
   }
 
   private async finishCall(card: CardRecord, result: unknown): Promise<void> {
@@ -2518,12 +2573,13 @@ export class PersonalAgent {
     await this.submitCall(card.run_id, callId, { result });
   }
 
-  private async submitCall(runId: string, callId: string, payload: { result?: unknown; error?: string }): Promise<boolean> {
+  private async submitCall(runId: string, callId: string, payload: { result?: unknown; error?: string; quiet?: boolean }): Promise<boolean> {
     try {
       const receipt = await this.io(`call:${callId}`, () => this.kernel.answerRun(runId, {
         callId,
         clientRequestId: `call-${callId}`,
         ...(payload.error ? { error: payload.error } : { result: payload.result ?? null }),
+        ...(payload.quiet ? { quiet: true } : {}),
       }), "interactive");
       return receipt.status === "accepted";
     } catch {
@@ -2541,22 +2597,22 @@ export class PersonalAgent {
     }
   }
 
-  private async startTaskCall(run: RunRecord, call: PendingCall): Promise<void> {
+  private async startTaskCall(place: CallPlace, call: PendingCall): Promise<void> {
     const title = typeof call.arguments.title === "string" ? call.arguments.title.trim() : "";
     const instruction = typeof call.arguments.instruction === "string" ? call.arguments.instruction.trim() : "";
     if (!title || !instruction) {
-      await this.finishPending(run, call, undefined, "task is incomplete");
+      await this.finishPending(place, call, undefined, "task is incomplete");
       return;
     }
     const taskId = `task-${call.call_id}`;
     const chainId = `task-chain-${call.call_id}`;
     if (!this.store.task(taskId)) {
-      const parent = run.bubble_id ? this.store.commandByBubble(run.bubble_id) : null;
+      const parent = place.bubble_id ? this.store.commandByBubble(place.bubble_id) : null;
       this.store.insertTask({
         id: taskId,
         title,
         chain_id: chainId,
-        origin_bubble_id: run.bubble_id,
+        origin_bubble_id: place.bubble_id,
         parent_command_id: parent?.command_id ?? null,
         status: "running",
         status_line: "进行中",
@@ -2567,12 +2623,12 @@ export class PersonalAgent {
     const request = this.taskStart(taskId, chainId, title, instruction);
     if (!request) {
       this.store.updateTask(taskId, { status: "failed", status_line: "没有能执行的执行器" });
-      await this.finishPending(run, call, undefined, "no executor");
+      await this.finishPending(place, call, undefined, "no executor");
       return;
     }
     const saved = this.store.task(taskId);
     if (saved?.run_id) {
-      await this.finishPending(run, call, { task_id: taskId });
+      await this.finishPending(place, call, { task_id: taskId });
       return;
     }
     try {
@@ -2588,11 +2644,11 @@ export class PersonalAgent {
         else this.store.updateTask(taskId, { run_id: started.run_id, status: "running", status_line: "进行中" });
       });
       if (halted) await this.keepStopped(taskId, started);
-      await this.finishPending(run, call, { task_id: taskId });
+      await this.finishPending(place, call, { task_id: taskId });
     } catch (error) {
       if (error instanceof KernelRequestError && error.httpStatus >= 400 && error.httpStatus < 500) {
         this.store.updateTask(taskId, { status: "failed", status_line: error.message || "任务没有开始" });
-        await this.finishPending(run, call, undefined, error.message || "task failed");
+        await this.finishPending(place, call, undefined, error.message || "task failed");
         return;
       }
       throw error;
@@ -2618,13 +2674,13 @@ export class PersonalAgent {
       task: composeInstruction({
         envelope: `后台任务「${title}」：\n${instruction}\n完成后直接汇报结果。`,
         intro: true,
-        tools: executor.client_tools,
+        tools: this.toolsReady(executor),
         profile: memoryProfile(page),
         context,
       }),
       clientRequestId: `task-${taskId}`,
       ...(context ? { context } : {}),
-      ...(executor.client_tools ? { clientTools: CLIENT_TOOLS } : {}),
+      ...(this.toolsReady(executor) ? { clientTools: CLIENT_TOOLS } : {}),
     };
     const payload = serializeStartRequest(request);
     this.store.transaction(() => {
@@ -2682,6 +2738,7 @@ export class PersonalAgent {
       last_item_at: null,
       items_cursor: 0,
     });
+    if (role === "front" && bubbleId) this.commitChainMemory(bubbleId);
   }
 
   private async pullItems(run: RunRecord): Promise<boolean> {
@@ -2754,6 +2811,30 @@ export class PersonalAgent {
       if (pulled.patch.more_messages !== undefined) run.more_messages = pulled.patch.more_messages;
     }
     if (pulled.progress) this.store.updateTask(pulled.progress.taskId, { status_line: pulled.progress.line });
+  }
+
+  private toolsReady(executor: { client_tools?: boolean } | null | undefined): boolean {
+    return executor?.client_tools === true && this.coreClientTools;
+  }
+
+  private commitChainMemory(bubbleId: string): void {
+    const pending = this.store.meta(`pending_memory:${bubbleId}`);
+    const chainId = this.store.bubble(bubbleId)?.target_chain_id;
+    if (!pending || !chainId) return;
+    this.store.setMeta(`chain_memory:${chainId}`, pending);
+  }
+
+  private async refreshClientTools(): Promise<void> {
+    if (!this.kernel.clientTools) {
+      this.coreClientTools = this.store.meta("client_tools_v1") === "1";
+      return;
+    }
+    try {
+      this.coreClientTools = await this.kernel.clientTools();
+      this.store.setMeta("client_tools_v1", this.coreClientTools ? "1" : "0");
+    } catch {
+      this.coreClientTools = this.store.meta("client_tools_v1") === "1";
+    }
   }
 
   private async refreshScheduleTools(): Promise<void> {
@@ -3420,8 +3501,28 @@ export class PersonalAgent {
     if (this.closed) return;
     await this.enqueue(async () => {
       if (this.closed) return;
+      await this.syncClientCalls();
       await this.syncScheduleDeliveries();
     });
+  }
+
+  /** Answer every waiting client-tool call, including runs this assistant did not start. */
+  private async syncClientCalls(): Promise<void> {
+    if (!this.kernel.listClientCalls) return;
+    let calls: PendingCall[];
+    try {
+      calls = await this.kernel.listClientCalls();
+    } catch {
+      return;
+    }
+    for (const call of calls) {
+      if (this.store.run(call.run_id)) continue;
+      try {
+        await this.applyPendingCall(this.placeForCall(call), call);
+      } catch {
+        // The next poll retries this call.
+      }
+    }
   }
 
   private markFollowUp(): void {

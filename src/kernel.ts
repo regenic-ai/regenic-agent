@@ -396,6 +396,15 @@ export function createHttpKernel(options: {
         return false;
       }
     },
+    listClientCalls: async () => {
+      const body = asRecord(await call(request, origin, options.personalKey, "GET", "/v1/me/client-calls"));
+      return Array.isArray(body.calls)
+        ? body.calls.flatMap((item) => {
+          const call = pendingCallFrom(item);
+          return call ? [call] : [];
+        })
+        : [];
+    },
     listScheduleOperations: async (runId) => {
       const body = await call(
         request,
@@ -535,6 +544,7 @@ export function createHttpKernel(options: {
             call_id: input.callId,
             client_request_id: input.clientRequestId,
             ...(input.error ? { error: input.error } : { result: input.result ?? null }),
+            ...(input.quiet ? { quiet: true } : {}),
           }
           : {
             question_id: input.questionId,
@@ -628,12 +638,14 @@ function pendingCallFrom(value: unknown): import("./client-tools").PendingCall |
   const args = record.arguments && typeof record.arguments === "object" && !Array.isArray(record.arguments)
     ? record.arguments as Record<string, unknown>
     : {};
+  const destination = stringField(record.destination_id);
   return {
     call_id: callId,
     run_id: stringField(record.run_id),
     name,
     arguments: args,
     created_at: stringField(record.created_at),
+    ...(destination ? { destination_id: destination } : {}),
   };
 }
 
