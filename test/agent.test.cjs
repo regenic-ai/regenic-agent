@@ -13,6 +13,16 @@ const { agentPageHtml, retainCardChoices } = require("../dist/page");
 const { validateAnswers } = require("../dist/questions");
 const { startAgentServer } = require("../dist/server");
 
+// Never discover or launch the user's desktop browser during ordinary tests.
+const testChrome = process.env.REGENIC_TEST_CHROME?.trim();
+let chromeStartupFailed = false;
+function browserIt(name, run) {
+  it(name, { skip: testChrome ? false : "REGENIC_TEST_CHROME not set" }, async (t) => {
+    if (chromeStartupFailed) return t.skip("Chrome failed to start earlier in this suite");
+    await run();
+  });
+}
+
 describe("personal agent", () => {
   it("sends a spoken daily request through a normal run when schedule tools are available", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
@@ -2246,7 +2256,7 @@ describe("personal agent", () => {
     restarted.close();
   });
 
-  it("renders activity next to the message and clears it when the reply arrives", async () => {
+  browserIt("renders activity next to the message and clears it when the reply arrives", async () => {
     const { createServer } = require("node:http");
     let state = {
       executor_id: "inst-a", executors: [{ id: "inst-a", label: "DSH", interactive: true }],
@@ -2287,7 +2297,7 @@ describe("personal agent", () => {
     }
   });
 
-  it("keeps a protocol record folded beside the visible answer", async () => {
+  browserIt("keeps a protocol record folded beside the visible answer", async () => {
     const { createServer } = require("node:http");
     const state = {
       executor_id: "inst-a", executors: [{ id: "inst-a", label: "DSH", interactive: true }],
@@ -2340,7 +2350,7 @@ describe("personal agent", () => {
     }
   });
 
-  it("shows a bound note on this turn and leaves an unbound source labeled", async () => {
+  browserIt("shows a bound note on this turn and leaves an unbound source labeled", async () => {
     const { createServer } = require("node:http");
     const state = {
       executor_id: "inst-a", executors: [{ id: "inst-a", label: "DSH", interactive: true }],
@@ -2407,7 +2417,7 @@ describe("personal agent", () => {
     }
   });
 
-  it("shows each bound record in the same turn", async () => {
+  browserIt("shows each bound record in the same turn", async () => {
     const { createServer } = require("node:http");
     const record = {
       association: "bound", display: "record", fold_note: true,
@@ -6182,7 +6192,7 @@ describe("personal agent", () => {
     assert.deepEqual(readOutgoing(dataDir).map((item) => item.text), ["补上"]);
   });
 
-  it("keeps the second message when the page leaves before the first submit returns", async () => {
+  browserIt("keeps the second message when the page leaves before the first submit returns", async () => {
     const { createServer } = require("node:http");
     const { agentPageHtml } = require("../dist/page");
     const stored = [];
@@ -6265,7 +6275,7 @@ describe("personal agent", () => {
     }
   });
 
-  it("sends a failed message again when the page leaves", async () => {
+  browserIt("sends a failed message again when the page leaves", async () => {
     const { createServer } = require("node:http");
     const { agentPageHtml } = require("../dist/page");
     const requests = [];
@@ -6346,7 +6356,7 @@ describe("personal agent", () => {
     }
   });
 
-  it("holds a later message until the failed one is sent again", async () => {
+  browserIt("holds a later message until the failed one is sent again", async () => {
     const { createServer } = require("node:http");
     const { agentPageHtml } = require("../dist/page");
     const requests = [];
@@ -6445,7 +6455,7 @@ describe("personal agent", () => {
     }
   });
 
-  it("shows a message as handed to the app only after the durable save accepts it", async () => {
+  browserIt("shows a message as handed to the app only after the durable save accepts it", async () => {
     const { createServer } = require("node:http");
     const { agentPageHtml } = require("../dist/page");
     const saved = [];
@@ -6557,7 +6567,7 @@ describe("personal agent", () => {
     }
   });
 
-  it("posts a message when the host cannot store the outgoing journal", async () => {
+  browserIt("posts a message when the host cannot store the outgoing journal", async () => {
     const { createServer } = require("node:http");
     const { agentPageHtml } = require("../dist/page");
     const posted = [];
@@ -7205,7 +7215,7 @@ describe("personal agent", () => {
     }
   });
 
-  it("sends a starter suggestion through the same outgoing queue", async () => {
+  browserIt("sends a starter suggestion through the same outgoing queue", async () => {
     const { createServer } = require("node:http");
     const stored = [];
     const dismissed = [];
@@ -8305,33 +8315,21 @@ describe("kernel http client", () => {
   });
 });
 
-function chromeBinary() {
-  const candidates = [
-    process.env.CHROME_PATH,
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/usr/bin/google-chrome",
-    "/usr/bin/chromium-browser",
-    "/usr/bin/chromium",
-  ].filter(Boolean);
-  const found = candidates.find((item) => existsSync(item));
-  if (!found) throw new Error("需要本机 Chrome 才能验证页面关闭前的发送");
-  return found;
-}
-
 async function openChrome(url) {
+  if (!testChrome || chromeStartupFailed) throw new Error("Browser tests are disabled");
   const { createServer } = require("node:http");
-  let lastError = null;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const port = await new Promise((resolve) => {
+  let child;
+  try {
+    const port = await new Promise((resolve, reject) => {
       const probe = createServer();
+      probe.once("error", reject);
       probe.listen(0, "127.0.0.1", () => {
         const value = probe.address().port;
         probe.close(() => resolve(value));
       });
     });
     const profile = await mkdtemp(join(tmpdir(), "regenic-page-"));
-    const child = spawn(chromeBinary(), [
+    child = spawn(testChrome, [
       "--headless=new",
       "--disable-gpu",
       "--no-first-run",
@@ -8341,24 +8339,31 @@ async function openChrome(url) {
       `--user-data-dir=${profile}`,
       "about:blank",
     ], { stdio: "ignore" });
+    let startupError;
+    child.once("error", (error) => { startupError = error; });
+    child.once("exit", (code, signal) => {
+      startupError = new Error(`Chrome exited before connecting: ${signal ?? code}`);
+    });
     let page = null;
     for (let i = 0; i < 150 && !page; i += 1) {
+      if (startupError) throw startupError;
       try {
-        const list = await fetch(`http://127.0.0.1:${port}/json/list`).then((response) => response.json());
+        const list = await fetch(`http://127.0.0.1:${port}/json/list`, {
+          signal: AbortSignal.timeout(1000),
+        }).then((response) => response.json());
         page = list.find((item) => item.type === "page" && item.webSocketDebuggerUrl);
       } catch {
         page = null;
       }
       if (!page) await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    if (!page) {
-      child.kill("SIGKILL");
-      lastError = new Error("Chrome 调试端口没有起来");
-      continue;
-    }
-    return attachChrome(url, child, page);
+    if (!page) throw new Error("Chrome 调试端口没有起来");
+    return await attachChrome(url, child, page);
+  } catch (error) {
+    chromeStartupFailed = true;
+    if (child?.pid && child.exitCode === null && child.signalCode === null) child.kill();
+    throw error;
   }
-  throw lastError ?? new Error("Chrome 调试端口没有起来");
 }
 
 async function attachChrome(url, child, page) {
