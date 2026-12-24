@@ -1,3 +1,5 @@
+import { scheduledPrompt, sourceReply, type ScheduledPrompt } from "./source-face";
+
 /**
  * Maps a kernel fact to one conversation entry.
  * Transport and cursors stay in the kernel client.
@@ -37,6 +39,16 @@ export interface EntryProjection {
   display?: "answer" | "record" | "source";
   /** The note is retained protocol text. The page folds it and does not parse it again. */
   fold_note?: boolean;
+  /** Who wrote an unbound source line in its own session. */
+  speaker?: "assistant" | "other";
+  /** When the source session recorded it. Arrival here can be much later. */
+  occurred_at?: string;
+  /** The visible SAY of an unbound assistant line. The body keeps the raw text. */
+  reply?: string;
+  /** The raw text has directives besides SAY, so the page offers it folded. */
+  reply_record?: boolean;
+  /** An unbound line that is a fired reminder, not something a person typed. */
+  scheduled?: ScheduledPrompt;
 }
 
 /** Typed fields for one stored source entry. Ordinary chat bubbles have none. */
@@ -48,16 +60,38 @@ export function projectEntry(input: {
   verified: boolean;
   /** Retained protocol text, stored apart from the visible body. */
   record?: boolean;
+  speaker?: string;
+  occurredAt?: string;
 }): EntryProjection | undefined {
+  const occurred = input.occurredAt && Number.isFinite(Date.parse(input.occurredAt))
+    ? { occurred_at: input.occurredAt }
+    : {};
   if (input.kind === "source") {
     const bound = input.verified && input.record === true;
+    if (bound) {
+      return {
+        source_thread_id: input.threadId,
+        association: "bound",
+        entry_kind: "activity",
+        delivery: "unverified",
+        display: "record",
+        fold_note: true,
+      };
+    }
+    const speaker = input.speaker === "assistant" ? "assistant" : input.speaker ? "other" : undefined;
+    const reply = speaker === "assistant" ? sourceReply(input.body) : null;
+    const scheduled = speaker === "other" ? scheduledPrompt(input.body) : null;
     return {
       source_thread_id: input.threadId,
-      association: bound ? "bound" : "unbound",
-      entry_kind: bound ? "activity" : "message",
+      association: "unbound",
+      entry_kind: "message",
       delivery: "unverified",
-      display: bound ? "record" : "source",
-      ...(bound ? { fold_note: true } : {}),
+      display: "source",
+      ...(speaker ? { speaker } : {}),
+      ...occurred,
+      ...(reply ? { reply: reply.text } : {}),
+      ...(reply && reply.record ? { reply_record: true } : {}),
+      ...(scheduled ? { scheduled } : {}),
     };
   }
   if (input.kind === "activity") {
@@ -66,6 +100,7 @@ export function projectEntry(input: {
       association: input.verified ? "bound" : "unbound",
       entry_kind: "activity",
       delivery: input.verified ? "shown" : "unverified",
+      ...(input.verified ? {} : occurred),
     };
   }
   if (input.kind === "text" && input.id.startsWith("b-src-")) {

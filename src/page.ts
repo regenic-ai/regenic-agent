@@ -1,6 +1,7 @@
 import { validateAnswers } from "./questions";
 import { AGENT_PAGE_CSS } from "./page-style";
 import { renderScheduleCard } from "./schedule-card";
+import { renderSourceSession } from "./source-session";
 
 /** Keep checked and typed answers when a poll redraws the chat. Identical markup is left alone. */
 export function retainCardChoices(
@@ -151,6 +152,7 @@ ${AGENT_PAGE_CSS}  </style>
     const retainCardChoices = ${retainCardChoices.toString()};
     const validateAnswers = ${validateAnswers.toString()};
     const renderScheduleCard = ${renderScheduleCard.toString()};
+    const renderSourceSession = ${renderSourceSession.toString()};
     const chat = document.querySelector("#chat");
     const memory = document.querySelector("#memory");
     const executor = document.querySelector("#executor");
@@ -563,7 +565,7 @@ ${AGENT_PAGE_CSS}  </style>
         }
         group.bubbles.push(bubble);
       }
-      return groups.map((group) => renderSourceTrail(group.bubbles, true, group.threadId)).join("");
+      return groups.map((group) => renderSourceSession(group.bubbles, group.threadId, escapeText, escapeAttr)).join("");
     }
     function protocolRecord(note) {
       return typeof note === "string" && /(^|\\n)(?:SAY|NOTE|QUIET|ASK|SEND|TASK|REMEMBER)(?:\\n| )/.test(note);
