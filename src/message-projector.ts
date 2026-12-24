@@ -604,25 +604,32 @@ export class MessageProjector {
   }
 
   factThreadId(id: string): string | null {
+    return this.factBinding(id).threadId ?? null;
+  }
+
+  private factBinding(id: string): { threadId?: string; speaker?: string; occurredAt?: string } {
     const raw = this.store.meta(`fact_bind:${id}`);
-    if (!raw) return null;
+    if (!raw) return {};
     try {
-      const parsed = JSON.parse(raw) as { threadId?: unknown };
-      return typeof parsed.threadId === "string" && parsed.threadId ? parsed.threadId : null;
+      const parsed = JSON.parse(raw) as { threadId?: unknown; speaker?: unknown; occurredAt?: unknown };
+      const text = (value: unknown) => typeof value === "string" && value ? value : undefined;
+      return { threadId: text(parsed.threadId), speaker: text(parsed.speaker), occurredAt: text(parsed.occurredAt) };
     } catch {
-      return null;
+      return {};
     }
   }
 
   entryProjection(bubble: BubbleRecord): EntryProjection | undefined {
-    const threadId = this.factThreadId(bubble.id);
+    const bound = this.factBinding(bubble.id);
     return projectEntry({
       id: bubble.id,
       kind: bubble.kind,
       body: bubble.body,
-      threadId,
+      threadId: bound.threadId ?? null,
       verified: this.store.meta(`fact_verified:${bubble.id}`) === "1",
       record: this.store.meta(`fact_record:${bubble.id}`) === "1",
+      speaker: bound.speaker,
+      occurredAt: bound.occurredAt,
     });
   }
 

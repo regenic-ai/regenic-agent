@@ -1,6 +1,7 @@
 import { validateAnswers } from "./questions";
 import { AGENT_PAGE_CSS } from "./page-style";
 import { renderScheduleCard } from "./schedule-card";
+import { renderSourceSession } from "./source-session";
 
 /** Keep checked and typed answers when a poll redraws the chat. Identical markup is left alone. */
 export function retainCardChoices(
@@ -135,7 +136,7 @@ ${AGENT_PAGE_CSS}  </style>
       <main id="chat" aria-label="对话"></main>
     </div>
   </div>
-  <div class="composer-wrap"><form id="composer">
+  <div class="composer-wrap"><button id="jump-latest" class="quiet" type="button" hidden>回到最新 <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.4V12.6M3.8 8.6 8 12.8l4.2-4.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button><form id="composer">
     <textarea id="draft" aria-label="输入消息" placeholder="交代一件事…" rows="1"></textarea>
     <div class="composer-bottom">
       <div class="composer-tools">
@@ -151,6 +152,7 @@ ${AGENT_PAGE_CSS}  </style>
     const retainCardChoices = ${retainCardChoices.toString()};
     const validateAnswers = ${validateAnswers.toString()};
     const renderScheduleCard = ${renderScheduleCard.toString()};
+    const renderSourceSession = ${renderSourceSession.toString()};
     const chat = document.querySelector("#chat");
     const memory = document.querySelector("#memory");
     const executor = document.querySelector("#executor");
@@ -365,6 +367,29 @@ ${AGENT_PAGE_CSS}  </style>
       if (button.dataset.act === "wait-queued") {
         return;
       }
+      if (button.dataset.act === "copy-source") {
+        const reply = button.closest(".source-reply");
+        const body = reply ? reply.querySelector(".source-text").innerText : "";
+        const text = body && reply.dataset.heading ? reply.dataset.heading + "\\n" + body : body;
+        if (!text) return;
+        let copied = false;
+        try {
+          await navigator.clipboard.writeText(text);
+          copied = true;
+        } catch {
+          const field = document.createElement("textarea");
+          field.value = text;
+          field.style.position = "fixed";
+          field.style.opacity = "0";
+          document.body.appendChild(field);
+          field.select();
+          copied = document.execCommand("copy");
+          field.remove();
+        }
+        button.textContent = copied ? "已复制" : "复制失败";
+        setTimeout(() => { button.textContent = "复制"; }, 1500);
+        return;
+      }
       if (button.dataset.act === "retarget" || button.dataset.act === "cancel-queued" || button.dataset.act === "retry-queued" || button.dataset.act === "check-queued") {
         button.disabled = true;
         const action = button.dataset.act === "retarget" ? "retarget"
@@ -563,7 +588,7 @@ ${AGENT_PAGE_CSS}  </style>
         }
         group.bubbles.push(bubble);
       }
-      return groups.map((group) => renderSourceTrail(group.bubbles, true, group.threadId)).join("");
+      return groups.map((group) => renderSourceSession(group.bubbles, group.threadId, escapeText, escapeAttr)).join("");
     }
     function protocolRecord(note) {
       return typeof note === "string" && /(^|\\n)(?:SAY|NOTE|QUIET|ASK|SEND|TASK|REMEMBER)(?:\\n| )/.test(note);
@@ -810,11 +835,27 @@ ${AGENT_PAGE_CSS}  </style>
       return String(value ?? "").replace(/[&<>]/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[char]));
     }
     function escapeAttr(value) { return escapeText(value).replace(/"/g, "&quot;"); }
+    const jumpLatest = document.querySelector("#jump-latest");
+    function syncJump() {
+      jumpLatest.hidden = conversation.scrollHeight - conversation.scrollTop - conversation.clientHeight < 400;
+    }
+    conversation.addEventListener("scroll", syncJump, { passive: true });
+    jumpLatest.onclick = () => conversation.scrollTo({ top: conversation.scrollHeight, behavior: "smooth" });
+    function landOnLatest() {
+      conversation.scrollTop = conversation.scrollHeight;
+      const last = chat.lastElementChild;
+      if (!last || !last.classList.contains("source-section")) return;
+      const runs = last.querySelectorAll(".source-run[open]");
+      const target = runs.length ? runs[runs.length - 1] : null;
+      if (!target || target.offsetHeight <= conversation.clientHeight) return;
+      conversation.scrollTop += target.getBoundingClientRect().top - conversation.getBoundingClientRect().top - 16;
+    }
     async function update() {
       try {
         const wasReady = ready;
         await refresh();
-        if (!wasReady) conversation.scrollTop = conversation.scrollHeight;
+        if (!wasReady) landOnLatest();
+        syncJump();
       } catch {
         sendWait.hidden = false;
         sendWait.textContent = "连接中断，正在重试…";
