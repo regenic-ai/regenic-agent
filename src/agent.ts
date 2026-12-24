@@ -1180,7 +1180,8 @@ export class PersonalAgent {
       const detail = error instanceof Error && error.message
         ? error.message
         : dailyFailureFallback(latest);
-      this.system("text", detail, null, "daily-fail-" + latest.attempt_id);
+      // The attempt id carries no link back to the request, so place the notice by the request itself.
+      this.within(bubbleId, () => this.system("text", detail, null, "daily-fail-" + latest.attempt_id));
     });
   }
 
