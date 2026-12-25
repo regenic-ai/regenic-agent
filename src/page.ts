@@ -1,3 +1,4 @@
+import { MEMORY_LIMITS } from "./memory";
 import { validateAnswers } from "./questions";
 import { AGENT_PAGE_CSS } from "./page-style";
 import { renderRich } from "./rich-text";
@@ -153,8 +154,24 @@ ${AGENT_PAGE_CSS}  </style>
     </header>
     <div class="conversation" id="conversation">
       <div class="content">
-        <section id="memory" hidden></section>
+        <section id="memory" hidden>
+          <p class="memory-lead">你写的三段会写进提示词。今天的记录和这一轮之前的对话放在后面的 CONTEXT 里，有变化才附上。对话里让助手记住的话也会写到这里。</p>
+          <h2 class="memory-layer">你写的</h2>
+          <div class="memory-field"><span class="memory-head"><span class="memory-name">助手设定</span><span class="memory-tools"><button class="memory-link" id="memory-role-reset" type="button">恢复默认</button><span class="memory-count" data-count="role"></span></span></span><span class="memory-hint">角色和说话方式，可以恢复默认</span><textarea data-memory="role" data-limit="${MEMORY_LIMITS.role}" rows="3" aria-label="助手设定"></textarea></div>
+          <label class="memory-field"><span class="memory-head"><span class="memory-name">关于你</span><span class="memory-count" data-count="about"></span></span><span class="memory-hint">称呼、时区、工作背景</span><textarea data-memory="about" data-limit="${MEMORY_LIMITS.about}" rows="4" placeholder="例如：叫我阿年；时区 Asia/Shanghai" aria-label="关于你"></textarea></label>
+          <label class="memory-field"><span class="memory-head"><span class="memory-name">规则</span><span class="memory-count" data-count="rules"></span></span><span class="memory-hint">一行一条，执行器一直遵守</span><textarea data-memory="rules" data-limit="${MEMORY_LIMITS.rules}" rows="6" placeholder="例如：先给结论；对外发消息前先给我确认" aria-label="规则"></textarea></label>
+          <h2 class="memory-layer">每轮变化</h2>
+          <label class="memory-field"><span class="memory-head"><span class="memory-name">今天</span><span class="memory-count" data-count="log"></span></span><span class="memory-hint">今天做过的事，明天换一页，放进 CONTEXT 的 today</span><textarea data-memory="log" data-limit="${MEMORY_LIMITS.log}" rows="4" placeholder="例如：- 汇总了本周发票" aria-label="今天"></textarea></label>
+          <div class="memory-recent" id="memory-recent" hidden><span class="memory-name">助手最近记下</span><ul></ul></div>
+          <details class="memory-preview"><summary>查看执行器收到的提示</summary><div id="memory-prompt"></div></details>
+          <div class="memory-actions">
+            <span id="memory-status" class="note" role="status"></span>
+            <button class="quiet" id="memory-cancel" type="button" disabled>还原</button>
+            <button id="memory-save" type="button" disabled>保存</button>
+          </div>
+        </section>
         <div class="notice" id="missing-executor" hidden role="status"><strong>还没有可用的 Agent。</strong>在「应用」中安装后，留下的消息会自动处理。</div>
+        <div class="notice" id="chat-only-executor" hidden role="status"><strong>这个执行器只能对话。</strong>发消息、后台任务和记忆需要支持客户端工具的执行器。</div>
         <main id="chat" aria-label="对话"></main>
       </div>
     </div>
@@ -182,6 +199,7 @@ ${AGENT_PAGE_CSS}  </style>
     const draft = document.querySelector("#draft");
     const conversation = document.querySelector("#conversation");
     const missingExecutor = document.querySelector("#missing-executor");
+    const chatOnlyExecutor = document.querySelector("#chat-only-executor");
     const memoryToggle = document.querySelector("#memory-toggle");
     const sidebar = document.querySelector("#sidebar");
     const threadList = document.querySelector("#threads");
@@ -221,11 +239,184 @@ ${AGENT_PAGE_CSS}  </style>
         document.querySelector("#composer").requestSubmit();
       }
     });
-    memoryToggle.onclick = () => {
-      memory.hidden = !memory.hidden;
-      memoryToggle.setAttribute("aria-expanded", String(!memory.hidden));
-      if (!memory.hidden) conversation.scrollTop = 0;
+    let memoryDirty = false;
+    const memoryFields = () => [...memory.querySelectorAll("[data-memory]")];
+    const SECTION_SOURCE = { system: "系统", user: "你写的", turn: "每轮变化" };
+    const MEMORY_KIND = { about: "关于你", rule: "规则", log: "今天" };
+    let previewSeq = 0;
+    let previewTimer = 0;
+    function renderPreview(sections) {
+      const prompt = document.querySelector("#memory-prompt");
+      prompt.replaceChildren(...(sections || []).map((section) => {
+        const block = document.createElement("div");
+        block.className = "prompt-section";
+        block.dataset.source = section.source;
+        const tag = document.createElement(section.field ? "button" : "span");
+        tag.className = "prompt-source";
+        tag.textContent = SECTION_SOURCE[section.source] || "";
+        if (section.field) {
+          tag.type = "button";
+          tag.title = "编辑这一段";
+          tag.onclick = () => {
+            const field = memory.querySelector('[data-memory="' + section.field + '"]');
+            if (field) field.focus();
+          };
+        }
+        const text = document.createElement("pre");
+        text.textContent = section.text;
+        block.append(tag, text);
+        return block;
+      }));
+    }
+    function renderRecent(entries) {
+      const recent = document.querySelector("#memory-recent");
+      const list = recent.querySelector("ul");
+      recent.hidden = !entries || entries.length === 0;
+      list.replaceChildren(...(entries || []).slice().reverse().map((entry) => {
+        const item = document.createElement("li");
+        const kind = document.createElement("span");
+        kind.className = "memory-recent-kind";
+        kind.textContent = MEMORY_KIND[entry.kind] || entry.kind;
+        const line = document.createElement("span");
+        line.className = "memory-recent-line";
+        line.textContent = entry.line;
+        const undo = document.createElement("button");
+        undo.type = "button";
+        undo.className = "memory-link";
+        undo.textContent = "撤销";
+        undo.disabled = memoryDirty;
+        undo.title = memoryDirty ? "先保存或还原当前修改" : "从记忆里删掉这一行";
+        undo.onclick = () => { void forgetMemory(entry.id); };
+        item.append(kind, line, undo);
+        return item;
+      }));
+    }
+    function fillMemory(state) {
+      if (!state || !state.memory) return;
+      for (const field of memoryFields()) {
+        const next = state.memory[field.dataset.memory] || "";
+        if (field.value !== next) field.value = next;
+      }
+      previewSeq += 1;
+      renderPreview(state.memory.preview);
+      memoryDirty = false;
+      renderRecent(state.memory.recent);
+      syncMemorySave();
+    }
+    function memoryDraft() {
+      return Object.fromEntries(memoryFields().map((field) => [field.dataset.memory, field.value]));
+    }
+    async function previewDraft() {
+      const seq = ++previewSeq;
+      const response = await fetch("/api/memory/preview", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(memoryDraft()),
+      }).catch(() => null);
+      if (!response || !response.ok || seq !== previewSeq) return;
+      const body = await response.json();
+      if (seq === previewSeq) renderPreview(body.preview);
+    }
+    async function forgetMemory(id) {
+      if (memoryDirty) return;
+      const response = await fetch("/api/memory/forget", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id }),
+      });
+      if (!response.ok) {
+        memoryStatus("没有撤销成功，可以再试一次");
+        return;
+      }
+      lastState = await response.json();
+      fillMemory(lastState);
+      memoryStatus("已撤销，下一轮开始生效");
+    }
+    function syncMemoryCounts() {
+      for (const field of memoryFields()) {
+        const count = memory.querySelector('[data-count="' + field.dataset.memory + '"]');
+        if (!count) continue;
+        const limit = Number(field.dataset.limit) || 0;
+        const length = field.value.trim().length;
+        count.textContent = length + " / " + limit;
+        count.classList.toggle("is-over", length > limit);
+        count.title = length > limit ? "超出的部分不会交给执行器，只保留最后 " + limit + " 字" : "";
+      }
+    }
+    function memoryStatus(text) {
+      const status = document.querySelector("#memory-status");
+      if (status) status.textContent = text;
+    }
+    function syncMemorySave() {
+      document.querySelector("#memory-save").disabled = !memoryDirty;
+      document.querySelector("#memory-cancel").disabled = !memoryDirty;
+      syncMemoryCounts();
+    }
+    function setMemoryOpen(open) {
+      memory.hidden = !open;
+      chat.hidden = open;
+      memoryToggle.setAttribute("aria-expanded", String(open));
+      if (open) {
+        document.body.classList.remove("side-open");
+        syncSideButtons();
+        if (!memoryDirty) {
+          fillMemory(lastState);
+          memoryStatus("");
+        }
+        conversation.scrollTop = 0;
+        viewTitle.textContent = "记忆";
+        viewTitle.classList.remove("is-editable");
+        composerWrap.hidden = true;
+        missingExecutor.hidden = true;
+        const first = memory.querySelector("[data-memory]");
+        if (first) first.focus();
+      } else {
+        composerWrap.hidden = view.kind !== "chat";
+        paint();
+        if (view.kind === "chat") draft.focus();
+      }
+    }
+    memoryToggle.onclick = () => setMemoryOpen(memory.hidden);
+    memory.addEventListener("input", () => {
+      memoryDirty = true;
+      syncMemorySave();
+      renderRecent(lastState && lastState.memory ? lastState.memory.recent : []);
+      memoryStatus("有未保存的修改");
+      clearTimeout(previewTimer);
+      previewTimer = setTimeout(() => { void previewDraft(); }, 250);
+    });
+    document.querySelector("#memory-role-reset").onclick = () => {
+      const role = memory.querySelector('[data-memory="role"]');
+      if (!role || !lastState || !lastState.memory || role.value === lastState.memory.default_role) return;
+      role.value = lastState.memory.default_role;
+      role.dispatchEvent(new Event("input", { bubbles: true }));
     };
+    document.querySelector("#memory-cancel").onclick = () => {
+      fillMemory(lastState);
+      memoryStatus("已还原到上次保存的内容");
+    };
+    async function saveMemory() {
+      if (!memoryDirty) return;
+      const response = await fetch("/api/memory", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(memoryDraft()),
+      });
+      if (!response.ok) {
+        memoryStatus("没有保存成功，内容还在，可以再试一次");
+        return;
+      }
+      lastState = await response.json();
+      fillMemory(lastState);
+      memoryStatus("已保存，下一轮开始生效");
+    }
+    document.querySelector("#memory-save").onclick = () => { void saveMemory(); };
+    memory.addEventListener("keydown", (event) => {
+      if ((event.metaKey || event.ctrlKey) && event.key === "s") {
+        event.preventDefault();
+        void saveMemory();
+      }
+    });
     executor.onchange = async () => {
       await fetch("/api/executor", {
         method: "POST",
@@ -257,6 +448,7 @@ ${AGENT_PAGE_CSS}  </style>
     syncSideButtons();
     async function openChat(id, fresh) {
       const seq = ++switchSeq;
+      if (!memory.hidden) setMemoryOpen(false);
       view = { kind: "chat", id, fresh, thread: "" };
       clearScheduleScope();
       document.body.classList.remove("side-open");
@@ -272,6 +464,7 @@ ${AGENT_PAGE_CSS}  </style>
       if (seq === switchSeq) await refresh();
     }
     function openSource(threadId) {
+      if (!memory.hidden) setMemoryOpen(false);
       view = { kind: "source", id: view.id, fresh: view.fresh, thread: threadId };
       document.body.classList.remove("side-open");
       syncSideButtons();
@@ -507,6 +700,15 @@ ${AGENT_PAGE_CSS}  </style>
         chat.appendChild(node);
       }
     }
+    chat.addEventListener("keydown", (event) => {
+      const field = event.target.closest && event.target.closest("input[data-custom]");
+      if (!field || event.key !== "Enter" || event.isComposing) return;
+      const card = field.closest("[data-card]");
+      const submit = card && card.querySelector('button[data-act="answer"]');
+      if (!submit) return;
+      event.preventDefault();
+      submit.click();
+    });
     chat.onclick = async (event) => {
       const button = event.target.closest("button[data-act]");
       if (!button) return;
@@ -560,11 +762,25 @@ ${AGENT_PAGE_CSS}  </style>
         scheduleDraftRef = scheduleRef;
         scheduleScope.textContent = "关于「" + title + "」 ×";
         scheduleScope.hidden = false;
-        draft.placeholder = "追问或修改这个定时任务…";
+        draft.placeholder = button.dataset.scheduleMode === "edit" ? "修改这个定时任务…" : "追问这个定时任务…";
         draft.focus();
         return;
       }
-      if (button.dataset.act === "suggest" || button.dataset.act === "schedule-act") {
+      if (button.dataset.act === "schedule-try" || button.dataset.act === "schedule-enabled" || button.dataset.act === "schedule-history" || button.dataset.act === "schedule-list") {
+        button.disabled = true;
+        const scheduleRef = (button.dataset.scheduleRef || "").trim();
+        const schedulePath = button.dataset.act === "schedule-list"
+          ? "/api/schedules"
+          : "/api/schedules/" + encodeURIComponent(scheduleRef) + "/"
+            + (button.dataset.act === "schedule-try" ? "try" : button.dataset.act === "schedule-history" ? "history" : "enabled");
+        const body = button.dataset.act === "schedule-enabled"
+          ? JSON.stringify({ enabled: button.dataset.enabled === "1" })
+          : "{}";
+        await fetch(schedulePath, { method: "POST", headers: { "content-type": "application/json" }, body });
+        await refresh();
+        return;
+      }
+      if (button.dataset.act === "suggest") {
         const text = (button.dataset.text || "").trim();
         if (!text || !ready || view.kind !== "chat") return;
         button.disabled = true;
@@ -572,7 +788,6 @@ ${AGENT_PAGE_CSS}  </style>
           clientId: crypto.randomUUID(),
           text,
           conversationId: view.id,
-          scheduleRef: (button.dataset.scheduleRef || "").trim() || undefined,
           failed: false,
           inflight: false,
           acked: false,
@@ -581,7 +796,7 @@ ${AGENT_PAGE_CSS}  </style>
         view.fresh = false;
         renderOutgoing();
         void deliverQueue();
-        if (card && button.dataset.act === "suggest") {
+        if (card) {
           await fetch("/api/cards/" + card.dataset.card + "/dismiss", { method: "POST" });
         }
         await refresh();
@@ -666,7 +881,9 @@ ${AGENT_PAGE_CSS}  </style>
       const switched = key !== paintedView;
       const nearBottom = conversation.scrollHeight - conversation.scrollTop - conversation.clientHeight < 100;
       const interactive = state.executors.filter((item) => item.interactive);
-      missingExecutor.hidden = interactive.length > 0 || view.kind !== "chat";
+      missingExecutor.hidden = !memory.hidden || interactive.length > 0 || view.kind !== "chat";
+      const current = interactive.find((item) => item.id === state.executor_id);
+      chatOnlyExecutor.hidden = !memory.hidden || view.kind !== "chat" || !current || current.client_tools === true;
       executor.hidden = interactive.length === 0;
       const options = interactive.map((item) =>
         '<option value="' + escapeAttr(item.id) + '">' + escapeText(item.label) + "</option>"
@@ -688,9 +905,13 @@ ${AGENT_PAGE_CSS}  </style>
         view = { kind: "chat", id: view.id, fresh: view.fresh, thread: "" };
       }
       renderSidebar(state, sources);
-      composerWrap.hidden = view.kind !== "chat";
-      viewOpen.hidden = view.kind !== "source" || !view.thread;
-      if (!viewTitle.isContentEditable) {
+      composerWrap.hidden = !memory.hidden || view.kind !== "chat";
+      chat.hidden = !memory.hidden;
+      viewOpen.hidden = !memory.hidden || view.kind !== "source" || !view.thread;
+      if (!memory.hidden) {
+        viewTitle.textContent = "记忆";
+        viewTitle.classList.remove("is-editable");
+      } else if (!viewTitle.isContentEditable) {
         const listed = (state.conversations || []).find((item) => item.id === view.id);
         const group = sources.find((item) => item.threadId === view.thread);
         viewTitle.textContent = view.kind === "source" ? (group ? group.title : "执行记录") : (listed ? listed.title : "新对话");
@@ -705,13 +926,7 @@ ${AGENT_PAGE_CSS}  </style>
       paintedView = key;
       if (switched) landOnLatest();
       else if (nearBottom) conversation.scrollTop = conversation.scrollHeight;
-      const nextMemory = "<h2>关于</h2><pre>" + escapeText(state.memory.about || "（空）")
-        + "</pre><h2>规则</h2><pre>" + escapeText(state.memory.rules || "（空）")
-        + "</pre><h2>今天</h2><pre>" + escapeText(state.memory.log || "（空）") + "</pre>";
-      if (memory.getAttribute("data-markup") !== nextMemory) {
-        memory.innerHTML = nextMemory;
-        memory.setAttribute("data-markup", nextMemory);
-      }
+      if (!memory.hidden && !memoryDirty) fillMemory(state);
       syncJump();
     }
     function inConversation(state, bubble) {
@@ -774,7 +989,7 @@ ${AGENT_PAGE_CSS}  </style>
         if (scheduled && scheduled.title) group.title = String(scheduled.title);
         if (projection.entry_kind !== "message") continue;
         const said = projection.reply || bubble.body;
-        const line = String(said || "").split("\\n").map((item) => item.trim()).find((item) => item && !/^(?:SAY|REPLY|NOTE)$/.test(item)) || "";
+        const line = String(said || "").split("\\n").map((item) => item.trim()).find((item) => item) || "";
         if (!line) continue;
         if (projection.speaker === "user" && !group.prompt) group.prompt = line;
         if (projection.speaker === "assistant") group.reply = line.replace(/^【([^】]+)】$/, "$1").replace(/\\*\\*/g, "");
@@ -852,16 +1067,13 @@ ${AGENT_PAGE_CSS}  </style>
         && bubble.projection.entry_kind === "message"
         && bubble.projection.delivery === "shown";
     }
-    function protocolRecord(note) {
-      return typeof note === "string" && /(^|\\n)(?:SAY|NOTE|QUIET|ASK|SEND|TASK|REMEMBER)(?:\\n| )/.test(note);
-    }
     function renderSourceTrail(group, quoted, threadId) {
       const message = group.find((item) => item.kind === "source");
       const boundRecord = message && message.projection && message.projection.display === "record";
       const boundNotes = boundRecord
         ? group.filter((item) => item.kind === "source" && item.projection && item.projection.display === "record" && item.note)
         : [];
-      const rawNote = !boundRecord && message && (message.projection && message.projection.fold_note || protocolRecord(message.note))
+      const rawNote = !boundRecord && message && message.projection && message.projection.fold_note
         ? message.note
         : "";
       const caption = boundRecord
@@ -907,8 +1119,7 @@ ${AGENT_PAGE_CSS}  </style>
       const shownAnswer = bubble.projection && bubble.projection.entry_kind === "message" && bubble.projection.delivery === "shown";
       const klass = bubble.role === "user" ? "user" : (shownAnswer ? "agent answer" : bubble.kind === "memory" ? "agent is-quiet" : "agent");
       const status = bubble.note || "";
-      const raw = bubble.projection && bubble.projection.fold_note
-        || status && /(^|\\n)(?:SAY|NOTE|QUIET|ASK|SEND|TASK|REMEMBER)(?:\\n| )/.test(status);
+      const raw = bubble.projection && bubble.projection.fold_note;
       const note = raw
         ? '<details class="raw-record" data-progress="' + escapeAttr(bubble.id) + '"><summary>原始记录</summary><pre>' + escapeText(status) + "</pre></details>"
         : (status ? '<span class="note">' + escapeText(status) + "</span>" : "");
@@ -962,12 +1173,29 @@ ${AGENT_PAGE_CSS}  </style>
       const thread = card.payload && card.payload.thread_id
         ? ' data-thread="' + escapeAttr(card.payload.thread_id) + '"'
         : "";
-      const source = card.type === "source"
-        ? (card.payload && card.payload.output === "unresolved" && card.status === "open" ? " unresolved" : " settled")
-        : "";
-      const lead = card.type === "schedule" ? "" : "<div>" + rich(withoutIds(body)) + "</div>";
+      const open = card.status === "open" || card.status === "failed";
+      const source = card.type === "unresolved" && open
+        ? " unresolved"
+        : card.type === "session" || (!open && card.type !== "schedule") ? " settled" : "";
+      const kicker = open ? cardKicker(card) : "";
+      const lead = card.type === "schedule" || (open && card.type === "question" && repeatsPrompt(card, body))
+        ? ""
+        : "<div>" + rich(withoutIds(body)) + "</div>";
       return '<div class="bubble card' + source + '" data-card="' + escapeAttr(card.id) + '"' + thread + ">"
+        + (kicker ? '<div class="card-kicker">' + kicker + "</div>" : "")
         + lead + renderCard(card) + "</div>";
+    }
+    function repeatsPrompt(card, body) {
+      const text = String(body || "").trim();
+      const items = (card.payload && card.payload.items) || [];
+      const prompts = items.length ? items.map((item) => item.prompt || "") : [card.payload && (card.payload.question || card.payload.prompt) || ""];
+      return !text || prompts.some((prompt) => prompt && prompt.trim() === text);
+    }
+    function cardKicker(card) {
+      if (card.type === "question") return "需要你回答";
+      if (card.type === "send") return "确认后发送";
+      if (card.type === "unresolved") return "需要你决定";
+      return "";
     }
     /** Run and session ids stay in the record. The open action carries them. */
     function withoutIds(text) {
@@ -996,18 +1224,19 @@ ${AGENT_PAGE_CSS}  </style>
         return renderScheduleCard(card, escapeText, escapeAttr);
       }
       if (card.type === "starter") return "";
-      if (card.type === "source") {
-        if (card.payload && card.payload.output === "truncated" && card.status === "open") {
-          const thread = card.payload.thread_id
-            ? '<button class="quiet" data-act="thread" type="button">打开原会话</button>'
-            : "";
-          const notice = card.payload.notice
-            ? '<div class="note">' + escapeText(card.payload.notice) + "</div>"
-            : "";
-          return '<div class="card-actions"><button data-act="continue" type="button">继续这一轮</button>' + thread + "</div>" + notice;
-        }
-        const open = card.payload && card.payload.output === "unresolved" && card.status === "open";
-        const waiting = open && Boolean(card.payload.requested);
+      if (card.type === "continue") {
+        if (card.status !== "open") return '<div class="card-meta">' + escapeText(statusLabel(card)) + "</div>";
+        const thread = card.payload && card.payload.thread_id
+          ? '<button class="quiet" data-act="thread" type="button">打开原会话</button>'
+          : "";
+        const notice = card.payload && card.payload.notice
+          ? '<div class="note">' + escapeText(card.payload.notice) + "</div>"
+          : "";
+        return '<div class="card-actions"><button data-act="continue" type="button">继续这一轮</button>' + thread + "</div>" + notice;
+      }
+      if (card.type === "unresolved") {
+        const open = card.status === "open";
+        const waiting = open && card.payload && Boolean(card.payload.requested);
         const disabled = waiting ? " disabled" : "";
         const openThread = card.payload && card.payload.thread_id
           ? '<button class="quiet" data-act="thread" type="button">打开原会话</button>'
@@ -1016,13 +1245,20 @@ ${AGENT_PAGE_CSS}  </style>
           ? '<button class="outline" data-act="release" type="button"' + disabled + '>先继续</button>'
             + '<button class="quiet" data-act="leave" type="button"' + disabled + '>结束这一轮</button>'
           : "";
-        const notice = open && card.payload.notice
+        const notice = open && card.payload && card.payload.notice
           ? '<div class="note">' + escapeText(card.payload.notice) + "</div>"
           : "";
         const hint = open
           ? '<details class="card-hint"><summary>说明</summary>先继续：不再等这一轮，接着处理你的下一条。结束这一轮：停止并退出。都不会重新执行。</details>'
           : "";
+        if (!open) return '<div class="card-meta">' + escapeText(statusLabel(card)) + "</div>" + (openThread ? '<div class="card-actions">' + openThread + "</div>" : "");
         return openThread || choice ? '<div class="card-actions">' + choice + openThread + "</div>" + notice + hint : "";
+      }
+      if (card.type === "session") {
+        const openThread = card.payload && card.payload.thread_id
+          ? '<div class="card-actions"><button class="quiet" data-act="thread" type="button">打开原会话</button></div>'
+          : "";
+        return openThread;
       }
       const notice = card.payload && card.payload.notice
         ? '<div class="note">' + escapeText(card.payload.notice) + "</div>"
@@ -1034,7 +1270,15 @@ ${AGENT_PAGE_CSS}  </style>
         return '<div class="card-meta">' + escapeText(statusLabel(card)) + "</div>" + notice + openThread;
       }
       if (card.type === "send") {
-        return notice + "<p>" + escapeText(card.payload.text || "") + '</p><div class="card-actions"><button data-act="confirm" type="button">发送</button><button class="quiet" data-act="cancel" type="button">不发</button></div>';
+        return notice + '<blockquote class="send-draft">' + escapeText(card.payload.text || "") + '</blockquote><div class="card-actions"><button data-act="confirm" type="button">发送</button><button class="quiet" data-act="cancel" type="button">不发</button></div>';
+      }
+      if (card.type !== "question") return '<div class="card-meta">' + escapeText(statusLabel(card)) + "</div>";
+      return renderQuestion(card, notice);
+    }
+    function renderQuestion(card, notice) {
+      const source = card.payload && card.payload.source;
+      if (source !== "run" && source !== "schedule") {
+        return notice + '<div class="note">这道题不能在这里回答。</div>';
       }
       const items = card.payload && card.payload.items && card.payload.items.length
         ? card.payload.items
@@ -1076,22 +1320,31 @@ ${AGENT_PAGE_CSS}  </style>
       return notice + rendered + (answer || openThread ? '<div class="card-actions">' + answer + openThread + "</div>" : "");
     }
     function statusLabel(card) {
-      if (card.type !== "question") {
-        if (card.status === "done") return "已发送";
-        if (card.status === "cancelled") return "已取消";
-        if (card.status === "submitting") return "正在发送";
-        if (card.status === "checking") return card.payload && card.payload.review ? "结果还没确认" : "正在重试";
-        return card.status;
-      }
       const labels = {
-        checking: "正在核对",
-        submitting: "正在核对",
-        continuing: "已收到，正在继续任务",
-        done: "已回答",
-        expired: "已结束",
-        cancelled: "已取消",
+        question: {
+          checking: "正在核对",
+          submitting: "正在核对",
+          continuing: "已收到，正在继续任务",
+          done: "已回答",
+          expired: "已结束",
+          cancelled: "已取消",
+          failed: "没有提交成功",
+        },
+        send: {
+          done: "已发送",
+          cancelled: "已取消",
+          submitting: "正在发送",
+          checking: card.payload && card.payload.review ? "结果还没确认" : "正在重试",
+          failed: "没有发送成功",
+        },
+        continue: { done: "已继续", submitting: "正在继续" },
+        unresolved: { done: "已处理", cancelled: "已结束" },
+        session: { done: "已结束" },
+        schedule: { done: "已保存" },
+        starter: { done: "已关闭" },
       };
-      return labels[card.status] || card.status;
+      const named = labels[card.type] || {};
+      return named[card.status] || "处理中";
     }
     function escapeText(value) {
       return String(value ?? "").replace(/[&<>]/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[char]));

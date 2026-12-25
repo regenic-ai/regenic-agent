@@ -27,7 +27,7 @@ export function routeMatchesRun(
   return route != null && route.executorId === run.executor_id && route.chainId === run.chain_id;
 }
 
-/** Daily research and ordinary turns share the executor saved at enqueue. */
+/** Every turn uses the executor saved when the message was queued. */
 export function routeExecutorId(bubble: {
   target_executor_id?: string | null;
   target_chain_id?: string | null;
@@ -40,7 +40,7 @@ export function messageOperation(bubble: {
   body: string;
   client_id?: string | null;
   start_request?: string | null;
-}): "daily" | "continue" | "start" {
+}): "continue" | "start" {
   if (bubble.client_id?.startsWith("continue-") || bubble.start_request?.includes("\"continue\":true")) {
     return "continue";
   }
@@ -56,8 +56,7 @@ export function canEnterRunningTurn(
     target_chain_id?: string | null;
   },
   run: { executor_id: string; chain_id: string },
-  daily: boolean,
 ): boolean {
-  if (daily || bubble.start_request) return false;
+  if (bubble.start_request) return false;
   return routeMatchesRun(bubbleRoute(bubble), run);
 }

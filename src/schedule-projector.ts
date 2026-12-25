@@ -2,6 +2,11 @@ import type { ScheduleToolReceipt } from "./kernel-port";
 
 const WEEKDAYS = ["", "一", "二", "三", "四", "五", "六", "日"];
 
+/** Meta key holding the title Core saved for a schedule. */
+export function scheduleTitleKey(scheduleId: string): string {
+  return `schedule-title:${scheduleId}`;
+}
+
 export function scheduleDisplayDestination(
   destination: string | undefined,
   reportTo: { session_id?: string } | null | undefined,

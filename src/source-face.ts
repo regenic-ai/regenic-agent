@@ -1,4 +1,3 @@
-import { displayReply, parseAgentText } from "./protocol";
 
 /** One fired reminder that an executor replayed into its own session. */
 export interface ScheduledPrompt {
@@ -11,10 +10,10 @@ const REMINDER_BATCH = "[SCHEDULE REMINDER BATCH]";
 const TITLE_LIMIT = 60;
 
 /**
- * DSH writes a fired reminder into its session as a user turn: a marker line,
- * then `reminders_json:` with the occurrences. Anything else is not one.
+ * One executor writes a fired reminder into its session as a user turn: a marker
+ * line, then `reminders_json:` with the occurrences. Any other text is not one.
  */
-export function scheduledPrompt(text: string): ScheduledPrompt | null {
+function reminderBatch(text: string): ScheduledPrompt | null {
   const trimmed = text.replace(/\r\n/g, "\n").trim();
   if (!trimmed.startsWith(REMINDER_BATCH)) return null;
   const match = /^reminders_json:[ \t]*(\[[\s\S]*\])\s*$/m.exec(trimmed);
@@ -41,13 +40,21 @@ export function scheduledPrompt(text: string): ScheduledPrompt | null {
   return { at, title: title || "定时任务", count: Math.max(items.length, 1) };
 }
 
+/** Declared reminder formats. Text that matches none stays an ordinary message. */
+const REMINDER_FORMATS = [reminderBatch];
+
+export function scheduledPrompt(text: string): ScheduledPrompt | null {
+  for (const format of REMINDER_FORMATS) {
+    const parsed = format(text);
+    if (parsed) return parsed;
+  }
+  return null;
+}
+
 /**
- * The readable part of an assistant line from a source session. The raw text is kept apart.
- * `record` is set when the raw text carries more than SAY, so the page offers it.
+ * The readable part of an assistant line from a source session. The raw text is the answer.
  */
 export function sourceReply(text: string): { text: string; record: boolean } | null {
-  const shown = displayReply(text);
-  if (!shown.detail || !shown.body) return null;
-  const record = parseAgentText(shown.detail).some((action) => action.type !== "say");
-  return { text: shown.body, record };
+  const body = text.trim();
+  return body ? { text: body, record: false } : null;
 }

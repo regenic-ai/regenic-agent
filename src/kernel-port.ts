@@ -1,6 +1,8 @@
 /** Kernel contract and item facts. HTTP paths stay in kernel.ts. */
 
 import type { ExecutorChoice } from "./capabilities";
+import type { ClientToolDefinition, PendingCall } from "./client-tools";
+import type { RunContext } from "./protocol";
 
 export interface RunQuestion {
   question_id: string;
@@ -23,6 +25,7 @@ export interface RunSnapshot {
   /** Verified session the kernel attached to this run. Absent when it has none. */
   source_thread_id?: string;
   questions: RunQuestion[];
+  pending_calls: PendingCall[];
 }
 
 export interface StartRunInput {
@@ -31,7 +34,9 @@ export interface StartRunInput {
   task: string;
   clientRequestId: string;
   /** Structured recent conversation. The kernel places it after the task as CONTEXT. */
-  context?: { type: "recent_conversation"; messages: Array<{ role: "user" | "assistant"; text: string }> };
+  context?: RunContext;
+  /** Tools this run may call. Core forwards them and does not interpret them. */
+  clientTools?: ClientToolDefinition[];
   /** Ask the kernel to reuse the previous agent session on this chain. */
   continue?: boolean;
   /** Trusted assistant origin for schedule receipts. */
@@ -70,9 +75,14 @@ export interface ScheduleToolReceipt {
 }
 
 export interface AnswerInput {
-  questionId: string;
+  questionId?: string;
+  callId?: string;
   clientRequestId: string;
-  answers: Array<{ id: string; selected: string[]; custom?: string }>;
+  answers?: Array<{ id: string; selected: string[]; custom?: string }>;
+  result?: unknown;
+  error?: string;
+  /** The client handled this run as having no user-facing result. */
+  quiet?: boolean;
 }
 
 export interface AnswerReceipt {
@@ -189,18 +199,18 @@ export function threadIdOf(value: unknown): string | undefined {
   return id || undefined;
 }
 
-export type DailyReportAddress = { app_id: string; session_id: string; request_id: string };
+export interface SavedFlow {
+  id: string;
+  name: string;
+  config: Record<string, unknown>;
+  next_run_at?: string;
+}
 
-export type DailyFlowResult =
-  | { outcome: "confirmed"; id?: string; schedule?: string; enabled?: boolean }
-  | { outcome: "paused"; id: string; schedule?: string; enabled: false }
-  | { outcome: "similar"; id: string; schedule?: string; report_to?: DailyReportAddress | null; enabled?: boolean; executor?: string }
-  | { outcome: "period"; id: string; schedule: string; report_to?: DailyReportAddress | null; enabled?: boolean; executor?: string };
-
-export interface DailyTryResult {
-  run_id?: string;
-  work_item_id?: string;
-  report_to: { app_id: string; session_id: string; request_id?: string } | null;
+export interface FlowRun {
+  status: string;
+  started_at: string;
+  summary?: string;
+  trigger_kind?: string;
 }
 
 export interface ReplyRequest {
@@ -288,30 +298,11 @@ export interface ScheduleDelivery {
 }
 
 export interface KernelPort {
-  /**
-   * Confirm this exact delivery address, or report a similar task without posting.
-   * `create` posts even when a similar task already exists.
-   */
-  ensureDailyFlow?(
-    flow: ReturnType<typeof import("./daily").dailyFlow>,
-    options?: { create?: boolean },
-  ): Promise<DailyFlowResult | void>;
-  /** Point an existing task at this address after the user asks. The schedule is the saved trigger. */
-  retargetDailyFlow?(
-    id: string,
-    flow: ReturnType<typeof import("./daily").dailyFlow>,
-    original?: { app_id: string; session_id: string; request_id?: string } | null,
-  ): Promise<{ schedule: string; enabled?: boolean } | void>;
-  /** Current saved receipt address. Used to refresh a confirmation after a conflict. */
-  readDailyFlow?(id: string): Promise<{
-    id: string;
-    schedule?: string;
-    enabled?: boolean;
-    executor?: string;
-    report_to?: { app_id: string; session_id: string; request_id?: string } | null;
-  } | null>;
-  /** Run one new execution. The report target is the one this execution froze. */
-  tryDailyFlow?(id: string, input?: { command_id?: string }): Promise<DailyTryResult | void>;
+  /** Saved schedules. The card actions read and change these directly. */
+  listFlows(): Promise<SavedFlow[]>;
+  updateFlow(id: string, config: Record<string, unknown>): Promise<{ enabled: boolean; next_run_at?: string }>;
+  tryFlow(id: string): Promise<{ run_id?: string }>;
+  flowActivity(id: string): Promise<FlowRun[]>;
   listExecutors(): Promise<ExecutorChoice[]>;
   /** Recent conversation titles. Empty when the directory cannot be read. */
   listRecentThreads(): Promise<Array<{ title: string }>>;
@@ -323,6 +314,9 @@ export interface KernelPort {
   startRun(input: StartRunInput): Promise<RunSnapshot>;
   /** True when Core advertises schedule_tools_v1. */
   scheduleTools?(): Promise<boolean>;
+  clientTools?(): Promise<boolean>;
+  /** Waiting client-tool calls, including runs this assistant did not start. */
+  listClientCalls?(): Promise<PendingCall[]>;
   listScheduleOperations?(runId: string): Promise<ScheduleToolReceipt[]>;
   getScheduleOperation?(operationId: string): Promise<ScheduleToolReceipt | null>;
   resolveScheduleProposal?(proposalId: string, input: { decision: string; version?: number }): Promise<ScheduleToolReceipt>;
@@ -375,14 +369,6 @@ export class KernelRequestError extends Error {
   }
 }
 
-export function isDailyAddressConflict(error: unknown): boolean {
-  return error instanceof KernelRequestError && error.code === "daily_address_conflict";
-}
-
-export function isDailyRetargetUnsupported(error: unknown): boolean {
-  return error instanceof KernelRequestError && error.code === "daily_retarget_unsupported";
-}
-
 /** Stored receipt identity. `request_id` is part of the address, not only a citation. */
 export function sameReportTarget(
   left?: { app_id?: string; session_id?: string; request_id?: string } | null,
@@ -392,15 +378,6 @@ export function sameReportTarget(
   return left.app_id === right.app_id
     && left.session_id === right.session_id
     && reportRequestId(left.request_id) === reportRequestId(right.request_id);
-}
-
-export function isDefiniteDailyFailure(error: unknown): boolean {
-  if (isDailyAddressConflict(error) || isDailyRetargetUnsupported(error)) return true;
-  if (error instanceof KernelRequestError) {
-    return error.httpStatus >= 400 && error.httpStatus < 500 && error.httpStatus !== 409;
-  }
-  const message = error instanceof Error ? error.message : "";
-  return /没有改投|没有编号|已变化|未确认改投|不支持安全改投|不支持改投/.test(message);
 }
 
 function reportRequestId(value: unknown): string {

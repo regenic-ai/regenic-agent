@@ -166,7 +166,7 @@ describe("sealed DSH answer through the real kernel", { skip: harness ? false : 
       assert.equal(answer[0].projection.association, "unbound");
       assert.equal(answer[0].projection.entry_kind, "message");
       assert.equal(snapshot.bubbles.filter((item) => item.role !== "user" && item.body.includes("CASE-VISIBLE 看一下")).length, 0);
-      assert.equal(snapshot.bubbles.some((item) => item.kind === "source" && item.body.includes("用下面的行首回复")), false);
+      assert.equal(snapshot.bubbles.some((item) => item.kind === "source" && item.body.includes("# 你的角色")), false);
       assert.equal(snapshot.bubbles.some((item) => item.body === "Still working."), false);
       assert.equal(readRunCount(agentDir), 1);
       dsh.push(sessionId, turn("assistant/message", 15, {

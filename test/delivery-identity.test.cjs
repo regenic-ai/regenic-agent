@@ -82,7 +82,7 @@ describe("schedule delivery identity", () => {
     sync.ingest(delivery("report", { body: "REPLY\n今日调研\nNOTE\n内部记录", request_id: "req-1" }));
     sync.project();
     sync.project();
-    assert.deepEqual(shown, ["今日调研\n\n关于「每天调研」"]);
+    assert.deepEqual(shown, ["今日调研\nNOTE\n内部记录\n\n关于「每天调研」"]);
   });
 
   it("shows one session to its own app, and cites only the request that matches", async () => {
@@ -106,11 +106,12 @@ describe("schedule delivery identity", () => {
       "可见回答\n\n关于「每天调研」",
       "同会话的另一份",
       "旧内核\n\n关于「每天调研」",
+      "NOTE\n内部备注\n\n关于「每天调研」",
     ]);
     assert.equal(store.delivery("other-app").shown, 0);
     assert.equal(store.delivery("unknown").shown, 0);
     assert.equal(store.delivery("quiet").shown, 0);
-    assert.equal(store.delivery("note").shown, 0);
+    assert.equal(store.delivery("note").shown, 1);
     assert.equal(store.delivery("mine").app_id, "regenic.agent");
     assert.equal(store.delivery("mine").request_id, "req-1");
   });
@@ -126,8 +127,8 @@ describe("schedule delivery identity", () => {
       body: "NOTE\n内部备注",
     }));
     sync.project();
-    assert.deepEqual(shown, []);
-    assert.equal(store.delivery("daily").shown, 0);
+    assert.deepEqual(shown, ["NOTE\n内部备注\n\n关于「每天调研」"]);
+    assert.equal(store.delivery("daily").shown, 1);
     assert.equal(store.delivery("daily").body, "NOTE\n内部备注");
     const restarted = new DeliverySync(store, () => "2026-12-21T09:02:00.000Z", (body) => shown.push(body));
     restarted.ingest(delivery("daily", {
@@ -136,33 +137,33 @@ describe("schedule delivery identity", () => {
       request_id: "req-1",
       message_id: "m1",
       revision: 2,
-      body: "SAY\n别的应用",
+      body: "别的应用",
     }));
     restarted.ingest(delivery("daily", {
       app_id: "regenic.agent",
       request_id: "req-1",
       message_id: "m1",
       revision: 1,
-      body: "SAY\n旧修订",
+      body: "旧修订",
     }));
     restarted.ingest(delivery("daily", {
       app_id: "regenic.agent",
       request_id: "req-1",
       message_id: "m1",
       revision: 2,
-      body: "SAY\n日报已完成",
+      body: "日报已完成",
     }));
     restarted.ingest(delivery("daily-2", {
       app_id: "regenic.agent",
       request_id: "req-1",
       message_id: "m2",
       revision: 1,
-      body: "SAY\n另一条消息",
+      body: "另一条消息",
     }));
     restarted.project();
     restarted.project();
-    assert.deepEqual(shown, ["日报已完成\n\n关于「每天调研」", "另一条消息\n\n关于「每天调研」"]);
-    assert.equal(store.delivery("daily").body, "SAY\n日报已完成");
+    assert.deepEqual(shown, ["NOTE\n内部备注\n\n关于「每天调研」", "另一条消息\n\n关于「每天调研」"]);
+    assert.equal(store.delivery("daily").body, "NOTE\n内部备注");
     assert.equal(store.delivery("daily").destination_id, "session-a");
     assert.equal(store.delivery("daily").app_id, "regenic.agent");
     assert.equal(store.delivery("daily").shown, 1);
@@ -173,10 +174,10 @@ describe("schedule delivery identity", () => {
     store.insertBubble(bubble("session-a", "req-1"));
     sync.ingest(delivery("quiet-key", { body: "NOTE\n内部备注", revision: 1 }));
     sync.ingest(delivery("quiet-key", { disposition: "quiet", body: null, revision: 2 }));
-    sync.ingest(delivery("quiet-key", { body: "SAY\n日报已完成", revision: 3 }));
-    sync.ingest(delivery("cancel-key", { body: "SAY\n日报已完成", revision: 1 }));
+    sync.ingest(delivery("quiet-key", { body: "日报已完成", revision: 3 }));
+    sync.ingest(delivery("cancel-key", { body: "日报已完成", revision: 1 }));
     sync.ingest(delivery("cancel-key", { disposition: "cancelled", body: null, revision: 2 }));
-    sync.ingest(delivery("cancel-key", { body: "SAY\n日报已完成", revision: 3 }));
+    sync.ingest(delivery("cancel-key", { body: "日报已完成", revision: 3 }));
     sync.project();
     assert.deepEqual(shown, []);
     assert.equal(store.delivery("quiet-key").disposition, "quiet");
@@ -193,7 +194,7 @@ describe("schedule delivery identity", () => {
       destination_id: destination,
       occurrence_id: occurrence,
       scope: "message",
-      body: "SAY\n日报已完成",
+      body: "日报已完成",
     });
     sync.ingest(message("daily/w/m1", "w"));
     sync.ingest(message("daily/w/m2", "w"));
@@ -230,7 +231,7 @@ describe("schedule delivery identity", () => {
       request_id: "req-1",
       occurrence_id: "w",
       scope: "message",
-      body: "SAY\n日报已完成",
+      body: "日报已完成",
     }));
     sync.ingest(delivery("daily/w", {
       app_id: "regenic.agent",
@@ -253,27 +254,27 @@ describe("schedule delivery identity", () => {
       request_id: "req-1",
       message_id: "m1",
       revision: 1,
-      body: "SAY\nA",
+      body: "A",
     }));
     sync.ingest(delivery("daily", {
       app_id: "regenic.agent",
       request_id: "req-1",
       message_id: "m1",
       revision: 3,
-      body: "SAY\nA",
+      body: "A",
     }));
     sync.ingest(delivery("daily", {
       app_id: "regenic.agent",
       request_id: "req-1",
       message_id: "m1",
       revision: 2,
-      body: "SAY\nB",
+      body: "B",
     }));
     sync.project();
     sync.project();
     assert.deepEqual(shown, ["A\n\n关于「每天调研」"]);
     assert.equal(store.delivery("daily").revision, 3);
-    assert.equal(store.delivery("daily").body, "SAY\nA");
+    assert.equal(store.delivery("daily").body, "A");
   });
 
   it("shows the answer that arrives after a note summary", async () => {
@@ -292,12 +293,12 @@ describe("schedule delivery identity", () => {
       occurrence_id: "w",
       scope: "message",
       message_id: "m2",
-      body: "SAY\n日报已完成",
+      body: "日报已完成",
     }));
     sync.project();
     sync.project();
-    assert.deepEqual(shown, ["日报已完成\n\n关于「每天调研」"]);
-    assert.equal(store.delivery("daily/w").shown, 0);
+    assert.deepEqual(shown, ["NOTE\n内部备注\n\n关于「每天调研」", "日报已完成\n\n关于「每天调研」"]);
+    assert.equal(store.delivery("daily/w").shown, 1);
     assert.equal(store.delivery("daily/w").body, "NOTE\n内部备注");
   });
 
@@ -313,18 +314,18 @@ describe("schedule delivery identity", () => {
       revision,
       body,
     });
-    sync.ingest(row(1, "SAY\n旧内容"));
+    sync.ingest(row(1, "旧内容"));
     sync.ingest(row(3, "NOTE\n已转内部"));
     sync.project();
-    assert.deepEqual(shown, []);
+    assert.deepEqual(shown, ["NOTE\n已转内部\n\n关于「每天调研」"]);
     assert.equal(store.delivery("daily/w/m1").revision, 3);
     assert.equal(store.delivery("daily/w/m1").body, "NOTE\n已转内部");
     const restarted = new DeliverySync(store, () => "2026-12-21T09:02:00.000Z", (body) => shown.push(body));
-    restarted.ingest(row(2, "SAY\n旧内容"));
+    restarted.ingest(row(2, "旧内容"));
     restarted.project();
-    assert.deepEqual(shown, []);
+    assert.deepEqual(shown, ["NOTE\n已转内部\n\n关于「每天调研」"]);
     assert.equal(store.delivery("daily/w/m1").revision, 3);
-    restarted.ingest(row(4, "SAY\n新回答"));
+    restarted.ingest(row(4, "新回答"));
     restarted.ingest(delivery("daily/w/m2", {
       app_id: "regenic.agent",
       request_id: "req-1",
@@ -332,12 +333,12 @@ describe("schedule delivery identity", () => {
       scope: "message",
       message_id: "m2",
       revision: 1,
-      body: "SAY\n旧内容",
+      body: "旧内容",
     }));
     restarted.project();
     restarted.project();
     assert.deepEqual(shown, [
-      "新回答\n\n关于「每天调研」",
+      "NOTE\n已转内部\n\n关于「每天调研」",
       "旧内容\n\n关于「每天调研」",
     ]);
     assert.equal(store.delivery("daily/w/m1").shown, 1);
@@ -354,7 +355,7 @@ describe("schedule delivery identity", () => {
       occurrence_id: "w",
       scope: "message",
       revision: 0,
-      body: "SAY\n日报已完成",
+      body: "日报已完成",
     });
     const answer = delivery("daily/w", {
       app_id: "regenic.agent",
@@ -363,7 +364,7 @@ describe("schedule delivery identity", () => {
       scope: "message",
       message_id: "m1",
       revision: 1,
-      body: "SAY\n日报已完成",
+      body: "日报已完成",
     });
     sync.ingest(summary);
     sync.ingest(answer);
@@ -378,7 +379,7 @@ describe("schedule delivery identity", () => {
       scope: "message",
       message_id: "m2",
       revision: 2,
-      body: "SAY\n另一条",
+      body: "另一条",
     }));
     restarted.ingest(delivery("daily/w", {
       app_id: "other.app",
@@ -386,10 +387,10 @@ describe("schedule delivery identity", () => {
       occurrence_id: "w",
       message_id: "m9",
       revision: 4,
-      body: "SAY\n别的应用",
+      body: "别的应用",
     }));
     assert.equal(store.delivery("daily/w").message_id, "m1");
-    assert.equal(store.delivery("daily/w").body, "SAY\n日报已完成");
+    assert.equal(store.delivery("daily/w").body, "日报已完成");
     restarted.ingest(delivery("daily/w", {
       app_id: "regenic.agent",
       destination_id: "session-a",
@@ -404,7 +405,7 @@ describe("schedule delivery identity", () => {
       occurrence_id: "next",
       scope: "message",
       message_id: "m1",
-      body: "SAY\n下一班",
+      body: "下一班",
     }));
     restarted.project();
     restarted.project();
@@ -422,7 +423,7 @@ describe("schedule delivery identity", () => {
       occurrence_id: "w",
       scope: "message",
       revision: 0,
-      body: "SAY\n日报已完成",
+      body: "日报已完成",
     }));
     sync.project();
     sync.ingest(delivery("daily/w", {
@@ -432,7 +433,7 @@ describe("schedule delivery identity", () => {
       scope: "message",
       message_id: "m1",
       revision: 1,
-      body: "SAY\n日报已完成",
+      body: "日报已完成",
     }));
     sync.project();
     assert.deepEqual(shown, ["日报已完成\n\n关于「每天调研」"]);

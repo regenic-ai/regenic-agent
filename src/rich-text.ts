@@ -33,7 +33,7 @@ export function renderRich(
     return pieces.join("");
   };
   const emphasis = (html: string) => html.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-  const text = String(value ?? "").replace(/\r\n/g, "\n").replace(/^(?:REPLY|SAY)[ \t]*\n/, "");
+  const text = String(value ?? "").replace(/\r\n/g, "\n");
   const out: string[] = [];
   let fence: string[] | null = null;
   for (const line of text.split("\n")) {

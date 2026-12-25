@@ -92,7 +92,7 @@ describe("personal agent questions through a real executor", { skip: harness ? f
             status: "completed",
             external_run_id: external,
             prompts: [],
-            result: { summary: "SAY\n收到" },
+            result: { summary: "收到" },
           };
           runs.set(external, payload);
           response.end(JSON.stringify(payload));

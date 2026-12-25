@@ -8,6 +8,7 @@ export interface ExecutorChoice {
   continue: boolean;
   cancel: boolean;
   prompts: boolean;
+  client_tools: boolean;
 }
 
 export function selectExecutor(

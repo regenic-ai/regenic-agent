@@ -18,32 +18,16 @@ describe("architecture boundaries", () => {
       "this.kernel.answerRun(",
       "this.kernel.sendReply(",
       "this.kernel.stopRun(",
-      "this.kernel.tryDailyFlow",
-      "this.kernel.ensureDailyFlow",
-      "this.kernel.retargetDailyFlow",
+      "this.kernel.tryFlow(",
+      "this.kernel.updateFlow(",
+      "this.kernel.listFlows(",
+      "this.kernel.flowActivity(",
     ]) {
       const lines = agent.split("\n").filter((line) => line.includes(call));
       for (const line of lines) {
         assert.equal(line.includes("this.io(") || line.includes("runtime.invoke"), true, line);
       }
     }
-  });
-
-  it("does not keep a process-wide daily confirmation slot", () => {
-    const agent = source("agent.ts");
-    const commands = source("command-service.ts");
-    const choices = source("daily-choice.ts");
-    assert.equal(agent.includes('meta("daily-choice")'), false);
-    assert.equal(commands.includes("dailyChoiceKey"), true);
-    assert.equal(choices.includes("daily-choice-id:${choiceId}"), true);
-    assert.equal(agent.includes("CommandService"), true);
-  });
-
-  it("keeps a claimed try-run operation immutable", () => {
-    const dispatcher = source("command-dispatcher.ts");
-    const claim = dispatcher.slice(dispatcher.indexOf("export function claimDaily"), dispatcher.indexOf("export function claimSteer"));
-    assert.equal(claim.includes('operation: "daily"'), false);
-    assert.equal(claim.includes("daily-try"), true);
   });
 
   it("lets the scheduler resume dispatch while launched work is still running", () => {
@@ -66,12 +50,8 @@ describe("architecture boundaries", () => {
     const reconciler = source("receipt-reconciler.ts");
     assert.equal(reconciler.includes("this.host.kernel.startRun("), false);
     assert.equal(reconciler.includes("this.host.kernel.steerRun("), false);
-    assert.equal(reconciler.includes("this.host.kernel.ensureDailyFlow"), false);
-    assert.equal(reconciler.includes("this.host.kernel.retargetDailyFlow"), false);
-    assert.equal(reconciler.includes("this.host.kernel.tryDailyFlow!("), false);
     assert.equal(reconciler.includes("startDispatch("), true);
     assert.equal(reconciler.includes("steerDispatch("), true);
-    assert.equal(reconciler.includes("dispatchDaily("), true);
   });
 
   it("binds kernel HTTP calls to the runtime abort signal", () => {
@@ -98,11 +78,8 @@ describe("architecture boundaries", () => {
     assert.equal(source("receipt-reconciler.ts").includes("releaseWait"), true);
   });
 
-  it("migrates leftover try-run identity and isolates incomplete records", () => {
-    const store = source("store.ts");
-    assert.equal(store.includes("migrateDailyTryIdentity"), true);
-    assert.equal(store.includes('waiting_reason: "verify"'), true);
-    assert.equal(source("agent.ts").includes("readDailyFlow"), true);
+  it("isolates incomplete records", () => {
+    assert.equal(source("store.ts").includes('"isolated"'), true);
   });
 
   it("selects live item reads from due runs instead of scanning every cursor", () => {
@@ -115,13 +92,9 @@ describe("architecture boundaries", () => {
     assert.equal(source("agent.ts").includes("status_scan"), true);
   });
 
-  it("observes each run independently and keeps the origin message on a try-run", () => {
+  it("observes each run independently", () => {
     assert.equal(source("agent.ts").includes("observeOneRun"), true);
     assert.equal(source("agent.ts").includes("startObserveRun"), true);
     assert.equal(source("agent.ts").includes("waitForObserves"), true);
-    assert.equal(source("kernel.ts").includes("/report-target"), true);
-    assert.equal(source("kernel.ts").includes("PATCH"), true);
-    assert.equal(source("command-dispatcher.ts").includes("origin_bubble_id"), true);
-    assert.equal(source("receipt-reconciler.ts").includes("origin_bubble_id"), true);
   });
 });

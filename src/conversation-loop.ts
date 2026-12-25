@@ -1,11 +1,10 @@
 import { selectExecutor, type ExecutorChoice } from "./capabilities";
-import { dailyRequest, type DailyOperation } from "./daily";
-import { claimDaily, claimStart, claimSteer, dispatchDaily, startDispatch, steerDispatch, type DailyAttemptPayload } from "./command-dispatcher";
+import { claimStart, claimSteer, startDispatch, steerDispatch } from "./command-dispatcher";
 import { DISPATCH_TIMEOUT_MS, ISOLATED_NOTE, type AttemptRecord } from "./command-attempt";
 import { CommandCommitter } from "./command-commit";
 import type { ExecutionRuntime } from "./execution-runtime";
-import { isDailyAddressConflict, isDefiniteDailyFailure, KernelRequestError, type DailyFlowResult, type DailyTryResult, type InputReceipt, type KernelPort, type RunSnapshot, type StartRunInput } from "./kernel";
-import { bubbleRoute, canEnterRunningTurn, routeExecutorId, routeMatchesRun } from "./message-route";
+import { KernelRequestError, type InputReceipt, type KernelPort, type RunSnapshot, type StartRunInput } from "./kernel";
+import { bubbleRoute, canEnterRunningTurn, routeMatchesRun } from "./message-route";
 import {
   APPLY_WAIT_NOTE as SCHEDULE_APPLY_WAIT_NOTE,
   EXECUTOR_WAIT_NOTE,
@@ -15,34 +14,6 @@ import {
   priorUnresolvedOnChain,
 } from "./message-scheduler";
 import type { AgentStore, BubbleRecord, RunRecord } from "./store";
-
-function commandFlowId(payload: string | null): string | undefined {
-  if (!payload) return undefined;
-  try {
-    const parsed = JSON.parse(payload) as { flowId?: string; similarId?: string };
-    return parsed.flowId ?? parsed.similarId;
-  } catch {
-    return undefined;
-  }
-}
-
-function dailyHoldNote(attempt: AttemptRecord, detail: string): string {
-  try {
-    const payload = attempt.payload ? JSON.parse(attempt.payload) as { kind?: string } : {};
-    return (payload.kind === "retarget" ? "正在改投：" : "正在创建：") + detail;
-  } catch {
-    return "正在创建：" + detail;
-  }
-}
-
-function unknownTryResult(error: unknown): boolean {
-  if (error instanceof KernelRequestError) {
-    return error.httpStatus >= 500 || error.httpStatus === 409 || error.httpStatus < 400;
-  }
-  if (error instanceof TypeError) return true;
-  const message = error instanceof Error ? error.message : "";
-  return /fetch failed|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|network|socket hang up|aborted/i.test(message);
-}
 
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 const RELEASED = new Set(["released", "left"]);
@@ -57,15 +28,6 @@ export interface ConversationLoopHost {
   runtime: ExecutionRuntime;
   commit: (work: () => void | Promise<void>) => Promise<void>;
   observe: (run: RunSnapshot) => Promise<void>;
-  consumeDailyChoice: (bubble: BubbleRecord) => Promise<boolean>;
-  dailyOperationFor: (daily: NonNullable<ReturnType<typeof dailyRequest>>, bubbleId: string, executorId: string) => DailyOperation;
-  dailyOperationFromBubble: (bubbleId: string) => DailyOperation | null;
-  finishDailyOperation: (operation: DailyOperation, result: unknown) => string;
-  finishDailyChoice: (bubbleId: string, operation: DailyOperation, result: unknown) => string;
-  conflictDaily: (bubbleId: string, attempt: AttemptRecord) => Promise<void>;
-  failDaily: (bubbleId: string, attempt: AttemptRecord, error: unknown) => Promise<void>;
-  finishDailyTry: (bubbleId: string, payload: DailyAttemptPayload, result: DailyTryResult | void) => Promise<string>;
-  queueDailyTry: (bubbleId: string, operation: DailyOperation, flowId: string) => void;
   releaseWait: <T>(work: () => Promise<T>) => Promise<T>;
   detach: <T>(work: () => T) => T;
   waitForFollowUp: () => Promise<void>;
@@ -76,7 +38,6 @@ export interface ConversationLoopHost {
   system: (kind: "text", body: string, taskId?: string | null, id?: string) => void;
   acceptLocalCommand: (bubbleId: string) => void;
   currentRoute: () => { executorId: string; chainId: string } | null;
-  scheduleTools: () => boolean;
   now: () => Date;
 }
 
@@ -111,8 +72,6 @@ export class ConversationLoop {
 
   private async dispatchReady(): Promise<void> {
     this.noteSequenceWait();
-    this.recoverAcceptedDailyTries();
-    this.dispatchReadyTries();
     if (this.host.store.runnablePending().length > 0) {
       for (const run of this.host.store.openFrontRuns()) {
         if (RELEASED.has(run.output_state ?? "")) continue;
@@ -125,20 +84,6 @@ export class ConversationLoop {
       if (next.note === SEQUENCE_WAIT_NOTE || next.waiting_reason === "sequence") {
         this.host.store.updateBubble(next.id, { note: null, waiting_reason: null });
       }
-      if (!this.host.scheduleTools() && !next.start_request && await this.host.consumeDailyChoice(next)) continue;
-      const daily = !this.host.scheduleTools() && !next.start_request && dailyRequest(next.body);
-      if (daily) {
-        const executor = selectExecutor(
-          this.host.executors,
-          routeExecutorId(next) ?? this.host.store.meta("executor_id") ?? undefined,
-        );
-        if (!executor || this.host.preferredExecutor) break;
-        const operation = this.host.dailyOperationFor(daily, next.id, executor.id);
-        const attempt = claimDaily(this.host.store, next, operation);
-        if (!attempt) continue;
-        this.launchDaily(next.id, operation, attempt);
-        continue;
-      }
       const request = this.host.frontStart(next);
       if (!request) break;
       if (!this.host.continueStillBound(next, request)) break;
@@ -148,78 +93,11 @@ export class ConversationLoop {
     }
   }
 
-  private dispatchReadyTries(): void {
-    for (const command of this.host.store.commandsInState("queued", "daily-try")) {
-      if (command.waiting_reason === "verify") continue;
-      const payload = command.payload ? JSON.parse(command.payload) as DailyAttemptPayload : null;
-      if (!payload?.bubbleId || !payload.flow) continue;
-      const origin = this.host.store.bubble(payload.origin_bubble_id ?? payload.bubbleId);
-      if (!origin || origin.turn_state === "cancelled") continue;
-      const attempt = claimDaily(this.host.store, {
-        ...origin,
-        id: command.source_message_id,
-        client_request_id: command.client_request_id,
-      }, {
-        id: payload.origin_bubble_id ?? payload.bubbleId,
-        time: payload.time,
-        topic: payload.topic,
-        executorId: payload.executorId,
-        flow: payload.flow,
-        status: "confirmed",
-      }, payload);
-      if (!attempt) continue;
-      this.launchDailyTry(payload.origin_bubble_id ?? payload.bubbleId, payload, attempt);
-    }
-  }
-
-  launchDaily(bubbleId: string, operation: DailyOperation, attempt: AttemptRecord): void {
-    const pending = dispatchDaily(this.dispatchHost(), attempt);
-    this.track(this.host.detach(() => this.finishDaily(bubbleId, operation, attempt, pending)));
-  }
-
-  private launchDailyTry(bubbleId: string, payload: DailyAttemptPayload, attempt: AttemptRecord): void {
-    const pending = dispatchDaily(this.dispatchHost(), attempt);
-    this.track(this.host.detach(() => this.finishDailyTry(bubbleId, payload, attempt, pending)));
-  }
-
   private track(work: Promise<void>): void {
     const pending = work.finally(() => {
       this.launched.delete(pending);
     });
     this.launched.add(pending);
-  }
-
-  private async finishDaily(
-    bubbleId: string,
-    operation: DailyOperation,
-    attempt: AttemptRecord,
-    pending: Promise<unknown>,
-  ): Promise<void> {
-    try {
-      const result = await this.host.runtime.wait(pending, DISPATCH_TIMEOUT_MS);
-      await this.host.commit(() => this.commitDaily(bubbleId, operation, result as DailyFlowResult | void, attempt));
-    } catch (error) {
-      if (isDailyAddressConflict(error)) {
-        await this.host.conflictDaily(bubbleId, attempt);
-        return;
-      }
-      if (isDefiniteDailyFailure(error)) {
-        await this.host.failDaily(bubbleId, attempt, error);
-        return;
-      }
-      this.holdDaily(bubbleId, attempt, error);
-      void pending.then((result) => this.host.commit(async () => {
-        const latest = this.host.store.attempt(attempt.attempt_id);
-        if (!latest || (latest.state !== "submitting" && latest.state !== "reconciling")) return;
-        await this.commitDaily(bubbleId, operation, result as DailyFlowResult | void, latest);
-      })).catch((late) => {
-        if (isDailyAddressConflict(late)) {
-          void this.host.conflictDaily(bubbleId, attempt);
-          return;
-        }
-        if (isDefiniteDailyFailure(late)) void this.host.failDaily(bubbleId, attempt, late);
-      });
-    }
   }
 
   private launchStart(bubble: BubbleRecord, request: StartRunInput, attempt: AttemptRecord): void {
@@ -250,113 +128,6 @@ export class ConversationLoop {
     }
   }
 
-  async commitDaily(
-    bubbleId: string,
-    operation: DailyOperation,
-    result: DailyFlowResult | { schedule?: string; enabled?: boolean } | void,
-    attempt: AttemptRecord,
-  ): Promise<void> {
-    const command = this.host.store.commandByBubble(bubbleId);
-    const bubble = this.host.store.bubble(bubbleId);
-    if (!command || command.state === "cancelled" || bubble?.turn_state === "cancelled") return;
-    const latest = this.host.store.attempt(attempt.attempt_id) ?? attempt;
-    if (latest.state !== "submitting" && latest.state !== "reconciling") return;
-    const phrase = bubble?.body.trim();
-    const saved = result as DailyFlowResult | { id?: string; schedule?: string; enabled?: boolean } | undefined;
-    const latestAttempt = this.host.store.latestAttempt(command.command_id) ?? attempt;
-    const payload = latestAttempt?.payload ? JSON.parse(latestAttempt.payload) as DailyAttemptPayload : null;
-    const flowId = phrase === "改投到这里"
-      ? payload?.similarId
-      : saved && "id" in saved ? saved.id : operation.flowId;
-    const pausedRetarget = phrase === "改投到这里" && saved && "enabled" in saved && saved.enabled === false;
-    const needsTry = (phrase === "另建一条" || phrase === "改投到这里") && Boolean(flowId) && Boolean(this.host.kernel.tryDailyFlow) && !pausedRetarget;
-    let accepted = false;
-    this.host.store.transaction(() => {
-      const reply = phrase === "另建一条" || phrase === "改投到这里"
-        ? this.host.finishDailyChoice(bubbleId, operation, result)
-        : this.host.finishDailyOperation(operation, result);
-      accepted = this.committer.acceptDaily(bubbleId, attempt, Boolean(needsTry && flowId), flowId);
-      if (!accepted) return;
-      if (needsTry && flowId) this.host.queueDailyTry(bubbleId, operation, flowId);
-      if (reply) this.host.system("text", reply, null, "daily-" + bubbleId);
-    });
-    if (!accepted) return;
-    if (needsTry) this.dispatchReadyTries();
-  }
-
-  private recoverAcceptedDailyTries(): void {
-    if (!this.host.kernel.tryDailyFlow) return;
-    for (const command of this.host.store.commandsInState("accepted", "daily")) {
-      const bubble = this.host.store.bubble(command.source_message_id);
-      if (!bubble || bubble.turn_state === "cancelled" || bubble.turn_state === "done") continue;
-      if (bubble.note !== "配置已保存" && bubble.turn_state !== "reconciling") continue;
-      if (this.host.store.commandByBubble(`try:${bubble.id}`)) continue;
-      const operation = this.host.dailyOperationFromBubble(bubble.id);
-      const flowId = operation?.flowId ?? commandFlowId(command.payload);
-      if (!operation || !flowId) continue;
-      this.host.queueDailyTry(bubble.id, operation, flowId);
-    }
-  }
-
-  private async finishDailyTry(
-    bubbleId: string,
-    payload: DailyAttemptPayload,
-    attempt: AttemptRecord,
-    pending: Promise<unknown>,
-  ): Promise<void> {
-    try {
-      const result = await this.host.runtime.wait(pending, DISPATCH_TIMEOUT_MS);
-      await this.host.commit(() => this.commitDailyTry(bubbleId, payload, result as DailyTryResult | void, attempt));
-    } catch (error) {
-      const timeout = error instanceof Error && error.message === "receipt timeout";
-      if (!timeout) {
-        await this.host.commit(() => this.commitDailyTry(bubbleId, payload, undefined, attempt, error));
-        return;
-      }
-      this.holdDaily(bubbleId, attempt, error);
-      void pending.then((result) => this.host.commit(async () => {
-        const latest = this.host.store.attempt(attempt.attempt_id);
-        if (!latest || (latest.state !== "submitting" && latest.state !== "reconciling")) return;
-        await this.commitDailyTry(bubbleId, payload, result as DailyTryResult | void, latest);
-      })).catch(() => undefined);
-    }
-  }
-
-  async commitDailyTry(
-    bubbleId: string,
-    payload: DailyAttemptPayload,
-    result: DailyTryResult | void,
-    attempt: AttemptRecord,
-    error?: unknown,
-  ): Promise<void> {
-    const command = this.host.store.command(attempt.command_id);
-    const bubble = this.host.store.bubble(bubbleId);
-    if (!command || command.state === "cancelled" || bubble?.turn_state === "cancelled") return;
-    const latest = this.host.store.attempt(attempt.attempt_id) ?? attempt;
-    if (latest.state !== "submitting" && latest.state !== "reconciling") return;
-    if (error && unknownTryResult(error)) {
-      this.holdDaily(bubbleId, attempt, error);
-      return;
-    }
-    const note = error
-      ? "这次没有触发成功。" + (error instanceof Error ? error.message : "")
-      : await this.host.finishDailyTry(bubbleId, payload, result);
-    if (!this.committer.acceptDailyTry(bubbleId, attempt)) return;
-    if (note) {
-      const shown = this.host.store.bubble("daily-" + bubbleId);
-      if (shown) this.host.store.updateBubble(shown.id, { body: shown.body + (note.startsWith(" ") ? note : " " + note) });
-      else this.host.system("text", note, null, "daily-try-" + bubbleId);
-    }
-  }
-
-  holdDaily(bubbleId: string, attempt: AttemptRecord, error: unknown): void {
-    const command = this.host.store.command(attempt.command_id) ?? this.host.store.commandByBubble(bubbleId);
-    if (!command || command.state === "cancelled") return;
-    const latest = this.host.store.attempt(attempt.attempt_id) ?? attempt;
-    if (latest.state !== "submitting" && latest.state !== "reconciling") return;
-    const detail = error instanceof Error && error.message ? error.message : "连接中断";
-    this.committer.holdDaily(bubbleId, latest, dailyHoldNote(latest, detail));
-  }
 
   commitFrontRun(bubbleId: string, run: RunSnapshot, attempt?: AttemptRecord | null): void {
     if (!this.committer.acceptStart(bubbleId, run, attempt)) return;
@@ -570,10 +341,10 @@ export class ConversationLoop {
   }
 
   private canSteerInto(bubble: BubbleRecord, run: RunRecord): boolean {
-    if (!canEnterRunningTurn(bubble, run, Boolean(dailyRequest(bubble.body))) && bubbleRoute(bubble)) {
+    if (!canEnterRunningTurn(bubble, run) && bubbleRoute(bubble)) {
       return false;
     }
-    if ((!this.host.scheduleTools() && dailyRequest(bubble.body)) || bubble.start_request) return false;
+    if (bubble.start_request) return false;
     const route = bubbleRoute(bubble) ?? this.host.currentRoute();
     return routeMatchesRun(route, run);
   }
