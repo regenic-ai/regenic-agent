@@ -216,6 +216,7 @@ ${AGENT_PAGE_CSS}  </style>
     let view = { kind: "chat", id: null, fresh: false, thread: "" };
     let lastState = null;
     let paintedView = "";
+    let paintedExecutor = null;
     /** Resolves once the server has switched to the conversation being opened. */
     let activating = null;
     let switchSeq = 0;
@@ -421,7 +422,10 @@ ${AGENT_PAGE_CSS}  </style>
       await fetch("/api/executor", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ executor_id: executor.value }),
+        body: JSON.stringify({
+          executor_id: executor.value,
+          ...(view.kind === "chat" && view.id ? { conversation_id: view.id } : {}),
+        }),
       });
       await refresh();
     };
@@ -889,12 +893,14 @@ ${AGENT_PAGE_CSS}  </style>
         '<option value="' + escapeAttr(item.id) + '">' + escapeText(item.label) + "</option>"
       ).join("");
       if (executor.getAttribute("data-markup") !== options) {
-        const known = executor.value;
         executor.innerHTML = options;
         executor.setAttribute("data-markup", options);
-        if ([...executor.options].some((option) => option.value === (known || state.executor_id))) {
-          executor.value = known || state.executor_id;
-        }
+        paintedExecutor = null;
+      }
+      // The shown conversation's Agent, not the one picked in the previous conversation.
+      if (current && paintedExecutor !== current.id) {
+        executor.value = current.id;
+        paintedExecutor = current.id;
       }
       known = state.bubbles;
       ready = true;

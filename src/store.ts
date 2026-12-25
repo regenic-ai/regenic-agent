@@ -68,6 +68,8 @@ export interface ConversationRecord {
   id: string;
   /** Title the user typed. Null shows the first message instead. */
   title: string | null;
+  /** Agent this conversation talks to. Null until the conversation picks one. */
+  executor_id: string | null;
   created_at: string;
   updated_at: string;
   archived: number;
@@ -338,6 +340,7 @@ export class AgentStore {
     this.ensureColumn("bubbles", "seq", "ALTER TABLE bubbles ADD COLUMN seq INTEGER");
     this.ensureColumn("bubbles", "waiting_reason", "ALTER TABLE bubbles ADD COLUMN waiting_reason TEXT");
     this.ensureColumn("bubbles", "conversation_id", "ALTER TABLE bubbles ADD COLUMN conversation_id TEXT");
+    this.ensureColumn("conversations", "executor_id", "ALTER TABLE conversations ADD COLUMN executor_id TEXT");
     this.adoptLegacyConversation();
     this.db.prepare(`UPDATE bubbles SET turn_state = 'cancelled' WHERE turn_state = 'done' AND note = '已取消'`).run();
     this.db.prepare(`UPDATE bubbles SET waiting_reason = 'executor_offline' WHERE turn_state = 'pending' AND note = '原来的执行器暂时不在，这条会等它回来' AND waiting_reason IS NULL`).run();
@@ -486,6 +489,10 @@ export class AgentStore {
       patch.archived ?? current.archived,
       id,
     );
+  }
+
+  setConversationExecutor(id: string, executorId: string): void {
+    this.db.prepare(`UPDATE conversations SET executor_id = ? WHERE id = ?`).run(executorId, id);
   }
 
   private touchConversation(id: string, at: string): void {
