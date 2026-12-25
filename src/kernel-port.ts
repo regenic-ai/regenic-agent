@@ -8,7 +8,27 @@ export interface RunQuestion {
   question_id: string;
   prompt: string;
   options: string[];
-  items: Array<{ id: string; prompt: string; options: string[]; multi: boolean; custom: boolean; read_only?: boolean }>;
+  items: Array<{
+    id: string;
+    prompt: string;
+    options: string[];
+    multi: boolean;
+    custom: boolean;
+    read_only?: boolean;
+    /** Supporting text shown with this question. */
+    detail?: string;
+    /** Option descriptions by label. */
+    option_notes?: Record<string, string>;
+    /** The option the prompt marks as the affirmative one. */
+    emphasized?: string;
+    /** The question may be left unanswered. */
+    skip?: boolean;
+  }>;
+  /** Card heading from the prompt, when it has one. */
+  title?: string;
+  /** Card-level supporting text from the prompt. */
+  detail?: string;
+  presentation?: "choice" | "approval" | "plan_review";
 }
 
 export interface RunSnapshot {

@@ -10,6 +10,10 @@ export interface QuestionItem {
   custom: boolean;
   /** Shown, not submitted. A missing or repeated host id stays on the card. */
   read_only?: boolean;
+  detail?: string;
+  option_notes?: Record<string, string>;
+  emphasized?: string;
+  skip?: boolean;
 }
 
 export interface QuestionAnswer {
@@ -30,10 +34,25 @@ export interface QuestionPayload {
   thread_id?: string | null;
   items: QuestionItem[];
   answer?: QuestionAnswer[];
+  title?: string;
+  detail?: string;
+  presentation?: "choice" | "approval" | "plan_review";
 }
 
 export function questionItems(payload: {
-  items?: ReadonlyArray<{ id?: string; prompt?: string; options?: readonly string[]; option_labels?: Record<string, string>; multi?: boolean; custom?: boolean; read_only?: boolean }>;
+  items?: ReadonlyArray<{
+    id?: string;
+    prompt?: string;
+    options?: readonly string[];
+    option_labels?: Record<string, string>;
+    multi?: boolean;
+    custom?: boolean;
+    read_only?: boolean;
+    detail?: string;
+    option_notes?: Record<string, string>;
+    emphasized?: string;
+    skip?: boolean;
+  }>;
   question?: string;
   prompt?: string;
   options?: readonly string[];
@@ -55,6 +74,10 @@ export function questionItems(payload: {
         multi: item.multi === true,
         custom: item.custom === true || options.length === 0,
         ...(readOnly ? { read_only: true } : {}),
+        ...(typeof item.detail === "string" && item.detail.trim() ? { detail: item.detail.trim() } : {}),
+        ...(item.option_notes && typeof item.option_notes === "object" ? { option_notes: item.option_notes } : {}),
+        ...(typeof item.emphasized === "string" && options.includes(item.emphasized) ? { emphasized: item.emphasized } : {}),
+        ...(item.skip === true ? { skip: true } : {}),
       }];
     });
   }
@@ -70,7 +93,7 @@ export function questionItems(payload: {
 
 /** Returns the reasons a card should stay open. An empty list is safe to submit. */
 export function validateAnswers(
-  items: ReadonlyArray<{ id: string; options?: readonly string[]; multi?: boolean; custom?: boolean; read_only?: boolean }>,
+  items: ReadonlyArray<{ id: string; options?: readonly string[]; multi?: boolean; custom?: boolean; read_only?: boolean; skip?: boolean }>,
   answers: ReadonlyArray<{ id: string; selected?: readonly string[]; custom?: string }>,
 ): string[] {
   const notes: string[] = [];
@@ -80,6 +103,9 @@ export function validateAnswers(
       continue;
     }
     const answer = answers.find((entry) => entry.id === item.id);
+    if (item.skip === true && (!answer || ((answer.selected ?? []).length === 0 && !String(answer.custom ?? "").trim()))) {
+      continue;
+    }
     const selected = answer && answer.selected ? answer.selected : [];
     const custom = answer && answer.custom ? String(answer.custom).trim() : "";
     const options = item.options ? item.options : [];

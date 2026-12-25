@@ -845,6 +845,7 @@ ${AGENT_PAGE_CSS}  </style>
           options: [...item.querySelectorAll("input[type=radio], input[type=checkbox]")].map((input) => input.value),
           multi: Boolean(item.querySelector("input[type=checkbox]")),
           custom: Boolean(item.querySelector("input[data-custom]")),
+          skip: item.dataset.skip === "1",
         })), answers);
         if (problems.length) {
           let note = card.querySelector(".note");
@@ -1270,7 +1271,7 @@ ${AGENT_PAGE_CSS}  </style>
           : "";
         return openThread;
       }
-      const notice = card.payload && card.payload.notice
+      let notice = card.payload && card.payload.notice
         ? '<div class="note">' + escapeText(card.payload.notice) + "</div>"
         : "";
       if (card.status !== "open" && card.status !== "failed") {
@@ -1302,20 +1303,40 @@ ${AGENT_PAGE_CSS}  </style>
       const openThread = card.payload && card.payload.thread_id
         ? '<button class="quiet" data-act="thread" type="button">打开原会话</button>'
         : "";
+      const payload = card.payload || {};
+      const heading = payload.presentation === "approval" ? "需要你批准"
+        : payload.presentation === "plan_review" ? "需要你审阅计划"
+        : "";
+      const title = payload.title && !items.some((item) => item.prompt === payload.title)
+        ? payload.title
+        : "";
+      const cardDetail = payload.detail && !items.some((item) => item.detail === payload.detail)
+        ? payload.detail
+        : "";
+      const head = (heading ? '<div class="card-meta">' + heading + "</div>" : "")
+        + (title ? "<div><strong>" + escapeText(title) + "</strong></div>" : "")
+        + (cardDetail ? '<div class="note" style="white-space:pre-wrap">' + escapeText(cardDetail) + "</div>" : "");
       const rendered = items.map((item) => {
+        const detail = item.detail
+          ? '<div class="note" style="white-space:pre-wrap">' + escapeText(item.detail) + "</div>"
+          : "";
         const blocked = !item.id || item.read_only === true;
         if (blocked) {
           return '<div data-unnamed="1"><div>' + escapeText(item.prompt || "")
-            + '</div><div class="note">这道题没有可提交的身份，不能在这里回答。</div></div>';
+            + "</div>" + detail + '<div class="note">这道题没有可提交的身份，不能在这里回答。</div></div>';
         }
         const options = item.options || [];
         const multi = item.multi === true;
         const custom = item.custom === true || options.length === 0;
         const labels = item.option_labels || {};
+        const notes = item.option_notes || {};
         const choices = options.map((option) =>
           '<label><input type="' + (multi ? "checkbox" : "radio") + '" name="'
           + escapeAttr(card.id + ":" + item.id) + '" value="' + escapeAttr(option) + '"> '
-          + escapeText(labels[option] || option) + "</label>"
+          + escapeText(labels[option] || option)
+          + (item.emphasized === option ? "（建议）" : "")
+          + "</label>"
+          + (notes[option] ? '<div class="note">' + escapeText(notes[option]) + "</div>" : "")
         ).join("");
         const field = custom
           ? '<input data-custom type="text" value="" placeholder="' + (options.length ? "其他" : "填写回答") + '">'
@@ -1323,8 +1344,11 @@ ${AGENT_PAGE_CSS}  </style>
         const prompt = item.prompt
           ? "<div>" + escapeText(item.prompt) + "</div>"
           : "";
-        return '<div data-question="' + escapeAttr(item.id) + '">' + prompt + choices + field + "</div>";
+        const skip = item.skip === true ? '<div class="note">可以不答这道题</div>' : "";
+        return '<div data-question="' + escapeAttr(item.id) + '"' + (item.skip === true ? ' data-skip="1"' : "") + ">"
+          + prompt + detail + choices + field + skip + "</div>";
       }).join("");
+      notice = head + notice;
       const answerable = items.some((item) => item.id && item.read_only !== true);
       const answer = answerable ? '<button data-act="answer" type="button">回答</button>' : "";
       return notice + rendered + (answer || openThread ? '<div class="card-actions">' + answer + openThread + "</div>" : "");
