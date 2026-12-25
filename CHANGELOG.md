@@ -5,6 +5,10 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.7] - 2026-12-25
+
+问题卡片按内核统一的卡片格式完整显示：卡片标题和说明、审批与计划审阅的标识、每道题的补充说明、选项说明和建议项。允许跳过的题可以不答直接提交。
+
 ## [0.2.6] - 2026-12-24
 
 ### Added

@@ -2364,6 +2364,9 @@ export class PersonalAgent {
         prompt: question.prompt,
         options: question.options,
         items,
+        ...(question.title ? { title: question.title } : {}),
+        ...(question.detail ? { detail: question.detail } : {}),
+        ...(question.presentation ? { presentation: question.presentation } : {}),
         ...(threadId ? { thread_id: threadId } : {}),
         ...(ordinal !== undefined ? { ordinal } : {}),
       }),
@@ -3305,6 +3308,11 @@ export class PersonalAgent {
       chain_id: parsed.chain_id ?? null,
       notice: parsed.notice ?? null,
       items: questionItems(parsed),
+      ...(typeof parsed.title === "string" && parsed.title ? { title: parsed.title } : {}),
+      ...(typeof parsed.detail === "string" && parsed.detail ? { detail: parsed.detail } : {}),
+      ...(parsed.presentation === "approval" || parsed.presentation === "plan_review" || parsed.presentation === "choice"
+        ? { presentation: parsed.presentation }
+        : {}),
       ...(parsed.choice_id ? { choice_id: parsed.choice_id } : {}),
       ...(parsed.answer ? { answer: parsed.answer } : {}),
     };

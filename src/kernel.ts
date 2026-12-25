@@ -660,6 +660,9 @@ function questionFrom(value: unknown): RunQuestion | null {
     if (!id && !prompt) return [];
     const options = optionLabels(question.options);
     const readOnly = question.read_only === true || !id;
+    const notes = optionNotes(question.options);
+    const emphasized = emphasizedOption(question.options);
+    const detail = stringField(question.detail);
     return [{
       id,
       prompt,
@@ -667,15 +670,44 @@ function questionFrom(value: unknown): RunQuestion | null {
       multi: question.multi_select === true,
       custom: question.allow_custom === true || options.length === 0,
       ...(readOnly ? { read_only: true } : {}),
+      ...(detail ? { detail } : {}),
+      ...(notes ? { option_notes: notes } : {}),
+      ...(emphasized ? { emphasized } : {}),
+      ...(question.allow_skip === true ? { skip: true } : {}),
     }];
   }) : [];
   if (!questionId || items.length === 0) return null;
+  const title = stringField(prompt.title);
+  const detail = stringField(prompt.detail);
+  const presentation = prompt.presentation;
   return {
     question_id: questionId,
     prompt: items.map((item) => item.prompt).filter((item) => item).join("\n"),
     options: items.flatMap((item) => item.options),
     items,
+    ...(title ? { title } : {}),
+    ...(detail ? { detail } : {}),
+    ...(presentation === "choice" || presentation === "approval" || presentation === "plan_review" ? { presentation } : {}),
   };
+}
+
+function optionNotes(value: unknown): Record<string, string> | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const notes: Record<string, string> = {};
+  for (const item of value) {
+    const label = stringField(asRecord(item).label);
+    const description = stringField(asRecord(item).description);
+    if (label && description) notes[label] = description;
+  }
+  return Object.keys(notes).length > 0 ? notes : undefined;
+}
+
+function emphasizedOption(value: unknown): string | undefined {
+  if (!Array.isArray(value)) return undefined;
+  for (const item of value) {
+    if (asRecord(item).emphasized === true) return stringField(asRecord(item).label) || undefined;
+  }
+  return undefined;
 }
 
 function choiceFrom(value: unknown): ExecutorChoice | null {
