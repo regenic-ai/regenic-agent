@@ -702,6 +702,7 @@ describe("personal agent", () => {
       dataDir,
       kernel,
       now: () => now,
+      timeZone: "Asia/Shanghai",
     });
     await agent.start();
     try {
@@ -8276,6 +8277,7 @@ async function openAgent() {
     dataDir,
     kernel,
     now: () => new Date("2026-12-16T07:00:00.000Z"),
+    timeZone: "Asia/Shanghai",
   });
   await agent.start();
   return { agent, kernel, dataDir };
