@@ -5,9 +5,32 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.9] - 2026-12-25
+
+### Added
+
+- Question cards show the kernel's unified fields: card title and detail, approval or plan-review presentation, each question's detail, option descriptions, and the suggested option. A question marked skippable can be submitted unanswered.
+- Each conversation remembers the agent it talks to. Opening a conversation restores that agent, and a new conversation starts on the last agent used if it is still available.
+- After a stall or a dead executor process, the front message is retried once and the chat says the previous turn did not finish. A working turn with no activity update for 3 minutes is labeled as possibly stuck.
+
+## [0.2.8] - 2026-12-25
+
+### Changed
+
+- The published package now matches main, including the client-tools assistant.
+
 ## [0.2.7] - 2026-12-25
 
-问题卡片按内核统一的卡片格式完整显示：卡片标题和说明、审批与计划审阅的标识、每道题的补充说明、选项说明和建议项。允许跳过的题可以不答直接提交。
+### Added
+
+- The assistant declares client tools on each run: ask the user, send a message, start a task, remember a line, and stay quiet. Core forwards the calls, and the same session continues after the result.
+- The memory page can edit the role, preview the unsaved draft with each section labeled, and undo a line the assistant just remembered.
+
+### Changed
+
+- Replies are shown as written. The text action protocol is no longer parsed.
+- The prompt is assembled from the user's role, about, and rules, then system tool and context notes, then the current turn. A continued session gets the user layer again only after it changes.
+- An executor without client tools can still chat. Sending a message, starting a background task, and remembering need a client-tools executor.
 
 ## [0.2.6] - 2026-12-24
 
@@ -116,6 +139,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Installation, contribution, and security documentation in English and Chinese.
 - MIT license.
 
+[0.2.9]: https://github.com/regenic-ai/regenic-agent/releases/tag/v0.2.9
+[0.2.8]: https://github.com/regenic-ai/regenic-agent/releases/tag/v0.2.8
+[0.2.7]: https://github.com/regenic-ai/regenic-agent/releases/tag/v0.2.7
 [0.2.6]: https://github.com/regenic-ai/regenic-agent/releases/tag/v0.2.6
 [0.2.5]: https://github.com/regenic-ai/regenic-agent/releases/tag/v0.2.5
 [0.2.4]: https://github.com/regenic-ai/regenic-agent/releases/tag/v0.2.4
