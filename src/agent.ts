@@ -609,6 +609,22 @@ export class PersonalAgent {
     await this.poll();
   }
 
+  /** One automatic retry after a stall or a dead executor process. */
+  private async retryStalledFront(run: RunRecord, reason: string): Promise<void> {
+    if (!retryableFailure(reason)) return;
+    if (this.store.meta(`stall_retry:${run.run_id}`) === "1") return;
+    const bubble = run.bubble_id ? this.store.bubble(run.bubble_id) : undefined;
+    const text = bubble?.body?.trim();
+    if (!text || bubble?.client_id?.startsWith("stall-retry-")) return;
+    this.store.setMeta(`stall_retry:${run.run_id}`, "1");
+    // Observe already holds the agent gate. Retry after it releases.
+    setTimeout(() => {
+      void this.acceptMessage(text, `stall-retry-${run.run_id}`).catch((error: unknown) => {
+        console.error("stall retry failed", error);
+      });
+    }, 0);
+  }
+
   /** Retry a start that Core proved never began. The original request id stays. */
   async retryQueued(bubbleId: string): Promise<void> {
     await this.enqueue(async () => {
@@ -2264,6 +2280,7 @@ export class PersonalAgent {
       if (!alreadyNamed) {
         this.showCloseReason(fresh, closeReason || (outcome === "empty" ? "这一轮没有新的回答" : "failed"));
       }
+      if (outcome === "error") await this.retryStalledFront(fresh, closeReason || summary);
     } else if (!stopped && (outcome === "empty" || outcome === "error") && fresh.role === "task" && fresh.task_id) {
       this.store.updateTask(fresh.task_id, { status_line: closeReason || (outcome === "empty" ? "这一轮没有新的回答" : "failed") });
     } else if (!stopped && !awaitingTaskResult && mayExecute(outcome)) {
@@ -2276,6 +2293,10 @@ export class PersonalAgent {
       this.retireEmptyNotices(projected);
       const finished = this.store.run(local.run_id) ?? local;
       this.finishRun(finished);
+      // finishTurn clears the bubble note. The retry note has to be written after that.
+      if (finished.bubble_id && this.store.meta(`stall_retry:${finished.run_id}`) === "1") {
+        this.store.updateBubble(finished.bubble_id, { note: "上次没有完成，正在重试" });
+      }
       this.store.updateRun(local.run_id, { applied: 1, status: snapshot.status });
     });
   }
@@ -3746,11 +3767,26 @@ function closeReasonOf(snapshot: { status: string; summary?: string; result_kind
   const reason = snapshot.result_reason?.trim() || snapshot.summary?.trim() || "";
   if (kind === "quiet") return "";
   if (kind === "empty") return "这一轮没有新的回答";
-  if (kind === "error") return reason || (snapshot.status === "cancelled" ? "cancelled" : "failed");
+  if (kind === "error") return readableFailure(reason) || (snapshot.status === "cancelled" ? "cancelled" : "failed");
   if (kind === "truncated") return "回答已截断";
-  if (!kind && snapshot.status === "failed" && reason) return reason;
+  if (!kind && snapshot.status === "failed" && reason) return readableFailure(reason);
   if (!kind && snapshot.status === "cancelled" && reason) return reason;
   return undefined;
+}
+
+function readableFailure(reason: string): string {
+  if (reason.includes("stall detector") || reason.includes("no activity for")) {
+    return "执行器一段时间没有响应，已停止。可以重试。";
+  }
+  return reason;
+}
+
+function retryableFailure(reason: string): boolean {
+  return reason.includes("没有新进展")
+    || reason.includes("没有完成")
+    || reason.includes("执行进程已退出")
+    || reason.includes("stall detector")
+    || reason.includes("没有响应");
 }
 
 function finishedStopLine(status: string): string {
