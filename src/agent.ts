@@ -342,15 +342,22 @@ export class PersonalAgent {
   }
 
   /**
-   * The active conversation owns `front_chain`. Entering another one restores the
-   * chain of its latest message on the current executor, or opens a new chain.
-   * Queued messages keep the chain they were frozen with.
+   * The active conversation owns `executor_id` and `front_chain`. Entering another
+   * one restores its own Agent and the chain of its latest message on that Agent,
+   * or opens a new chain. Queued messages keep the chain they were frozen with.
    */
   private enterConversation(id: string): void {
     if (id === this.store.activeConversation() && this.store.conversation(id)) return;
     this.store.ensureConversation(id, this.now().toISOString());
     this.store.setMeta("active_conversation", id);
-    const executorId = this.store.meta("executor_id");
+    const executorId = this.conversationExecutor(id);
+    if (executorId) {
+      if (executorId !== this.store.meta("executor_id")) {
+        this.store.setMeta("executor_id", executorId);
+        this.store.setMeta("executor_notice", "");
+      }
+      this.store.setConversationExecutor(id, executorId);
+    }
     const latest = [...this.store.bubbles()].reverse().find((bubble) =>
       bubble.conversation_id === id && bubble.role === "user" && bubble.target_chain_id);
     if (latest?.target_chain_id && (!executorId || latest.target_executor_id === executorId)) {
@@ -363,6 +370,21 @@ export class PersonalAgent {
     const opened = openFrontChain(this.createId, this.now(), this.timeZone);
     this.store.setMeta("front_chain", opened.chainId);
     this.store.setMeta("front_chain_day", opened.day);
+  }
+
+  /**
+   * A conversation keeps the Agent it was given. Rows from before this was stored
+   * fall back to the Agent of their latest message. A new conversation starts on
+   * the last Agent used, if it is still available.
+   */
+  private conversationExecutor(id: string): string | null {
+    const stored = this.store.conversation(id)?.executor_id?.trim();
+    if (stored) return stored;
+    const latest = [...this.store.bubbles()].reverse().find((bubble) =>
+      bubble.conversation_id === id && bubble.role === "user" && bubble.target_executor_id);
+    if (latest?.target_executor_id) return latest.target_executor_id;
+    const last = this.store.meta("executor_id") ?? undefined;
+    return (selectExecutor(this.executors, last) ?? selectExecutor(this.executors))?.id ?? last ?? null;
   }
 
   async acceptMessage(text: string, clientId: string): Promise<void> {
@@ -524,8 +546,12 @@ export class PersonalAgent {
     });
   }
 
-  async switchExecutor(executorId: string): Promise<void> {
+  /** Change the Agent of one conversation. Other conversations keep theirs. */
+  async switchExecutor(executorId: string, conversationId?: string): Promise<void> {
+    const target = conversationId?.trim() ?? "";
+    if (target && !/^c-[\w-]{1,80}$/.test(target)) throw new AgentError("对话不存在");
     await this.enqueue(async () => {
+      if (target) this.enterConversation(target);
       this.preferredExecutor = executorId;
       let yielded = false;
       try {
@@ -962,7 +988,10 @@ export class PersonalAgent {
       this.bindConversation(adopted.executor, true);
       return;
     }
+    const active = this.store.activeConversation();
     this.store.setMeta("executor_id", adopted.executor.id);
+    this.store.ensureConversation(active, this.now().toISOString());
+    this.store.setConversationExecutor(active, adopted.executor.id);
   }
 
   /** Manual and automatic executor changes both open a new conversation chain. */
@@ -972,6 +1001,9 @@ export class PersonalAgent {
       ? { chainId: this.switchChain, day: chainDay(this.now(), this.timeZone) }
       : openFrontChain(this.createId, this.now(), this.timeZone);
     this.switchChain = null;
+    const active = this.store.activeConversation();
+    this.store.ensureConversation(active, this.now().toISOString());
+    this.store.setConversationExecutor(active, chosen.id);
     this.store.setMeta("executor_id", chosen.id);
     this.store.setMeta("front_chain", opened.chainId);
     this.store.setMeta("front_chain_day", opened.day);

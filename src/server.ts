@@ -112,7 +112,10 @@ async function handle(
       return;
     }
     if (request.method === "POST" && url.pathname === "/api/executor") {
-      await agent.switchExecutor(stringField(body.executor_id));
+      await agent.switchExecutor(
+        stringField(body.executor_id),
+        stringField(body.conversation_id) || undefined,
+      );
       send(response, 200, agent.snapshot());
       return;
     }

@@ -798,6 +798,80 @@ describe("personal agent", () => {
     }
   });
 
+  it("keeps each conversation on its own Agent across switches and restarts", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    let closed = false;
+    try {
+      await agent.switchExecutor("inst-b", "c-alpha");
+      await agent.acceptMessages([{ text: "甲一", clientId: "a1" }], "c-alpha");
+      await agent.poll();
+      assert.equal(kernel.starts[0].executorId, "inst-b");
+      kernel.complete(kernel.starts[0].returned.run_id, "收到甲一");
+      await agent.poll();
+
+      await agent.switchExecutor("inst-a", "c-beta");
+      await agent.acceptMessages([{ text: "乙一", clientId: "b1" }], "c-beta");
+      await agent.poll();
+      assert.equal(kernel.starts[1].executorId, "inst-a");
+      kernel.complete(kernel.starts[1].returned.run_id, "收到乙一");
+      await agent.poll();
+
+      await agent.activateConversation("c-alpha");
+      assert.equal(agent.snapshot().executor_id, "inst-b");
+      await agent.acceptMessages([{ text: "甲二", clientId: "a2" }], "c-alpha");
+      await agent.poll();
+      assert.equal(kernel.starts[2].executorId, "inst-b");
+      assert.equal(kernel.starts[2].chainId, kernel.starts[0].chainId);
+      assert.equal(kernel.starts[2].continue, true);
+      assert.equal(agent.snapshot().bubbles.some((bubble) =>
+        bubble.kind === "handover" && bubble.conversation_id === "c-alpha" && bubble.body.includes("DSH")), false);
+      kernel.complete(kernel.starts[2].returned.run_id, "收到甲二");
+      await agent.poll();
+
+      await agent.activateConversation("c-beta");
+      assert.equal(agent.snapshot().executor_id, "inst-a");
+      agent.close();
+      closed = true;
+
+      const restarted = new PersonalAgent({ dataDir, kernel, now: () => new Date("2026-12-16T07:00:00.000Z") });
+      await restarted.start();
+      try {
+        assert.equal(restarted.snapshot().executor_id, "inst-a");
+        await restarted.activateConversation("c-alpha");
+        assert.equal(restarted.snapshot().executor_id, "inst-b");
+        await restarted.acceptMessages([{ text: "甲三", clientId: "a3" }], "c-alpha");
+        await restarted.poll();
+        assert.equal(kernel.starts[3].executorId, "inst-b");
+        assert.equal(kernel.starts[3].chainId, kernel.starts[0].chainId);
+      } finally {
+        restarted.close();
+      }
+    } finally {
+      if (!closed) agent.close();
+    }
+  });
+
+  it("picks the Agent of a new conversation without changing the one it came from", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.switchExecutor("inst-b", "c-alpha");
+      await agent.acceptMessages([{ text: "甲一", clientId: "a1" }], "c-alpha");
+      await agent.poll();
+      kernel.complete(kernel.starts[0].returned.run_id, "收到甲一");
+      await agent.poll();
+
+      await agent.switchExecutor("inst-a", "c-fresh");
+      await agent.activateConversation("c-alpha");
+      assert.equal(agent.snapshot().executor_id, "inst-b");
+      await agent.acceptMessages([{ text: "新对话", clientId: "f1" }], "c-fresh");
+      await agent.poll();
+      assert.equal(kernel.starts[1].executorId, "inst-a");
+      assert.notEqual(kernel.starts[1].chainId, kernel.starts[0].chainId);
+    } finally {
+      agent.close();
+    }
+  });
+
   it("adopts history written before conversations into one default conversation", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
     const kernel = new FakeKernel();
