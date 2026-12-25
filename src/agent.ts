@@ -916,6 +916,7 @@ export class PersonalAgent {
       }
       this.store.transaction(() => {
         for (const fact of page.facts) this.messages.showActivityFact(threadId, fact);
+        for (const status of page.statuses ?? []) this.messages.showThreadStatus(threadId, status);
         for (const message of page.messages) this.messages.showSourceMessage(threadId, message);
         if (page.cursor) this.store.setMeta(sourceCursorKey(threadId), JSON.stringify(page.cursor));
       });

@@ -259,6 +259,17 @@ export interface ThreadActivityFact {
   occurred_at?: string;
 }
 
+/** A saved thread lifecycle row. Copied from inbox status, not inferred from later lines. */
+export interface ThreadStatusFact {
+  id: string;
+  occurred_at?: string;
+  request_id?: string;
+  native_type?: string;
+  activity?: string;
+  turn_state?: "open" | "ended";
+  turn_ok?: boolean;
+}
+
 /** A saved user-visible message. Not proof that it answers a run. */
 export interface ThreadSourceMessage {
   id: string;
@@ -276,6 +287,7 @@ export interface ThreadSourceMessage {
 export interface ThreadActivityPage {
   facts: ThreadActivityFact[];
   messages: ThreadSourceMessage[];
+  statuses: ThreadStatusFact[];
   /** Last saved event on this page. The next read starts after it. */
   cursor?: { at: string; id: string };
 }

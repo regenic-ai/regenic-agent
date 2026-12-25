@@ -224,7 +224,7 @@ export const AGENT_PAGE_CSS = `
     .activity-meta { color: var(--faint); font-size: 12px; }
     .activity-meta::before { content: "·"; margin-right: 8px; }
     @keyframes pulse { 0%, 100% { opacity: .3; } 50% { opacity: 1; } }
-    @media (prefers-reduced-motion: reduce) { .activity-dot, .live-dot, .source-run.is-running .run-dot { animation: none; } }
+    @media (prefers-reduced-motion: reduce) { .activity-dot, .live-dot { animation: none; } }
     .bubble.agent:has(.activity) + .source-trail { margin-top: -12px; }
 
     /* Folded detail */
@@ -309,15 +309,13 @@ export const AGENT_PAGE_CSS = `
     .run-head:hover { background: var(--wash); }
     .run-dot { position: absolute; left: -20px; top: 14px; width: 7px; height: 7px; border-radius: 50%; background: var(--bg); box-shadow: inset 0 0 0 1.5px var(--faint); }
     .source-run.is-done .run-dot { background: var(--subtle); box-shadow: none; }
-    .source-run.is-missing .run-dot { box-shadow: inset 0 0 0 1.5px var(--warn); }
-    .source-run.is-running .run-dot { background: var(--live); box-shadow: none; animation: pulse 1.4s ease-in-out infinite; }
+    .source-run.is-open .run-dot { background: var(--live); box-shadow: none; }
+    .source-run.is-ended .run-dot { background: var(--bg); box-shadow: inset 0 0 0 1.5px var(--faint); }
     .run-main { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
     .run-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
     .run-title { min-width: 0; overflow: hidden; font-size: 14px; font-weight: 500; line-height: 20px; text-overflow: ellipsis; white-space: nowrap; }
     .source-time { flex: none; margin-left: auto; color: var(--subtle); font-size: 12px; line-height: 18px; font-variant-numeric: tabular-nums; }
     .run-meta { color: var(--subtle); font-size: 12px; line-height: 18px; }
-    .source-run.is-missing .run-meta { color: var(--warn); }
-    .source-run.is-running .run-meta { color: var(--live); }
     .run-preview { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; margin-top: 2px; color: var(--muted); font-size: 13px; line-height: 20px; }
     .source-run[open] .run-preview { display: none; }
     .trigger-icon { flex: none; width: 14px; height: 14px; background: var(--subtle); -webkit-mask: var(--clock) center / 14px 14px no-repeat; mask: var(--clock) center / 14px 14px no-repeat; }

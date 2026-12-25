@@ -1017,7 +1017,7 @@ ${AGENT_PAGE_CSS}  </style>
     }
     function renderSourceView(group) {
       if (!group) return '<div class="empty-note">没有执行记录</div>';
-      return renderSourceSession(group.bubbles, group.threadId, escapeText, escapeAttr, undefined, rich);
+      return renderSourceSession(group.bubbles, group.threadId, escapeText, escapeAttr, rich);
     }
     function renderChat(state) {
       const bubbles = state.bubbles.filter((bubble) => inConversation(state, bubble) && !isLoose(bubble));
@@ -1091,7 +1091,7 @@ ${AGENT_PAGE_CSS}  </style>
       const answers = [];
       const facts = [];
       for (const item of group) {
-        if (item.kind === "activity") {
+        if (item.kind === "activity" && !(item.projection && item.projection.entry_kind === "status")) {
           const text = item.body.indexOf("来源会话 · ") === 0 ? item.body.slice("来源会话 · ".length) : item.body;
           facts.push(item.note
             ? '<div class="activity-fact"><details data-progress="' + escapeAttr(item.id) + '"><summary>' + escapeText(text) + '</summary><pre>' + escapeText(item.note) + '</pre></details></div>'

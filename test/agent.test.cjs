@@ -7761,7 +7761,9 @@ describe("kernel http client", () => {
         {
           record_class: "status",
           body_text: "回合结束",
-          event: { id: "evt-status", ingested_at: "2026-12-18T02:03:00.000Z" },
+          native_type: "turn/end",
+          turn: { state: "ended", ok: true },
+          event: { id: "evt-status", ingested_at: "2026-12-18T02:03:00.000Z", occurred_at: "2026-12-18T02:03:00.000Z" },
         },
       ]));
     });
@@ -7801,7 +7803,14 @@ describe("kernel http client", () => {
       assert.equal(JSON.stringify(page).includes("会话标题"), false);
       assert.equal(JSON.stringify(page).includes("这是回答"), false);
       assert.equal(JSON.stringify(page).includes("不该当标题"), false);
-      assert.equal(JSON.stringify(page).includes("回合结束"), false);
+      assert.equal(JSON.stringify(page.messages).includes("回合结束"), false);
+      assert.deepEqual(page.statuses, [{
+        id: "evt-status",
+        occurred_at: "2026-12-18T02:03:00.000Z",
+        native_type: "turn/end",
+        turn_state: "ended",
+        turn_ok: true,
+      }]);
       assert.equal(page.facts[1].payload.length, 401);
       assert.equal(page.facts[1].payload.endsWith("…"), true);
       assert.equal(page.facts[1].occurred_at, undefined);

@@ -56,6 +56,18 @@ describe("source session", () => {
     assert.equal(bound.display, "record");
     assert.equal(bound.speaker, undefined);
     assert.equal(bound.occurred_at, undefined);
+    const tool = projectEntry({
+      id: "b-act-1", kind: "activity", body: "来源会话 · tool/call · bash", threadId: "dsh:s",
+      verified: false, nativeType: "tool/call", occurredAt: "2026-12-24T01:00:00.000Z",
+    });
+    assert.equal(tool.native_type, "tool/call");
+    const ended = projectEntry({
+      id: "b-st-1", kind: "activity", body: "来源会话已结束", threadId: "dsh:s",
+      verified: false, nativeType: "turn/end", turnState: "ended", turnOk: true,
+    });
+    assert.equal(ended.entry_kind, "status");
+    assert.equal(ended.turn_state, "ended");
+    assert.equal(ended.association, "unbound");
   });
 
   const at = (minutes) => new Date(Date.parse("2026-12-24T01:00:00.000Z") + minutes * 60000).toISOString();
@@ -63,7 +75,14 @@ describe("source session", () => {
     id, kind: "source", body: reminder([{ reminder_prompt: "每日调研。" }]),
     projection: { speaker: "other", occurred_at: at(minutes), scheduled: { at: at(minutes), title: "每日调研", count: 1 } },
   });
-  const step = (id, minutes, label) => ({ id, kind: "activity", body: "来源会话 · " + label, projection: { occurred_at: at(minutes) } });
+  const step = (id, minutes, label, native) => ({
+    id, kind: "activity", body: "来源会话 · " + label,
+    projection: { occurred_at: at(minutes), native_type: native || String(label).split(" · ")[0] },
+  });
+  const status = (id, minutes, turn) => ({
+    id: "b-st-" + id, kind: "activity", body: turn === "ended" ? "来源会话已结束" : "来源会话进行中",
+    projection: { entry_kind: "status", occurred_at: at(minutes), turn_state: turn, native_type: turn === "ended" ? "turn/end" : "turn/start" },
+  });
   const report = (id, minutes, text) => ({ id, kind: "source", body: "" + text, projection: { speaker: "assistant", reply: text, occurred_at: at(minutes) } });
   const runsOf = (html) => [...html.matchAll(/<details class="source-run is-(\w+)" data-progress="([^"]+)"( open)?>/g)]
     .map((match) => ({ state: match[1], key: match[2], open: !!match[3] }));
@@ -73,9 +92,9 @@ describe("source session", () => {
       report("r1", 3, "【每日调研 · 12/24】\n结论：先做预览\n1. 细节"),
       step("a0", -0.01, "step/start"),
       trigger("t1", 0),
-      step("a1", 1, "tool/call · bash"),
+      step("a1", 1, "tool/call · bash", "tool/call"),
       step("a2", 2, "step/end"),
-    ], "dsh:s", escapeText, escapeAttr, Date.parse(at(60)));
+    ], "dsh:s", escapeText, escapeAttr);
     assert.deepEqual(runsOf(html), [{ state: "done", key: "run:t1", open: true }]);
     assert.match(html, /<span class="run-title">每日调研 · 12\/24<\/span>/);
     assert.match(html, /1 次工具调用/);
@@ -92,18 +111,45 @@ describe("source session", () => {
     const events = [
       trigger("t1", 0), step("a1", 1, "llm/retry"), step("a2", 2, "llm/retry"),
       report("r2", 24 * 60 + 2, "【每日调研 · 12/25】\n结论：补一份"),
-      trigger("t3", 48 * 60), step("a3", 48 * 60 + 1, "tool/call · web_fetch"),
+      trigger("t3", 48 * 60), step("a3", 48 * 60 + 1, "tool/call · web_fetch", "tool/call"),
     ];
-    const later = renderSourceSession(events, "dsh:s", escapeText, escapeAttr, Date.parse(at(48 * 60 + 5)));
+    const later = renderSourceSession(events, "dsh:s", escapeText, escapeAttr);
     assert.deepEqual(runsOf(later).map((run) => run.state), ["quiet", "done", "quiet"]);
     assert.deepEqual(runsOf(later).map((run) => run.open), [false, true, true]);
     assert.match(later, /模型重试 2 次/);
     assert.match(later, /1 次工具调用/);
     assert.match(later, /3 组来源记录/);
-    assert.doesNotMatch(later, /正在执行|没有产出报告|用时/);
-    const stale = renderSourceSession(events, "dsh:s", escapeText, escapeAttr, Date.parse(at(52 * 60)));
-    assert.deepEqual(runsOf(stale).map((run) => run.state), ["quiet", "done", "quiet"]);
-    assert.doesNotMatch(stale, /正在执行|没有产出报告|用时/);
+    assert.match(later, /没有可显示的回答。/);
+    assert.doesNotMatch(later, /正在执行|没有产出报告|用时|尚无/);
+  });
+
+  it("counts Cursor tool native types and ignores tool words in narration", () => {
+    const html = renderSourceSession([
+      trigger("t1", 0),
+      step("a1", 1, "toolCall · Read", "toolCall"),
+      step("a2", 2, "tool_call · Write", "tool_call"),
+      step("a3", 3, "tool · Bash", "tool"),
+      step("a4", 4, "message/delta · 接下来调用 toolCall 读取文件", "message/delta"),
+    ], "dsh:s", escapeText, escapeAttr);
+    assert.match(html, /3 次工具调用/);
+    assert.doesNotMatch(html, /4 次工具调用/);
+  });
+
+  it("shows source turn boundaries copied from thread status", () => {
+    const html = renderSourceSession([
+      status("s1", 0, "open"),
+      step("a1", 1, "tool/call · bash", "tool/call"),
+      status("s2", 2, "ended"),
+    ], "dsh:s", escapeText, escapeAttr);
+    assert.match(html, /来源会话已结束/);
+    assert.match(html, /1 次工具调用/);
+    assert.doesNotMatch(html, /正在执行|没有产出报告|用时/);
+    const live = renderSourceSession([
+      status("s3", 3, "open"),
+      step("a2", 4, "toolCall · Read", "toolCall"),
+    ], "dsh:s", escapeText, escapeAttr);
+    assert.match(live, /来源会话进行中/);
+    assert.deepEqual(runsOf(live).map((run) => run.state), ["open"]);
   });
 
   it("folds interim narration into the steps of a run that has a report", () => {
@@ -111,7 +157,7 @@ describe("source session", () => {
       trigger("t1", 0),
       { id: "n1", kind: "source", body: "Next I'll search the docs.", projection: { speaker: "assistant", occurred_at: at(1) } },
       report("r1", 2, "【每日调研】\n结论"),
-    ], "", escapeText, escapeAttr, Date.parse(at(10)));
+    ], "", escapeText, escapeAttr);
     assert.equal(runsOf(html).length, 1);
     assert.match(html, /<div class="activity-fact">说明 · Next I'll search the docs\.<\/div>/);
     assert.doesNotMatch(html, /source-reply"><div class="source-text">Next/);

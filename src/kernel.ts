@@ -24,6 +24,7 @@ import type {
   ThreadActivityFact,
   ThreadActivityPage,
   ThreadSourceMessage,
+  ThreadStatusFact,
 } from "./kernel-port";
 import { KernelRequestError, threadIdOf } from "./kernel-port";
 export * from "./kernel-port";
@@ -770,6 +771,7 @@ export function readThreadActivityPage(body: unknown): ThreadActivityPage {
   const rows = Array.isArray(body) ? body : [];
   const facts: ThreadActivityFact[] = [];
   const messages: ThreadSourceMessage[] = [];
+  const statuses: ThreadStatusFact[] = [];
   let cursor: { at: string; id: string } | undefined;
   for (const row of rows) {
     const record = asRecord(row);
@@ -783,6 +785,28 @@ export function readThreadActivityPage(body: unknown): ThreadActivityPage {
     const requestId = requestIdOf(record);
     const occurredAt = stringField(event.occurred_at);
     const occurred = occurredAt && Number.isFinite(Date.parse(occurredAt)) ? occurredAt : undefined;
+    if (record.record_class === "status") {
+      const turn = asRecord(record.turn).state ? asRecord(record.turn) : asRecord(asRecord(record.surface).turn);
+      const state = turn.state === "open" || turn.state === "ended" ? turn.state : undefined;
+      const nativeType = stringField(record.native_type) || stringField(asRecord(record.surface).native_type);
+      const activity = stringField(record.activity) || stringField(asRecord(record.surface).activity);
+      statuses.push({
+        id,
+        ...(occurred ? { occurred_at: occurred } : {}),
+        ...(requestId ? { request_id: requestId } : {}),
+        ...(nativeType ? { native_type: nativeType } : {}),
+        ...(activity ? { activity } : {}),
+        ...(state
+          ? { turn_state: state }
+          : nativeType === "turn/end"
+            ? { turn_state: "ended" as const }
+            : activity === "working" || nativeType === "turn/start"
+              ? { turn_state: "open" as const }
+              : {}),
+        ...(typeof turn.ok === "boolean" ? { turn_ok: turn.ok } : {}),
+      });
+      continue;
+    }
     if (record.record_class === "activity") {
       const nativeType = stringField(record.native_type);
       const text = typeof record.body_text === "string" ? record.body_text : "";
@@ -815,7 +839,7 @@ export function readThreadActivityPage(body: unknown): ThreadActivityPage {
       });
     }
   }
-  return { facts, messages, ...(cursor ? { cursor } : {}) };
+  return { facts, messages, statuses, ...(cursor ? { cursor } : {}) };
 }
 
 function purposeOf(record: Record<string, unknown>): string {
