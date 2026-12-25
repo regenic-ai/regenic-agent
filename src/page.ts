@@ -1157,7 +1157,7 @@ ${AGENT_PAGE_CSS}  </style>
                 : state === "failed"
                   ? "未完成"
                   : state === "working"
-                    ? "处理中"
+                    ? (stalled(activity) ? "似乎卡住了" : "处理中")
                     : "等待响应";
         const meta = showActivity && !starting ? activityMeta(bubble, activity, state) : "";
         const indicator = showActivity
@@ -1213,6 +1213,10 @@ ${AGENT_PAGE_CSS}  </style>
     function minutesSince(value, now) {
       const time = Date.parse(String(value || "").split("#")[0]);
       return Number.isFinite(time) ? Math.max(0, Math.floor((now - time) / 60000)) : null;
+    }
+    function stalled(activity) {
+      const updated = activity && activity.updated_at ? Date.parse(String(activity.updated_at).split("#")[0]) : NaN;
+      return Number.isFinite(updated) && Date.now() - updated >= 3 * 60 * 1000;
     }
     function activityMeta(bubble, activity, state) {
       const now = Date.now();

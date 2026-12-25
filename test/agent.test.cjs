@@ -1177,6 +1177,37 @@ describe("personal agent", () => {
     restarted.close();
   });
 
+  it("retries a stalled front run once and shows the stall reason", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.postMessage("合合日报", "stall-once");
+    const runId = kernel.starts[0].returned.run_id;
+    const run = kernel.runs.get(runId);
+    run.status = "failed";
+    run.summary = "工具 search_conversations 超过 5 分钟没有完成。";
+    run.result_kind = "error";
+    run.result_reason = "工具 search_conversations 超过 5 分钟没有完成。";
+    kernel.pushItem(runId, { seq: 1, kind: "result", body: { summary: run.summary } });
+    await agent.poll();
+    const notice = agent.snapshot().bubbles.find((bubble) => bubble.id === `b-${runId}-close`);
+    assert.match(notice.body, /search_conversations/);
+    assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "stall-once").note, "上次没有完成，正在重试");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    await agent.poll();
+    assert.equal(kernel.starts.length, 2);
+    const retryId = kernel.starts[1].returned.run_id;
+    const retry = kernel.runs.get(retryId);
+    retry.status = "failed";
+    retry.summary = "工具 search_conversations 超过 5 分钟没有完成。";
+    retry.result_kind = "error";
+    retry.result_reason = retry.summary;
+    kernel.pushItem(retryId, { seq: 1, kind: "result", body: { summary: retry.summary } });
+    await agent.poll();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    await agent.poll();
+    assert.equal(kernel.starts.length, 2);
+    agent.close();
+  });
+
   it("shows a finished turn without treating its text as the answer", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     await agent.postMessage("看一轮", "turn-end");
@@ -7583,6 +7614,7 @@ describe("kernel http client", () => {
     assert.match(html, /都不会重新执行/);
     assert.match(html, /card\.payload\.requested/);
     assert.match(html, /处理中/);
+    assert.match(html, /似乎卡住了/);
     assert.match(html, /schedule-try/);
     assert.match(html, /结果待确认/);
     assert.match(html, /"已结束"/);
