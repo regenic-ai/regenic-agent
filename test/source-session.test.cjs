@@ -78,31 +78,32 @@ describe("source session", () => {
     ], "dsh:s", escapeText, escapeAttr, Date.parse(at(60)));
     assert.deepEqual(runsOf(html), [{ state: "done", key: "run:t1", open: true }]);
     assert.match(html, /<span class="run-title">每日调研 · 12\/24<\/span>/);
-    assert.match(html, /1 次工具调用 · 用时 3 分钟/);
+    assert.match(html, /1 次工具调用/);
+    assert.doesNotMatch(html, /用时/);
     assert.match(html, /<span class="run-preview">结论：先做预览 1\. 细节<\/span>/);
     assert.match(html, /data-heading="【每日调研 · 12\/24】"><div class="source-text">结论/);
     assert.match(html, /另有 2 条底层记录/);
     assert.match(html, /data-act="copy-source"/);
-    assert.match(html, /1 次执行/);
+    assert.match(html, /1 组来源记录/);
     assert.doesNotMatch(html, /raw-record" data-progress="r1"/);
   });
 
-  it("marks a finished reminder without a report and keeps an active one running", () => {
+  it("does not infer execution status from the age of unbound source records", () => {
     const events = [
       trigger("t1", 0), step("a1", 1, "llm/retry"), step("a2", 2, "llm/retry"),
       report("r2", 24 * 60 + 2, "【每日调研 · 12/25】\n结论：补一份"),
       trigger("t3", 48 * 60), step("a3", 48 * 60 + 1, "tool/call · web_fetch"),
     ];
     const later = renderSourceSession(events, "dsh:s", escapeText, escapeAttr, Date.parse(at(48 * 60 + 5)));
-    assert.deepEqual(runsOf(later).map((run) => run.state), ["missing", "done", "running"]);
+    assert.deepEqual(runsOf(later).map((run) => run.state), ["quiet", "done", "quiet"]);
     assert.deepEqual(runsOf(later).map((run) => run.open), [false, true, true]);
-    assert.match(later, /没有产出报告 · 模型重试 2 次 · 用时 2 分钟/);
-    assert.match(later, /打开原会话查看/);
-    assert.match(later, /正在执行 · 1 次工具调用/);
-    assert.match(later, /3 次执行 · 1 次没有产出报告/);
+    assert.match(later, /模型重试 2 次/);
+    assert.match(later, /1 次工具调用/);
+    assert.match(later, /3 组来源记录/);
+    assert.doesNotMatch(later, /正在执行|没有产出报告|用时/);
     const stale = renderSourceSession(events, "dsh:s", escapeText, escapeAttr, Date.parse(at(52 * 60)));
-    assert.deepEqual(runsOf(stale).map((run) => run.state), ["missing", "done", "missing"]);
-    assert.match(stale, /3 次执行 · 2 次没有产出报告/);
+    assert.deepEqual(runsOf(stale).map((run) => run.state), ["quiet", "done", "quiet"]);
+    assert.doesNotMatch(stale, /正在执行|没有产出报告|用时/);
   });
 
   it("folds interim narration into the steps of a run that has a report", () => {

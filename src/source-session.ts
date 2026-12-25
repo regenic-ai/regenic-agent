@@ -26,12 +26,10 @@ export function renderSourceSession(
 ): string {
   type Entry = (typeof bubbles)[number];
   type Run = { trigger: Entry | null; steps: Entry[]; replies: Entry[]; notes: Entry[]; others: Entry[]; start: number | null; end: number | null };
-  const RUNNING_WINDOW = 20 * 60000;
   const TRIGGER_JOIN = 5 * 60000;
   const REPLY_GAP = 30 * 60000;
   const IDLE_GAP = 3 * 60 * 60000;
   const noise = /(?:step\/(?:start|end)|delivery-accepted|job\/(?:registered|settled)|retry-started|assistant\/attempt)$/;
-  const clock = typeof now === "number" ? now : Date.now();
   const when = (entry: Entry) => {
     const time = Date.parse(String((entry.projection && entry.projection.occurred_at) || ""));
     return Number.isFinite(time) ? time : null;
@@ -41,13 +39,6 @@ export function renderSourceSession(
     const date = new Date(time);
     const pad = (n: number) => (n < 10 ? "0" : "") + n;
     return (date.getMonth() + 1) + "月" + date.getDate() + "日 " + pad(date.getHours()) + ":" + pad(date.getMinutes());
-  };
-  const span = (start: number | null, end: number | null) => {
-    if (start === null || end === null) return "";
-    const minutes = Math.round((end - start) / 60000);
-    if (minutes < 1) return "用时不到 1 分钟";
-    if (minutes < 60) return "用时 " + minutes + " 分钟";
-    return "用时 " + Math.floor(minutes / 60) + " 小时" + (minutes % 60 ? " " + (minutes % 60) + " 分" : "");
   };
   const rich = (value: string) => format ? format(value) : basic(value);
   const basic = (value: string) => {
@@ -143,15 +134,11 @@ export function renderSourceSession(
 
   let lastReplied = -1;
   runs.forEach((item, index) => { if (item.replies.length) lastReplied = index; });
-  const stillRunning = (item: Run, index: number) =>
-    index === runs.length - 1 && !item.replies.length && item.end !== null && clock - item.end < RUNNING_WINDOW;
-  const failed = runs.filter((item, index) => item.trigger && !item.replies.length && !stillRunning(item, index)).length;
 
   const html = runs.map((item, index) => {
     const latest = index === runs.length - 1;
-    const running = stillRunning(item, index);
-    const state = item.replies.length ? "done" : running ? "running" : item.trigger ? "missing" : "quiet";
-    const tools = item.steps.filter((entry) => /tool\/call/.test(entry.body)).length;
+    const state = item.replies.length ? "done" : "quiet";
+    const tools = item.steps.filter((entry) => /tool\/?call/i.test(entry.body)).length;
     const retries = item.steps.filter((entry) => /llm\/retry$/.test(entry.body)).length;
     const lastReply = item.replies.length ? replyText(item.replies[item.replies.length - 1]!) : "";
     const scheduled = item.trigger && item.trigger.projection ? item.trigger.projection.scheduled : null;
@@ -159,14 +146,10 @@ export function renderSourceSession(
     const named = heading(lead)
       || (scheduled && scheduled.title ? String(scheduled.title) + (scheduled.count && scheduled.count > 1 ? " 等 " + scheduled.count + " 项" : "") : "");
     const firstLine = plain(lead.split("\n").map((line) => line.trim()).find((line) => line.length > 0) || "");
-    const title = named || firstLine || "一次执行";
-    const status = state === "running" ? "正在执行" : state === "missing" ? "没有产出报告" : "";
-    const finished = item.replies.length ? when(item.replies[item.replies.length - 1]!) : item.end;
+    const title = named || firstLine || "来源记录";
     const meta = [
-      status,
-      state === "missing" && retries ? "模型重试 " + retries + " 次" : "",
+      retries ? "模型重试 " + retries + " 次" : "",
       tools ? tools + " 次工具调用" : "",
-      state === "running" ? "" : span(item.start, finished),
     ].filter(Boolean).join(" · ");
     const time = stamp(item.trigger ? when(item.trigger) : item.start);
     const rest = named ? preview(lead) : plain(lead.split("\n").map((line) => line.trim()).filter((line) => line.length > 0).slice(1, 3).join(" "));
@@ -205,8 +188,7 @@ export function renderSourceSession(
       : "";
     const prompt = item.trigger ? rawRecord("prompt:" + item.trigger.id, item.trigger.body, "定时提示词") : "";
     const empty = !item.replies.length && !item.others.length
-      ? '<div class="run-empty">' + (state === "running" ? "处理中…" : state === "missing" ? "已结束，没有产出报告。" : "没有可显示的内容。")
-        + (state === "missing" && threadId ? ' <button class="quiet" data-act="thread" data-thread="' + escapeAttr(threadId) + '" type="button">打开原会话查看</button>' : "") + "</div>"
+      ? '<div class="run-empty">尚无可显示的回答。</div>'
       : "";
     return '<details class="source-run is-' + state + '" data-progress="' + escapeAttr(key) + '"' + (open ? " open" : "") + ">"
       + '<summary class="run-head"><span class="run-dot" aria-hidden="true"></span><span class="run-main">'
@@ -222,15 +204,14 @@ export function renderSourceSession(
   const count = runs.length;
   const latestAt = runs.length ? runs[runs.length - 1]!.start : null;
   const hint = [
-    count ? count + " 次执行" : "",
-    failed ? failed + " 次没有产出报告" : "",
+    count ? count + " 组来源记录" : "",
     latestAt !== null ? "最近 " + stamp(latestAt) : "",
   ].filter(Boolean).join(" · ");
   const openThread = threadId
     ? '<button class="quiet source-open" data-act="thread" data-thread="' + escapeAttr(threadId) + '" type="button">打开原会话</button>'
     : "";
   return '<section class="source-trail source-section" data-association="unbound">'
-    + '<div class="source-head"><div><div class="source-label">执行记录</div>'
+    + '<div class="source-head"><div><div class="source-label">来源会话记录</div>'
     + (hint ? '<div class="source-hint">' + escapeText(hint) + "</div>" : "") + "</div>"
     + openThread + "</div>"
     + '<div class="source-timeline">' + html + "</div></section>";
