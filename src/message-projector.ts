@@ -328,21 +328,28 @@ export class MessageProjector {
     if (!fact.id) return;
     const label = activityFactLabel(fact);
     if (label === "activity" && !fact.payload) return;
-    const owned = this.requestOwned(threadId, fact.request_id);
+    const anchor = this.factAnchor(threadId, fact.request_id, fact.occurred_at);
+    const owned = anchor !== null;
     const body = owned ? label : `来源会话 · ${label}`;
-    const id = activityFactId(fact.id);
+    const id = this.activityIdentity(threadId, fact);
+    const duplicate = activityFactId(fact.id);
+    if (duplicate !== id && this.store.bubble(duplicate)) this.store.deleteBubble(duplicate);
     if (owned) this.store.setMeta(`fact_verified:${id}`, "1");
     this.rememberFact(id, threadId, fact.request_id, fact.occurred_at, undefined, fact.native_type);
     const existing = this.store.bubble(id);
-    const at = this.factAt(threadId, owned ? fact.request_id : undefined, fact.occurred_at, fact.id)
-      ?? existing?.created_at
-      ?? this.stamp();
     if (existing) {
-      if (existing.body !== body || existing.note !== (fact.payload ?? null) || existing.created_at !== at) {
-        this.store.updateBubble(id, { body, note: fact.payload ?? null, created_at: at });
+      const at = owned ? this.factAt(anchor, fact.occurred_at, fact.id) : null;
+      const earlier = Boolean(at && at < existing.created_at);
+      if (existing.body !== body || existing.note !== (fact.payload ?? null) || earlier) {
+        this.store.updateBubble(id, {
+          body,
+          note: fact.payload ?? null,
+          ...(earlier && at ? { created_at: at } : {}),
+        });
       }
       return;
     }
+    const at = this.factAt(anchor, fact.occurred_at, fact.id) ?? this.stamp();
     this.store.insertBubble({
       id,
       role: "system",
@@ -368,10 +375,13 @@ export class MessageProjector {
       ? "来源会话进行中"
       : "来源会话状态";
     this.rememberFact(id, threadId, fact.request_id, fact.occurred_at, undefined, fact.native_type, fact.turn_state, fact.turn_ok);
+    const anchor = this.factAnchor(threadId, fact.request_id, fact.occurred_at);
+    if (anchor) this.store.setMeta(`fact_verified:${id}`, "1");
     const existing = this.store.bubble(id);
-    const at = fact.occurred_at && Number.isFinite(Date.parse(fact.occurred_at))
-      ? fact.occurred_at
-      : existing?.created_at ?? this.stamp();
+    const at = this.factAt(anchor, fact.occurred_at, fact.id)
+      ?? (fact.occurred_at && Number.isFinite(Date.parse(fact.occurred_at)) ? fact.occurred_at : undefined)
+      ?? existing?.created_at
+      ?? this.stamp();
     if (existing) {
       if (existing.body !== body || existing.created_at !== at) {
         this.store.updateBubble(id, { body, created_at: at });
@@ -411,7 +421,11 @@ export class MessageProjector {
       }
       return;
     }
-    const at = this.factAt(threadId, associated ? message.request_id : undefined, message.occurred_at, message.id)
+    const at = this.factAt(
+      associated && message.request_id ? this.bubbleForRequest(message.request_id, threadId) : null,
+      message.occurred_at,
+      message.id,
+    )
       ?? existing?.created_at
       ?? this.stamp();
     if (associated) {
@@ -471,10 +485,55 @@ export class MessageProjector {
    * The event time only orders facts within that message.
    * Without that message yet, keep the previous place instead of inventing a new one.
    */
-  private factAt(threadId: string, requestId: string | undefined, occurredAt: string | undefined, eventId: string): string | null {
-    const anchor = requestId ? this.bubbleForRequest(requestId, threadId) : null;
+  /** Revisions of one connector step share a bubble. The first event id names it. */
+  private activityIdentity(threadId: string, fact: ThreadActivityFact): string {
+    const source = fact.source_id?.trim() ?? "";
+    if (!source) return activityFactId(fact.id);
+    const key = `fact_external:${threadId}:${source}`;
+    const prior = this.store.meta(key);
+    if (prior) return prior;
+    const id = activityFactId(fact.id);
+    this.store.setMeta(key, id);
+    return id;
+  }
+
+  private factAt(anchor: BubbleRecord | null, occurredAt: string | undefined, eventId: string): string | null {
     const when = occurredAt && Number.isFinite(Date.parse(occurredAt)) ? occurredAt : "";
     return anchor ? `${anchor.created_at}/${when}/${eventId}` : null;
+  }
+
+  /**
+   * The user bubble this step belongs to.
+   * A matching request id wins. Otherwise the step belongs to the latest
+   * front turn on this session that started at or before the step's time.
+   * That compares the assistant's clock with the executor's, so a step is
+   * placed by its first occurrence and only ever moved earlier.
+   */
+  private factAnchor(threadId: string, requestId: string | undefined, occurredAt: string | undefined): BubbleRecord | null {
+    if (this.requestOwned(threadId, requestId) && requestId) return this.bubbleForRequest(requestId, threadId);
+    const run = this.windowRun(threadId, occurredAt);
+    return run?.bubble_id ? this.store.bubble(run.bubble_id) : null;
+  }
+
+  private windowRun(threadId: string, occurredAt: string | undefined): RunRecord | null {
+    if (!threadId || !occurredAt || !Number.isFinite(Date.parse(occurredAt))) return null;
+    const at = Date.parse(occurredAt);
+    const owned = this.store.runs()
+      .filter((run) => run.role === "front" && (run.source_thread_id?.trim() ?? "") === threadId && run.bubble_id)
+      .map((run) => {
+        const bubble = run.bubble_id ? this.store.bubble(run.bubble_id) : null;
+        const stamp = bubble?.created_at ?? "";
+        const [iso, seq] = stamp.split("#");
+        return { run, start: Date.parse(iso ?? ""), seq: Number(seq ?? 0) };
+      })
+      .filter((item) => Number.isFinite(item.start))
+      .sort((left, right) => left.start - right.start || left.seq - right.seq);
+    let found: RunRecord | null = null;
+    for (const item of owned) {
+      if (item.start <= at) found = item.run;
+      else break;
+    }
+    return found;
   }
 
   /** Remember which request a saved fact copied, so a later run item can attach it. */
@@ -488,6 +547,19 @@ export class MessageProjector {
     turnState?: "open" | "ended",
     turnOk?: boolean,
   ): void {
+    // A later revision can carry a newer time. The first occurrence is the
+    // one that places the step, so a newer time does not replace it.
+    const previous = this.store.meta(`fact_bind:${id}`);
+    if (previous && occurredAt) {
+      try {
+        const saved = JSON.parse(previous) as { occurredAt?: unknown };
+        if (typeof saved.occurredAt === "string" && saved.occurredAt && saved.occurredAt < occurredAt) {
+          occurredAt = saved.occurredAt;
+        }
+      } catch {
+        // A broken binding is replaced by this fact.
+      }
+    }
     const payload = JSON.stringify({
       threadId,
       requestId: requestId ?? "",
@@ -526,11 +598,18 @@ export class MessageProjector {
       const occurredAt = typeof bound.occurredAt === "string" && bound.occurredAt ? bound.occurredAt : undefined;
       const speaker = typeof bound.speaker === "string" ? bound.speaker : "";
       const thread = typeof bound.threadId === "string" ? bound.threadId : "";
-      const owned = this.requestOwned(thread, requestId);
-      const anchor = owned && requestId ? this.bubbleForRequest(requestId, thread) : null;
+      const step = bubble.id.startsWith("b-act-") || bubble.id.startsWith("b-st-");
+      const anchor = step
+        ? this.factAnchor(thread, requestId, occurredAt)
+        : requestId && this.requestOwned(thread, requestId) ? this.bubbleForRequest(requestId, thread) : null;
+      const owned = anchor !== null;
       const when = occurredAt && Number.isFinite(Date.parse(occurredAt)) ? occurredAt : "";
       const at = anchor ? `${anchor.created_at}/${when}/${eventId}` : bubble.created_at;
-      if (bubble.id.startsWith("b-st-")) continue;
+      if (bubble.id.startsWith("b-st-")) {
+        if (owned) this.store.setMeta(`fact_verified:${bubble.id}`, "1");
+        if (owned && bubble.created_at !== at) this.store.updateBubble(bubble.id, { created_at: at });
+        continue;
+      }
       if (bubble.id.startsWith("b-act-")) {
         const bare = bubble.body.replace(/^来源会话 · /, "");
         const body = owned ? bare : `来源会话 · ${bare}`;

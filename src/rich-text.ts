@@ -36,7 +36,23 @@ export function renderRich(
   const text = String(value ?? "").replace(/\r\n/g, "\n");
   const out: string[] = [];
   let fence: string[] | null = null;
-  for (const line of text.split("\n")) {
+  const lines = text.split("\n");
+  const cells = (line: string) => line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => cell.trim());
+  const tableRule = (line: string) => /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(line);
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!;
+    if (!fence && /^\s*\|.+\|\s*$/.test(line) && tableRule(lines[index + 1] ?? "")) {
+      const head = cells(line);
+      const body: string[][] = [];
+      index += 1;
+      while (index + 1 < lines.length && /^\s*\|.+\|\s*$/.test(lines[index + 1]!)) {
+        index += 1;
+        body.push(cells(lines[index]!));
+      }
+      const row = (items: string[], tag: string) => "<tr>" + items.map((item) => "<" + tag + ">" + inline(item) + "</" + tag + ">").join("") + "</tr>";
+      out.push('<table class="md-table"><thead>' + row(head, "th") + "</thead><tbody>" + body.map((item) => row(item, "td")).join("") + "</tbody></table>");
+      continue;
+    }
     if (/^\s{0,3}```/.test(line)) {
       if (fence) {
         out.push('<pre class="md-code"><code>' + escapeText(fence.join("\n")) + "</code></pre>");

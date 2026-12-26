@@ -94,6 +94,7 @@ describe("source session", () => {
       trigger("t1", 0),
       step("a1", 1, "tool/call · bash", "tool/call"),
       step("a2", 2, "step/end"),
+      step("a3", 2.1, "permission/preset", "permission/preset"),
     ], "dsh:s", escapeText, escapeAttr);
     assert.deepEqual(runsOf(html), [{ state: "done", key: "run:t1", open: true }]);
     assert.match(html, /<span class="run-title">每日调研 · 12\/24<\/span>/);
@@ -101,7 +102,8 @@ describe("source session", () => {
     assert.doesNotMatch(html, /用时/);
     assert.match(html, /<span class="run-preview">结论：先做预览 1\. 细节<\/span>/);
     assert.match(html, /data-heading="【每日调研 · 12\/24】"><div class="source-text">结论/);
-    assert.match(html, /另有 2 条底层记录/);
+    assert.match(html, /另有 3 条底层记录/);
+    assert.doesNotMatch(html, /permission\/preset/);
     assert.match(html, /data-act="copy-source"/);
     assert.match(html, /1 组来源记录/);
     assert.doesNotMatch(html, /raw-record" data-progress="r1"/);

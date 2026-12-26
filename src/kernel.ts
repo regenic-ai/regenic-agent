@@ -342,12 +342,13 @@ export function createHttpKernel(options: {
         return [];
       }
     },
-    listThreadActivities: async (threadId, after) => {
+    listThreadActivities: async (threadId, after, history) => {
       const params = new URLSearchParams({ thread_id: threadId });
       if (after?.at && after.id) {
         params.set("since", after.at);
         params.set("since_id", after.id);
       }
+      if (history) params.set("history", "1");
       const body = await call(
         request,
         origin,
@@ -385,6 +386,14 @@ export function createHttpKernel(options: {
       try {
         const body = asRecord(await call(request, origin, options.personalKey, "GET", "/v1/me/schedule-tools"));
         return body.capability === "schedule_tools_v1";
+      } catch {
+        return false;
+      }
+    },
+    inboxHistory: async () => {
+      try {
+        const body = asRecord(await call(request, origin, options.personalKey, "GET", "/v1/me/inbox-history"));
+        return body.capability === "inbox_history_v1";
       } catch {
         return false;
       }
@@ -817,6 +826,7 @@ export function readThreadActivityPage(body: unknown): ThreadActivityPage {
       const rawPayload = asRecord(event.attrs).payload;
       const payload = limitedActivityPayload(rawPayload, activityFactLabel(fact));
       const sourcePart = sourceFilePart(record, rawPayload);
+      const sourceId = stringField(event.external_id);
       facts.push({
         id,
         ...fact,
@@ -824,6 +834,7 @@ export function readThreadActivityPage(body: unknown): ThreadActivityPage {
         ...(sourcePart !== undefined ? { source_part: sourcePart } : {}),
         ...(requestId ? { request_id: requestId } : {}),
         ...(occurred ? { occurred_at: occurred } : {}),
+        ...(sourceId ? { source_id: sourceId } : {}),
       });
       continue;
     }

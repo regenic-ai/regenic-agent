@@ -78,6 +78,7 @@ export function startDispatch(host: DispatchHost, attempt: AttemptRecord, lane: 
     task: request.task,
     clientRequestId: attempt.client_request_id,
     ...(request.context ? { context: request.context } : {}),
+    ...(request.clientTools ? { clientTools: request.clientTools } : {}),
     ...(request.continue ? { continue: true } : {}),
     ...(request.origin ? { origin: request.origin } : {}),
   }), lane, request.executorId);

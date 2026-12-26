@@ -1,4 +1,18 @@
 /**
+ * How a source step reads in a fold. `quiet` is executor bookkeeping,
+ * `thought` is reasoning text, and `step` is real work such as a tool call.
+ * Unknown types are work, so a new connector type stays visible.
+ * Self-contained so the page can inline it next to `renderSourceSession`.
+ */
+export function stepKind(native: string): "quiet" | "thought" | "step" {
+  const value = String(native || "");
+  if (/^(?:thinking(?:Message)?|reasoning)$/i.test(value)) return "thought";
+  if (/(?:step\/(?:start|end)|delivery-accepted|job\/(?:registered|settled)|retry-started|assistant\/attempt)$/i.test(value)) return "quiet";
+  if (/^(?:permission\/preset|sandbox\/mode|approval\/policy|agent\/inbox\/spliced|system\/message|user\/message|request\/header|request\/context|session\/title(?:-llm-request)?|assistant\/message)$/i.test(value)) return "quiet";
+  return "step";
+}
+
+/**
  * Browser-side view of one source session that holds unbound entries.
  * Entries are grouped into runs: an optional fired reminder, the steps, and
  * the replies. Keep this function self-contained so the page can inline it.
@@ -31,7 +45,6 @@ export function renderSourceSession(
   const TRIGGER_JOIN = 5 * 60000;
   const REPLY_GAP = 30 * 60000;
   const IDLE_GAP = 3 * 60 * 60000;
-  const noise = /(?:step\/(?:start|end)|delivery-accepted|job\/(?:registered|settled)|retry-started|assistant\/attempt)$/;
   const when = (entry: Entry) => {
     const time = Date.parse(String((entry.projection && entry.projection.occurred_at) || ""));
     return Number.isFinite(time) ? time : null;
@@ -83,7 +96,7 @@ export function renderSourceSession(
   };
   const isTool = (entry: Entry) => /^(?:tool[/_]?call|tool)$/i.test(nativeOf(entry));
   const isRetry = (entry: Entry) => nativeOf(entry) === "llm/retry";
-  const isNoise = (entry: Entry) => noise.test(nativeOf(entry)) || /^(thinking(Message)?|reasoning)$/i.test(nativeOf(entry));
+  const isNoise = (entry: Entry) => stepKind(nativeOf(entry)) !== "step";
   const turnOf = (entry: Entry) => entry.projection && (entry.projection.turn_state === "open" || entry.projection.turn_state === "ended")
     ? entry.projection.turn_state
     : "";

@@ -209,6 +209,9 @@ export const AGENT_PAGE_CSS = `
     .md-code { margin: 0; padding: 10px 12px; overflow-x: auto; border-radius: 8px; background: var(--wash); font: 12.5px/1.6 var(--mono); white-space: pre; }
     .md-code code { padding: 0; background: none; }
     .md-heading { display: inline-block; font-weight: 600; }
+    .md-table { border-collapse: collapse; margin: 6px 0; font-size: 13.5px; }
+    .md-table th, .md-table td { padding: 4px 10px; text-align: left; box-shadow: inset 0 -1px 0 var(--line); }
+    .md-table th { font-weight: 600; }
     .md-quote { display: inline-block; padding-left: 10px; box-shadow: inset 2px 0 0 var(--line); color: var(--muted); }
     .md-rule { display: block; height: 1px; margin: 6px 0; background: var(--line); }
     .divider { display: flex; align-items: center; gap: 12px; color: var(--subtle); font-size: 12px; }
@@ -227,6 +230,7 @@ export const AGENT_PAGE_CSS = `
     .activity.waiting, .activity.unresolved, .activity.failed { color: var(--warn); }
     .activity-meta { color: var(--faint); font-size: 12px; }
     .activity-meta::before { content: "·"; margin-right: 8px; }
+    .activity-stop { margin-left: 8px; padding: 0 6px; font-size: 12px; }
     @keyframes pulse { 0%, 100% { opacity: .3; } 50% { opacity: 1; } }
     @media (prefers-reduced-motion: reduce) { .activity-dot, .live-dot { animation: none; } }
     .bubble.agent:has(.activity) + .source-trail { margin-top: -12px; }

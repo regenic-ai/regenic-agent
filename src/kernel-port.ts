@@ -257,6 +257,11 @@ export interface ThreadActivityFact {
   /** Copied from the saved event. Absent when that event named none. */
   request_id?: string;
   occurred_at?: string;
+  /**
+   * The connector's own id for this step.
+   * Later revisions of the same step reuse it. Absent when the event named none.
+   */
+  source_id?: string;
 }
 
 /** A saved thread lifecycle row. Copied from inbox status, not inferred from later lines. */
@@ -342,7 +347,9 @@ export interface KernelPort {
    * Saved events on one source session.
    * Activity facts and user-visible messages are returned. This does not start a run.
    */
-  listThreadActivities(threadId: string, after?: { at: string; id: string }): Promise<ThreadActivityPage>;
+  listThreadActivities(threadId: string, after?: { at: string; id: string }, history?: boolean): Promise<ThreadActivityPage>;
+  /** True when Core advertises inbox_history_v1, so `history` on a thread read is honored. */
+  inboxHistory?(): Promise<boolean>;
   startRun(input: StartRunInput): Promise<RunSnapshot>;
   /** True when Core advertises schedule_tools_v1. */
   scheduleTools?(): Promise<boolean>;

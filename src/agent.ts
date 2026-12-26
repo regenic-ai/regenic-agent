@@ -61,7 +61,7 @@ import {
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 const RELEASED = new Set(["released", "left"]);
 const APPLY_WAIT_NOTE = "结果还没写完，正在重试";
-const START_WAIT_NOTE = "还没发出去，正在重试";
+const START_WAIT_NOTE = "正在确认是否已开始";
 const SEND_UNCONFIRMED_NOTE = "结果还没确认，先看原会话";
 const UNCONFIRMED_SEND = new Set(["send_uncertain", "send_recovery_unavailable"]);
 
@@ -87,6 +87,8 @@ export interface AgentSnapshot {
   activities: Array<{
     bubble_id: string;
     state: "pending" | "working" | "waiting" | "unresolved" | "ended" | "failed";
+    /** The user asked to stop this turn and the kernel has not confirmed it yet. */
+    stopping?: boolean;
     /** Kernel time of the newest item on this run. Not proof of output. */
     updated_at?: string;
   }>;
@@ -132,6 +134,8 @@ export class PersonalAgent {
   private holdReceiptHorizon = false;
   private closed = false;
   private scheduleTools = false;
+  private coreHistory: boolean | null = null;
+  private historyAskedAt = 0;
   private coreClientTools = false;
   private readonly dispatchLoop: IndependentLoop;
   private readonly observeLoop: IndependentLoop;
@@ -716,6 +720,33 @@ export class PersonalAgent {
     });
   }
 
+  /**
+   * Stop the run behind one chat turn. The turn ends only when the kernel
+   * says the run stopped; until then the turn shows that a stop was asked.
+   */
+  async stopTurn(bubbleId: string): Promise<void> {
+    await this.enqueue(async () => {
+      const run = this.store.runByBubble(bubbleId);
+      if (!run || run.role !== "front" || TERMINAL.has(run.status) || this.stopping.has(run.run_id)) return;
+      this.stopping.add(run.run_id);
+      this.store.setMeta(`turn_stop:${run.run_id}`, "requested");
+      this.releaseStoppedQuestions("", run.run_id);
+      try {
+        const stopped = await this.io(`stop:${run.run_id}`, () => this.kernel.stopRun(run.run_id), "interactive");
+        this.store.updateRun(run.run_id, { status: stopped.status });
+        if (TERMINAL.has(stopped.status)) {
+          this.store.setMeta(`turn_stop:${run.run_id}`, "");
+          this.finishRun(this.store.run(run.run_id) ?? run);
+        }
+      } catch {
+        this.store.setMeta(`turn_stop:${run.run_id}`, "");
+        throw new AgentError("暂时没能停止这一轮，可以再试一次");
+      } finally {
+        this.stopping.delete(run.run_id);
+      }
+    });
+  }
+
   /** A start that returned after the task was stopped must not put the task back into running. */
   private async keepStopped(taskId: string, started: RunSnapshot): Promise<void> {
     this.store.transaction(() => {
@@ -763,6 +794,7 @@ export class PersonalAgent {
         bubble_id: run.bubble_id,
         state: !waiting && this.awaitingFirstUpdate(run) ? "pending" : frontActivity(run, waiting),
         ...(run.last_item_at ? { updated_at: run.last_item_at } : {}),
+        ...(this.store.meta(`turn_stop:${run.run_id}`) ? { stopping: true } : {}),
       }];
     });
     const sessions: AgentSnapshot["sessions"] = this.store.runs().flatMap((run) => {
@@ -896,8 +928,13 @@ export class PersonalAgent {
   /**
    * Saved activity and message facts on a run's source session.
    * A request id copied from the event can attach a fact to that request.
-   * Anything else stays a labeled source view. Text and time never decide this.
+   * A step with no matching request id can still attach to the one turn
+   * whose session window contains it. The message text does not decide this.
    * Neither kind starts a run or marks the turn complete.
+   * The first successful pass rereads each thread from the start so revisions
+   * already stored as separate steps collapse onto one bubble. The reread is
+   * oldest first: a later revision can carry a newer time, and that time alone
+   * would place the step on the next turn.
    */
   private async projectSourceActivities(): Promise<void> {
     const threads = new Set<string>();
@@ -907,20 +944,28 @@ export class PersonalAgent {
     }
     this.messages.reconcileBoundFacts();
     if (threads.size === 0) return;
+    const reread = this.store.meta("activity_steps_v4") !== "1" && await this.historyReady();
+    let rereadOk = true;
     for (const threadId of threads) {
       let page;
       try {
-        page = await this.io(`activities:${threadId}`, () => this.kernel.listThreadActivities(threadId, this.sourceReadCursor(threadId)));
+        page = await this.io(`activities:${threadId}`, () => this.kernel.listThreadActivities(
+          threadId,
+          reread ? undefined : this.sourceReadCursor(threadId),
+          reread,
+        ));
       } catch {
+        rereadOk = false;
         continue;
       }
       this.store.transaction(() => {
-        for (const fact of page.facts) this.messages.showActivityFact(threadId, fact);
+        for (const fact of orderedFacts(page.facts)) this.messages.showActivityFact(threadId, fact);
         for (const status of page.statuses ?? []) this.messages.showThreadStatus(threadId, status);
         for (const message of page.messages) this.messages.showSourceMessage(threadId, message);
         if (page.cursor) this.store.setMeta(sourceCursorKey(threadId), JSON.stringify({ ...page.cursor, status: true }));
       });
     }
+    if (reread && rereadOk) this.store.setMeta("activity_steps_v4", "1");
     // An attributed line can still be intermediate. Keep recovery active.
     for (const run of this.store.runs()) {
       if (!this.pendingEmptyRun(run)) continue;
@@ -2025,11 +2070,10 @@ export class PersonalAgent {
       if (continueRequest) this.reopenContinueCard(request, message);
       return;
     }
-    const detail = error instanceof Error && error.message ? error.message : "连接中断";
     const uncertain = error instanceof KernelRequestError && error.code === "execution_start_uncertain";
     const note = uncertain && error instanceof KernelRequestError
       ? startErrorMessage(error)
-      : `${START_WAIT_NOTE}：${detail}`;
+      : START_WAIT_NOTE;
     this.committer.reconcilingStart(current.id, note, true);
   }
 
@@ -2806,6 +2850,22 @@ export class PersonalAgent {
     return pulled.caughtUp;
   }
 
+  /** Every item up to `cursor`, in pages. The newest turn face and request id win. */
+  private async replayActivity(runId: string, cursor: number): Promise<{ activity?: string; boundRequest: string | null }> {
+    let after = 0;
+    let activity: string | undefined;
+    let boundRequest: string | null = null;
+    for (let pages = 0; pages < 50 && after < cursor; pages += 1) {
+      const from = after;
+      const page = await this.io(`listItems:${runId}:${from}`, () => this.kernel.listItems(runId, from));
+      if (page.items.length === 0 || page.cursor <= from) break;
+      activity = latestActivity(page.items) ?? activity;
+      boundRequest = [...page.items].reverse().map(sourceRequestId).find((item) => item) ?? boundRequest;
+      after = page.cursor;
+    }
+    return { activity, boundRequest };
+  }
+
   private async readItemPage(run: RunRecord): Promise<PulledItems> {
     const token = `${run.run_id}@${run.items_cursor}`;
     if (this.pulledCursors.has(token)) {
@@ -2813,15 +2873,20 @@ export class PersonalAgent {
     }
     const page = await this.io(`listItems:${run.run_id}:${run.items_cursor}`, () => this.kernel.listItems(run.run_id, run.items_cursor));
     if (page.items.length > 0 && page.cursor <= run.items_cursor) throw new Error("运行条目游标没有推进");
+    const stored = this.store.run(run.run_id) ?? run;
+    // A finished cursor does not replay items. A completion claim already stored
+    // while the turn still looked busy is found by reading the run again.
+    if (page.items.length === 0 && run.items_cursor > 0 && !TERMINAL.has(stored.status)
+      && (stored.activity_state === "working" || (!stored.activity_state && stored.activity_seen === 1))) {
+      const replay = await this.replayActivity(run.run_id, run.items_cursor);
+      if (replay.activity && replay.activity !== stored.activity_state) {
+        return { caughtUp: true, token, boundRequest: replay.boundRequest, progress: null, patch: { activity_state: replay.activity } };
+      }
+    }
     const source = page.items.map(sourceThreadId).find((item) => item);
     const boundRequest = [...page.items].reverse().map(sourceRequestId).find((item) => item) ?? null;
     const observed = page.items.some(transcriptShowsWork);
-    const transcript = [...page.items].reverse().map(transcriptActivityState).find((item) => item);
-    const claim = [...page.items].reverse().map(sourceClaim).find((item) => item);
-    const activity = claim === "failed" && transcript !== "working" && transcript !== "awaiting_user"
-      ? "failed"
-      : transcript;
-    const stored = this.store.run(run.run_id) ?? run;
+    const activity = latestActivity(page.items);
     const { summary, more } = collectResults(stored, page.items);
     const unresolved = page.items.some(sourceOutputUnresolved)
       && !summary
@@ -2880,6 +2945,25 @@ export class PersonalAgent {
     const chainId = this.store.bubble(bubbleId)?.target_chain_id;
     if (!pending || !chainId) return;
     this.store.setMeta(`chain_memory:${chainId}`, pending);
+  }
+
+  /**
+   * Whether a thread read can return superseded steps. An older Core ignores
+   * the flag and returns heads only, so the one-time reread waits for it.
+   * A no is asked again after a minute, so a Core upgrade is picked up.
+   */
+  private async historyReady(): Promise<boolean> {
+    if (this.coreHistory === true) return true;
+    if (!this.kernel.inboxHistory) return false;
+    const now = Date.now();
+    if (this.coreHistory === false && now - this.historyAskedAt < 60_000) return false;
+    this.historyAskedAt = now;
+    try {
+      this.coreHistory = await this.io("inboxHistory", () => this.kernel.inboxHistory!());
+    } catch {
+      this.coreHistory = false;
+    }
+    return this.coreHistory;
   }
 
   private async refreshClientTools(): Promise<void> {
@@ -3777,6 +3861,27 @@ function latestItemTime(items: RunItemView[], stored: string | null): string | u
     if (!newest || Date.parse(item.created_at) > Date.parse(newest)) newest = item.created_at;
   }
   return newest && newest !== stored ? newest : undefined;
+}
+
+/** Oldest occurrence first, so a step is placed by the time it first appeared. */
+function orderedFacts<T extends { id: string; occurred_at?: string }>(facts: T[]): T[] {
+  return [...facts].sort((left, right) => {
+    const leftAt = left.occurred_at && Number.isFinite(Date.parse(left.occurred_at)) ? Date.parse(left.occurred_at) : 0;
+    const rightAt = right.occurred_at && Number.isFinite(Date.parse(right.occurred_at)) ? Date.parse(right.occurred_at) : 0;
+    return leftAt - rightAt || left.id.localeCompare(right.id);
+  });
+}
+
+/** The newest turn face on a page. An executor's finish claim outranks an earlier working transcript. */
+function latestActivity(items: RunItemView[]): string | undefined {
+  for (const item of [...items].reverse()) {
+    const claim = sourceClaim(item);
+    if (claim === "failed") return "failed";
+    if (claim === "completed") return "ended";
+    const transcript = transcriptActivityState(item);
+    if (transcript) return transcript;
+  }
+  return undefined;
 }
 
 function frontActivity(run: RunRecord, waiting: boolean): "pending" | "working" | "waiting" | "unresolved" | "ended" | "failed" {
