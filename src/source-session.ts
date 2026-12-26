@@ -83,7 +83,7 @@ export function renderSourceSession(
   };
   const isTool = (entry: Entry) => /^(?:tool[/_]?call|tool)$/i.test(nativeOf(entry));
   const isRetry = (entry: Entry) => nativeOf(entry) === "llm/retry";
-  const isNoise = (entry: Entry) => noise.test(nativeOf(entry));
+  const isNoise = (entry: Entry) => noise.test(nativeOf(entry)) || /^(thinking(Message)?|reasoning)$/i.test(nativeOf(entry));
   const turnOf = (entry: Entry) => entry.projection && (entry.projection.turn_state === "open" || entry.projection.turn_state === "ended")
     ? entry.projection.turn_state
     : "";

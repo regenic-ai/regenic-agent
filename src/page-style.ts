@@ -164,6 +164,10 @@ export const AGENT_PAGE_CSS = `
       color: var(--muted);
       font-size: 13px;
     }
+    #action-feedback { margin: 0 16px 8px; overflow-wrap: anywhere; max-height: 6em; overflow-y: auto; }
+    .run-origin { margin-top: -12px; align-self: flex-end; justify-content: flex-end; }
+    .run-origin button { font-size: 12px; padding: 2px 6px; }
+    .card[aria-busy="true"] { border-color: var(--live); }
     .notice strong { color: var(--ink); font-weight: 600; }
     #chat { display: flex; flex-direction: column; gap: 20px; }
     #chat[hidden], #memory[hidden] { display: none; }

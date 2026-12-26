@@ -1177,35 +1177,109 @@ describe("personal agent", () => {
     restarted.close();
   });
 
-  it("retries a stalled front run once and shows the stall reason", async () => {
+  it("never resubmits a timed-out turn to the newly selected conversation or Agent", async () => {
     const { agent, kernel } = await openAgent();
-    await agent.postMessage("合合日报", "stall-once");
-    const runId = kernel.starts[0].returned.run_id;
-    const run = kernel.runs.get(runId);
-    run.status = "failed";
-    run.summary = "工具 search_conversations 超过 5 分钟没有完成。";
-    run.result_kind = "error";
-    run.result_reason = "工具 search_conversations 超过 5 分钟没有完成。";
-    kernel.pushItem(runId, { seq: 1, kind: "result", body: { summary: run.summary } });
-    await agent.poll();
-    const notice = agent.snapshot().bubbles.find((bubble) => bubble.id === `b-${runId}-close`);
-    assert.match(notice.body, /search_conversations/);
-    assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "stall-once").note, "上次没有完成，正在重试");
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    await agent.poll();
-    assert.equal(kernel.starts.length, 2);
-    const retryId = kernel.starts[1].returned.run_id;
-    const retry = kernel.runs.get(retryId);
-    retry.status = "failed";
-    retry.summary = "工具 search_conversations 超过 5 分钟没有完成。";
-    retry.result_kind = "error";
-    retry.result_reason = retry.summary;
-    kernel.pushItem(retryId, { seq: 1, kind: "result", body: { summary: retry.summary } });
-    await agent.poll();
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    await agent.poll();
-    assert.equal(kernel.starts.length, 2);
-    agent.close();
+    try {
+      await agent.switchExecutor("inst-b", "c-alpha");
+      await agent.postMessage("合合日报", "stall-once");
+      const id = kernel.starts[0].returned.run_id;
+      await agent.switchExecutor("inst-a", "c-beta");
+      const summary = "工具 search_conversations 超过 5 分钟没有完成。尚未确认执行器已停止。";
+      Object.assign(kernel.runs.get(id), { status: "failed", summary, result_kind: "error", result_reason: summary });
+      kernel.pushItem(id, { seq: 1, kind: "result", body: { summary } });
+      await agent.poll();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      await agent.poll();
+      const state = agent.snapshot();
+      assert.equal(kernel.starts.length, 1);
+      assert.equal(state.active_conversation, "c-beta");
+      const notice = state.bubbles.find((bubble) => bubble.id === `b-${id}-close`);
+      assert.equal(notice.conversation_id, "c-alpha");
+      assert.match(notice.body, /尚未确认/);
+      assert.equal(state.bubbles.some((bubble) => bubble.note?.includes("正在重试")), false);
+    } finally { agent.close(); }
+  });
+
+  it("recovers a journaled message on its original Agent without switching the active chat", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    try {
+      await agent.switchExecutor("inst-b", "c-alpha");
+      await agent.switchExecutor("inst-a", "c-beta");
+      rememberOutgoing(dataDir, [{ text: "甲", clientId: "journal-a", conversationId: "c-alpha", executorId: "inst-b" }]);
+      await agent.poll();
+      assert.equal(kernel.starts[0].executorId, "inst-b");
+      assert.equal(agent.snapshot().active_conversation, "c-beta");
+      assert.equal(agent.snapshot().bubbles.find((b) => b.client_id === "journal-a").conversation_id, "c-alpha");
+      await agent.acceptMessages([{ clientId: "journal-a", text: "甲" }], "c-alpha", "inst-b");
+      await agent.poll();
+      assert.equal(agent.snapshot().active_conversation, "c-beta");
+      assert.equal(kernel.starts.length, 1);
+    } finally { agent.close(); }
+  });
+
+  browserIt("rolls back a rejected Agent switch and keeps a rejected card actionable", async () => {
+    const state = {
+      executor_id: "a", active_conversation: "c-alpha",
+      executors: ["a", "b"].map((id) => ({ id, label: id, interactive: true })),
+      bubbles: [
+        { id: "u", role: "user", kind: "text", body: "检查进度", target_executor_id: "a", turn_state: "done" },
+        { id: "q", role: "agent", kind: "card", body: "继续", turn_state: "done" },
+      ],
+      sessions: [{ bubble_id: "u", thread_id: "dsh:original", status: "failed", executor_id: "a" }],
+      activities: [], tasks: [], cards: [{ id: "card", type: "continue", status: "open", bubble_id: "q", payload: {} }],
+      memory: { about: "", rules: "", log: "" },
+    };
+    const requests = [];
+    const server = require("node:http").createServer((req, res) => {
+      if (req.method === "POST") {
+        requests.push(req.url);
+        res.writeHead(409);
+        res.end(JSON.stringify({ error: { message: "请求冲突" } }));
+      } else if (req.url === "/api/state") res.end(JSON.stringify(state));
+      else {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(agentPageHtml());
+      }
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    let chrome;
+    try {
+      chrome = await openChrome(`http://127.0.0.1:${server.address().port}/`);
+      const result = await chrome.evaluate(`(async () => {
+        const get = (s) => document.querySelector(s);
+        async function until(ok) {
+          for (let i=0; i<100; i++) {
+            if (ok()) return;
+            await new Promise(r=>setTimeout(r,20));
+          }
+          throw Error("missing UI feedback");
+        }
+        await until(()=>get("#executor")?.value==="a");
+        get("#executor").value="b";
+        const switching=get("#executor").onchange();
+        const locked=get("#send").disabled;
+        await switching;
+        const selected=get("#executor").value;
+        const warning=get("#action-feedback").textContent;
+        get("[data-act=continue]").click();
+        await until(()=>get("#action-feedback").textContent.includes("提交未确认") && !get("[data-act=continue]").disabled);
+        let thread;
+        window.regenic = { openRecord: entry => { thread = entry.thread_id; } };
+        get("[data-act=thread]").click();
+        get("[data-act=restore-draft]").click();
+        return JSON.stringify({locked,selected,warning,thread,draft:get("#draft").value});
+      })()`);
+      const page = JSON.parse(result);
+      assert.equal(page.locked, true);
+      assert.equal(page.thread, "dsh:original");
+      assert.equal(page.draft, "检查进度");
+      assert.equal(page.selected, "a");
+      assert.match(page.warning, /请求冲突/);
+      assert.deepEqual(requests, ["/api/executor", "/api/cards/card/continue"]);
+    } finally {
+      if (chrome) await chrome.close();
+      await new Promise((resolve) => server.close(resolve));
+    }
   });
 
   it("shows a finished turn without treating its text as the answer", async () => {
@@ -1853,6 +1927,26 @@ describe("personal agent", () => {
     assert.match(notice.body, /原会话是 sess-done/);
     assert.match(notice.body, /不会重新执行/);
     assert.equal(kernel.starts.length, 1);
+    agent.close();
+  });
+
+  it("waits for the first update before offering decisions on a newly bound source", async () => {
+    let now = Date.parse("2026-12-16T07:00:00.000Z");
+    const { agent, kernel } = await openAgent(() => new Date(now));
+    await agent.postMessage("检查进度", "initial-source");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.pushItem(runId, {
+      seq: 1, kind: "source", created_at: new Date(now).toISOString(),
+      body: { thread_id: "dsh:source", request_id: "req", output: "unresolved" },
+    });
+    await agent.poll();
+    const hasCard = () => agent.snapshot().cards.some(c => c.type === "unresolved");
+    assert.equal(hasCard(), false);
+    assert.equal(agent.snapshot().activities[0].state, "pending");
+    now += 16000;
+    await agent.poll();
+    assert.equal(hasCard(), true);
+    assert.equal(agent.snapshot().activities[0].state, "unresolved");
     agent.close();
   });
 
@@ -5014,7 +5108,7 @@ describe("personal agent", () => {
     assert.ok(clearAt > 0 && fetchAt > clearAt);
     assert.equal(page.includes("localStorage"), false);
     assert.match(page, /if \(!text \|\| !ready\) return/);
-    assert.match(page, /sendButton\.disabled = false/);
+    assert.match(page, /sendButton\.disabled = !ready/);
     assert.match(composer, /outgoing\.push\(\{/);
     assert.match(composer, /void deliverQueue\(\)/);
     assert.match(page, /pagehide/);
@@ -5043,7 +5137,7 @@ describe("personal agent", () => {
     const answerClick = page.slice(page.indexOf("chat.onclick"), page.indexOf("async function refresh"));
     const hintAt = answerClick.indexOf("note.textContent");
     const stopAt = answerClick.indexOf("return;", hintAt);
-    const submitAt = answerClick.indexOf("await fetch(path");
+    const submitAt = answerClick.indexOf("await submitAction(button, path");
     assert.ok(hintAt > 0 && stopAt > hintAt && stopAt < submitAt);
     assert.match(page, /"checkbox" : "radio"/);
     assert.match(page, /data-custom/);
@@ -7659,7 +7753,7 @@ describe("kernel http client", () => {
     assert.match(html, /都不会重新执行/);
     assert.match(html, /card\.payload\.requested/);
     assert.match(html, /处理中/);
-    assert.match(html, /似乎卡住了/);
+    assert.doesNotMatch(html, /似乎卡住了/);
     assert.match(html, /schedule-try/);
     assert.match(html, /结果待确认/);
     assert.match(html, /"已结束"/);
@@ -7667,7 +7761,7 @@ describe("kernel http client", () => {
     assert.match(html, /最近更新 /);
     assert.match(html, /刚有更新/);
     assert.match(html, /activity\.updated_at/);
-    assert.match(html, /item\.disabled = true/);
+    assert.match(html, /control\.disabled = true/);
     assert.match(html, /bubble\.kind === "activity"/);
     assert.match(html, /class="activity-fact"/);
     assert.match(html, /<details data-progress="[^"]+"><summary>/);
@@ -8430,13 +8524,13 @@ function assistantLine(id, text, requestId, at) {
   };
 }
 
-async function openAgent() {
+async function openAgent(now = () => new Date("2026-12-16T07:00:00.000Z")) {
   const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
   const kernel = new FakeKernel();
   const agent = new PersonalAgent({
     dataDir,
     kernel,
-    now: () => new Date("2026-12-16T07:00:00.000Z"),
+    now,
     timeZone: "Asia/Shanghai",
   });
   await agent.start();

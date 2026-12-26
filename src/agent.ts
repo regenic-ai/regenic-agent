@@ -31,7 +31,7 @@ import {
   type MemoryProfile,
   type RememberedLine,
 } from "./memory";
-import { dropStoredOutgoing, readOutgoing, rememberOutgoing } from "./outbox";
+import { dropStoredOutgoing, readOutgoing, rememberOutgoing, type OutgoingMessage } from "./outbox";
 import { CLIENT_TOOLS, type PendingCall } from "./client-tools";
 import {
   assistantContext,
@@ -91,7 +91,7 @@ export interface AgentSnapshot {
     updated_at?: string;
   }>;
   /** Source session the kernel attached to a front message. Not inferred from time. */
-  sessions: Array<{ bubble_id: string; thread_id: string }>;
+  sessions: Array<{ bubble_id: string; thread_id: string; status?: string; executor_id?: string; run_id?: string }>;
   tasks: TaskRecord[];
   /** Saved schedule triggers. A row can exist without a visible reminder. */
   deliveries: DeliveryRecord[];
@@ -272,7 +272,7 @@ export class PersonalAgent {
   private recoverUnresolved(): void {
     for (const run of this.store.runs()) {
       if (run.output_state !== "unresolved" && run.output_state !== "closed" && !RELEASED.has(run.output_state ?? "")) continue;
-      if (run.summary?.trim() || run.activity_state === "working") continue;
+      if (run.summary?.trim() || run.activity_state === "working" || this.awaitingFirstUpdate(run)) continue;
       this.showUnresolved(run);
     }
   }
@@ -290,6 +290,7 @@ export class PersonalAgent {
   async acceptMessages(
     entries: Array<{ text: string; clientId: string; scheduleRef?: string }>,
     conversationId?: string,
+    executorId?: string,
   ): Promise<void> {
     const items = entries.flatMap((item) => {
       const text = item.text.trim();
@@ -301,12 +302,17 @@ export class PersonalAgent {
     const target = conversationId?.trim() ?? "";
     if (target && !/^c-[\w-]{1,80}$/.test(target)) throw new AgentError("对话不存在");
     await this.enqueue(async () => {
-      if (target) this.enterConversation(target);
-      rememberOutgoing(this.dataDir, items);
+      // A late delivery must not activate a chat the user already left.
+      if (target && !executorId) this.enterConversation(target);
+      const route = {
+        conversationId: target || this.store.activeConversation(),
+        executorId: executorId || this.store.meta("executor_id") || undefined,
+      };
+      rememberOutgoing(this.dataDir, items.map((item) => ({ ...item, ...route })));
       this.store.transaction(() => {
         for (const item of items) {
           if (this.store.bubbleByClient(item.clientId)) continue;
-          this.insertUserTurn(this.userBubble(item.text, item.clientId, this.nextUserSeq(), item.scheduleRef));
+          this.insertOutgoing({ ...item, ...route });
           this.markFollowUp();
         }
       });
@@ -635,22 +641,6 @@ export class PersonalAgent {
     await this.poll();
   }
 
-  /** One automatic retry after a stall or a dead executor process. */
-  private async retryStalledFront(run: RunRecord, reason: string): Promise<void> {
-    if (!retryableFailure(reason)) return;
-    if (this.store.meta(`stall_retry:${run.run_id}`) === "1") return;
-    const bubble = run.bubble_id ? this.store.bubble(run.bubble_id) : undefined;
-    const text = bubble?.body?.trim();
-    if (!text || bubble?.client_id?.startsWith("stall-retry-")) return;
-    this.store.setMeta(`stall_retry:${run.run_id}`, "1");
-    // Observe already holds the agent gate. Retry after it releases.
-    setTimeout(() => {
-      void this.acceptMessage(text, `stall-retry-${run.run_id}`).catch((error: unknown) => {
-        console.error("stall retry failed", error);
-      });
-    }, 0);
-  }
-
   /** Retry a start that Core proved never began. The original request id stays. */
   async retryQueued(bubbleId: string): Promise<void> {
     await this.enqueue(async () => {
@@ -754,6 +744,15 @@ export class PersonalAgent {
     }
   }
 
+  // A bound source can arrive a poll before the first transcript or answer.
+  // Only defer that initial item. Later evidence and terminal states take priority.
+  private awaitingFirstUpdate(run: RunRecord): boolean {
+    if (run.output_state !== "unresolved" || run.items_cursor !== 1 || run.activity_state ||
+      run.activity_seen || run.status !== "running" || !run.last_item_at) return false;
+    const age = this.now().getTime() - Date.parse(run.last_item_at);
+    return age >= 0 && age < 15_000 && !!this.store.meta(`prompt_request:${run.run_id}`);
+  }
+
   snapshot(): AgentSnapshot {
     const cards = this.store.cards();
     const activities: AgentSnapshot["activities"] = this.store.runs().flatMap((run) => {
@@ -762,14 +761,14 @@ export class PersonalAgent {
         card.run_id === run.run_id && card.type === "question" && card.status === "open");
       return [{
         bubble_id: run.bubble_id,
-        state: frontActivity(run, waiting),
+        state: !waiting && this.awaitingFirstUpdate(run) ? "pending" : frontActivity(run, waiting),
         ...(run.last_item_at ? { updated_at: run.last_item_at } : {}),
       }];
     });
-    const sessions = this.store.runs().flatMap((run) => {
+    const sessions: AgentSnapshot["sessions"] = this.store.runs().flatMap((run) => {
       const threadId = run.source_thread_id?.trim();
-      if (run.role !== "front" || !run.bubble_id || !threadId) return [];
-      return [{ bubble_id: run.bubble_id, thread_id: threadId }];
+      if (run.role !== "front" || !run.bubble_id) return [];
+      return [{ bubble_id: run.bubble_id, thread_id: threadId || "", status: run.status, executor_id: run.executor_id, run_id: run.run_id }];
     });
     for (const bubble of this.store.bubbles()) {
       if (sessions.some((item) => item.bubble_id === bubble.id)) continue;
@@ -795,6 +794,7 @@ export class PersonalAgent {
         });
         return {
           ...bubble,
+          ...(bubble.turn_state === "done" && bubble.note === "上次没有完成，正在重试" ? { note: null } : {}),
           allowed_actions: actions,
           ...(projection ? { projection } : {}),
         };
@@ -2102,7 +2102,7 @@ export class PersonalAgent {
   private showCloseReason(run: RunRecord, reason: string): void {
     const thread = run.source_thread_id?.trim() || "";
     const where = thread ? `原会话是 ${thread}。` : `运行 ${run.run_id} 还没有可打开的原会话。`;
-    const body = `${reason}。${where}不会重新执行。`;
+    const body = `${reason.replace(/[。]+$/, "")}。${where}不会重新执行。`;
     const bubbleId = `b-${run.run_id}-close`;
     this.clearUnresolved(run.run_id);
     const bubble = this.system("card", body, null, bubbleId);
@@ -2262,7 +2262,7 @@ export class PersonalAgent {
     if (!stopped) await this.syncPendingCalls(sourced, snapshot.pending_calls ?? []);
     const held = this.store.run(local.run_id);
     if (held && !TERMINAL.has(held.status) && held.role === "front") {
-      if (held.output_state === "unresolved" && held.activity_state !== "working" && !held.summary?.trim()) {
+      if (held.output_state === "unresolved" && held.activity_state !== "working" && !held.summary?.trim() && !this.awaitingFirstUpdate(held)) {
         this.showUnresolved(held);
       } else this.clearUnresolved(held.run_id);
     }
@@ -2319,7 +2319,6 @@ export class PersonalAgent {
       if (!alreadyNamed) {
         this.showCloseReason(fresh, closeReason || (outcome === "empty" ? "这一轮没有新的回答" : "failed"));
       }
-      if (outcome === "error") await this.retryStalledFront(fresh, closeReason || summary);
     } else if (!stopped && (outcome === "empty" || outcome === "error") && fresh.role === "task" && fresh.task_id) {
       this.store.updateTask(fresh.task_id, { status_line: closeReason || (outcome === "empty" ? "这一轮没有新的回答" : "failed") });
     } else if (!stopped && !awaitingTaskResult && mayExecute(outcome)) {
@@ -2332,10 +2331,6 @@ export class PersonalAgent {
       this.retireEmptyNotices(projected);
       const finished = this.store.run(local.run_id) ?? local;
       this.finishRun(finished);
-      // finishTurn clears the bubble note. The retry note has to be written after that.
-      if (finished.bubble_id && this.store.meta(`stall_retry:${finished.run_id}`) === "1") {
-        this.store.updateBubble(finished.bubble_id, { note: "上次没有完成，正在重试" });
-      }
       this.store.updateRun(local.run_id, { applied: 1, status: snapshot.status });
     });
   }
@@ -3234,7 +3229,26 @@ export class PersonalAgent {
     this.savePayload(cardId, { notice: "发送结果还没确认，正在重试", review: false });
   }
 
-  /** A journal written before the process stopped becomes a normal message on the next poll. */
+  private insertOutgoing(item: OutgoingMessage): void {
+    const bubble = this.userBubble(item.text, item.clientId, this.nextUserSeq(), item.scheduleRef);
+    const conversation = item.conversationId || this.store.activeConversation();
+    const executor = item.executorId || this.conversationExecutor(conversation);
+    // A delayed host journal may arrive after a change of conversation or Agent.
+    // Never attach that message to the currently open chain.
+    if (conversation !== bubble.conversation_id || (item.executorId && executor !== bubble.target_executor_id)) {
+      const previous = [...this.store.bubbles()].reverse().find((entry) =>
+        entry.conversation_id === conversation && entry.role === "user");
+      bubble.conversation_id = conversation;
+      bubble.target_executor_id = executor;
+      bubble.target_chain_id = previous?.target_executor_id === executor && previous?.target_chain_id
+        ? previous.target_chain_id : "front-" + this.createId();
+    }
+    this.insertUserTurn(bubble);
+    if (executor && !this.store.conversation(conversation)?.executor_id) {
+      this.store.setConversationExecutor(conversation, executor);
+    }
+  }
+
   private importOutgoing(): void {
     const staged = readOutgoing(this.dataDir);
     const missing = staged.filter((item) => !this.store.bubbleByClient(item.clientId));
@@ -3242,7 +3256,7 @@ export class PersonalAgent {
       this.store.transaction(() => {
         for (const item of missing) {
           if (this.store.bubbleByClient(item.clientId)) continue;
-          this.insertUserTurn(this.userBubble(item.text, item.clientId, this.nextUserSeq(), item.scheduleRef));
+          this.insertOutgoing(item);
           this.markFollowUp();
         }
       });
@@ -3826,14 +3840,6 @@ function readableFailure(reason: string): string {
     return "执行器一段时间没有响应，已停止。可以重试。";
   }
   return reason;
-}
-
-function retryableFailure(reason: string): boolean {
-  return reason.includes("没有新进展")
-    || reason.includes("没有完成")
-    || reason.includes("执行进程已退出")
-    || reason.includes("stall detector")
-    || reason.includes("没有响应");
 }
 
 function finishedStopLine(status: string): string {

@@ -22,6 +22,8 @@ export interface OutgoingMessage {
   clientId: string;
   text: string;
   scheduleRef?: string;
+  conversationId?: string;
+  executorId?: string;
 }
 
 /**
@@ -41,6 +43,8 @@ export function rememberOutgoing(
       for (const item of items) writeSync(fd, `${JSON.stringify({
         client_id: item.clientId,
         text: item.text,
+        conversation_id: item.conversationId,
+        executor_id: item.executorId,
         ...(item.scheduleRef ? { schedule_ref: item.scheduleRef } : {}),
       })}\n`);
       fsyncSync(fd);
@@ -70,6 +74,8 @@ export function dropStoredOutgoing(
     const lines = keep.map((item) => `${JSON.stringify({
       client_id: item.clientId,
       text: item.text,
+      conversation_id: item.conversationId,
+      executor_id: item.executorId,
       ...(item.scheduleRef ? { schedule_ref: item.scheduleRef } : {}),
     })}\n`).join("");
     const temp = join(dataDir, `${FILE_NAME}.next`);
@@ -100,7 +106,7 @@ function normalize(entries: OutgoingMessage[]): OutgoingMessage[] {
     const clientId = item.clientId.trim();
     const text = item.text.trim();
     const scheduleRef = item.scheduleRef?.trim();
-    return clientId && text ? [{ clientId, text, ...(scheduleRef ? { scheduleRef } : {}) }] : [];
+    return clientId && text ? [{ clientId, text, conversationId: item.conversationId, executorId: item.executorId, ...(scheduleRef ? { scheduleRef } : {}) }] : [];
   });
 }
 
@@ -116,13 +122,17 @@ function readOutgoingUnlocked(dataDir: string): OutgoingMessage[] {
   for (const line of raw.split("\n")) {
     if (!line.trim()) continue;
     try {
-      const parsed = JSON.parse(line) as { client_id?: unknown; text?: unknown; schedule_ref?: unknown };
+      const parsed = JSON.parse(line) as { client_id?: unknown; text?: unknown; schedule_ref?: unknown; conversation_id?: unknown; executor_id?: unknown };
       const clientId = typeof parsed.client_id === "string" ? parsed.client_id.trim() : "";
       const text = typeof parsed.text === "string" ? parsed.text.trim() : "";
       const scheduleRef = typeof parsed.schedule_ref === "string" ? parsed.schedule_ref.trim() : "";
       if (!clientId || !text || seen.has(clientId)) continue;
       seen.add(clientId);
-      items.push({ clientId, text, ...(scheduleRef ? { scheduleRef } : {}) });
+      items.push({ clientId, text,
+        ...(typeof parsed.conversation_id === "string" && /^c-[\w-]{1,80}$/.test(parsed.conversation_id) ? { conversationId: parsed.conversation_id } : {}),
+        ...(typeof parsed.executor_id === "string" && parsed.executor_id ? { executorId: parsed.executor_id } : {}),
+        ...(scheduleRef ? { scheduleRef } : {}),
+      });
     } catch {
       // A torn line is written again by the next save.
     }
