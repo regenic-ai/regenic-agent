@@ -83,7 +83,7 @@ export class AgentError extends Error {
 export interface AgentSnapshot {
   executor_id: string | null;
   executors: ExecutorChoice[];
-  bubbles: Array<BubbleRecord & { projection?: EntryProjection; allowed_actions?: string[] }>;
+  bubbles: Array<BubbleRecord & { projection?: EntryProjection; allowed_actions?: string[]; accepted_steer?: string }>;
   activities: Array<{
     bubble_id: string;
     state: "pending" | "working" | "waiting" | "unresolved" | "ended" | "failed";
@@ -97,7 +97,7 @@ export interface AgentSnapshot {
   tasks: TaskRecord[];
   /** Saved schedule triggers. A row can exist without a visible reminder. */
   deliveries: DeliveryRecord[];
-  cards: Array<Omit<CardRecord, "payload"> & { payload: unknown }>;
+  cards: Array<Omit<CardRecord, "payload"> & { payload: unknown; answered_at?: string }>;
   memory: MemoryPage & { default_role: string; preview: PromptSection[]; recent: RememberedLine[] };
   /** Conversation the page is showing. Bubbles carry their own `conversation_id`. */
   active_conversation: string;
@@ -276,7 +276,11 @@ export class PersonalAgent {
   private recoverUnresolved(): void {
     for (const run of this.store.runs()) {
       if (run.output_state !== "unresolved" && run.output_state !== "closed" && !RELEASED.has(run.output_state ?? "")) continue;
-      if (run.summary?.trim() || run.activity_state === "working" || this.awaitingFirstUpdate(run)) continue;
+      if (this.awaitingFirstUpdate(run)) {
+        this.clearUnresolved(run.run_id);
+        continue;
+      }
+      if (run.summary?.trim() || run.activity_state === "working") continue;
       this.showUnresolved(run);
     }
   }
@@ -777,24 +781,39 @@ export class PersonalAgent {
     }
   }
 
-  // A bound source can arrive a poll before the first transcript or answer.
-  // Only defer that initial item. Later evidence and terminal states take priority.
+  // A source binding can span multiple items. Its cursor is not a clock.
+  // Keep the grace period bounded by the original turn or the last answer.
   private awaitingFirstUpdate(run: RunRecord): boolean {
-    if (run.output_state !== "unresolved" || run.items_cursor !== 1 || run.activity_state ||
-      run.activity_seen || run.status !== "running" || !run.last_item_at) return false;
-    const age = this.now().getTime() - Date.parse(run.last_item_at);
-    return age >= 0 && age < 15_000 && !!this.store.meta(`prompt_request:${run.run_id}`);
+    if (run.output_state !== "unresolved" || TERMINAL.has(run.status)) return false;
+    const questions = this.store.cards().filter((card) => card.run_id === run.run_id && card.type === "question");
+    if (questions.some((card) => ["open", "submitting", "checking", "continuing", "failed"].includes(card.status))) return true;
+    if (run.activity_state === "failed") return false;
+    const now = this.now().getTime();
+    const recent = (value?: string | null) => {
+      const age = now - Date.parse(value?.split("#")[0] ?? "");
+      return age >= 0 && age < 15_000;
+    };
+    if (questions.some((card) => card.status === "done" && recent(this.store.meta(`answered_at:${card.id}`)))) return true;
+    if (run.activity_state || run.activity_seen || run.status !== "running" || !run.last_item_at ||
+        !this.store.meta(`prompt_request:${run.run_id}`)) return false;
+    return run.items_cursor === 1 ? recent(run.last_item_at)
+      : !!run.bubble_id && recent(this.store.bubble(run.bubble_id)?.created_at);
   }
 
   snapshot(): AgentSnapshot {
     const cards = this.store.cards();
+    // An answer may have been accepted between source polls. Do not offer
+    // mutually exclusive actions while its question is still actionable.
+    const deferred = new Set(this.store.runs().filter((run) => this.awaitingFirstUpdate(run)).map((run) => run.run_id));
+    const hidden = new Set(cards.filter((card) => card.type === "unresolved" && card.status === "open"
+      && card.run_id && deferred.has(card.run_id)).map((card) => card.bubble_id));
     const activities: AgentSnapshot["activities"] = this.store.runs().flatMap((run) => {
       if (run.role !== "front" || !run.bubble_id || TERMINAL.has(run.status)) return [];
       const waiting = cards.some((card) =>
         card.run_id === run.run_id && card.type === "question" && card.status === "open");
       return [{
         bubble_id: run.bubble_id,
-        state: !waiting && this.awaitingFirstUpdate(run) ? "pending" : frontActivity(run, waiting),
+        state: !waiting && deferred.has(run.run_id) && run.activity_state !== "working" ? "pending" : frontActivity(run, waiting),
         ...(run.last_item_at ? { updated_at: run.last_item_at } : {}),
         ...(this.store.meta(`turn_stop:${run.run_id}`) ? { stopping: true } : {}),
       }];
@@ -815,7 +834,7 @@ export class PersonalAgent {
         ...item,
         client_tools: this.toolsReady(item),
       })),
-      bubbles: orderBubbles(this.store.bubbles()).map((bubble) => {
+      bubbles: orderBubbles(this.store.bubbles()).filter((bubble) => !hidden.has(bubble.id)).map((bubble) => {
         const projection = this.messages.entryProjection(bubble);
         const command = this.store.commandByBubble(bubble.id);
         const actions = allowedActions({
@@ -830,6 +849,8 @@ export class PersonalAgent {
           ...bubble,
           ...(bubble.turn_state === "done" && bubble.note === "上次没有完成，正在重试" ? { note: null } : {}),
           allowed_actions: actions,
+          ...(command?.operation === "steer" && command.state === "accepted" && command.run_id
+            ? { accepted_steer: command.run_id } : {}),
           ...(projection ? { projection } : {}),
         };
       }),
@@ -837,8 +858,10 @@ export class PersonalAgent {
       sessions,
       tasks: this.store.tasks(),
       deliveries: this.store.deliveries(),
-      cards: cards.map((card) => ({
+      cards: cards.filter((card) => !hidden.has(card.bubble_id)).map((card) => ({
         ...card,
+        ...(card.type === "question" && card.status === "done"
+          ? { answered_at: this.store.meta(`answered_at:${card.id}`) ?? undefined } : {}),
         payload: JSON.parse(card.payload) as unknown,
       })),
       memory: {

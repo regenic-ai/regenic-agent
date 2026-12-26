@@ -412,7 +412,7 @@ export class MessageProjector {
     const existing = this.store.bubble(id);
     if (this.store.meta(`rendered:${id}`) === "1") return;
     const requested = message.speaker === "assistant" && this.requestOwned(threadId, message.request_id);
-    const answered = message.speaker === "assistant" && !requested ? this.answeredQuestion(threadId, message.occurred_at) : null;
+    const answered = message.speaker === "assistant" && !message.request_id ? this.answeredQuestion(threadId, message.occurred_at) : null;
     const associated = requested || answered !== null;
     this.rememberFact(id, threadId, message.request_id, message.occurred_at, message.speaker);
     const visible = { body: message.text.replace(/\r\n/g, "\n").trim(), detail: null as string | null };
@@ -553,7 +553,9 @@ export class MessageProjector {
     for (const card of this.store.cards()) {
       if (card.run_id !== run.run_id || card.type !== "question" || card.status !== "done") continue;
       const answered = Date.parse(this.store.meta(`answered_at:${card.id}`) ?? run.last_item_at ?? "");
-      if (!Number.isFinite(answered) || answered > at) continue;
+      // Never claim an unrelated later session message just because the
+      // last question on this thread once had an answer.
+      if (!Number.isFinite(answered) || answered > at || at - answered > 5 * 60_000) continue;
       const bubble = this.store.bubble(card.bubble_id);
       if (bubble && (!found || answered >= found.answered)) found = { bubble, answered };
     }
@@ -627,7 +629,7 @@ export class MessageProjector {
         ? this.factAnchor(thread, requestId, occurredAt)
         : requestId && this.requestOwned(thread, requestId)
           ? this.bubbleForRequest(requestId, thread)
-          : speaker === "assistant" ? this.answeredQuestion(thread, occurredAt) : null;
+          : speaker === "assistant" && !requestId ? this.answeredQuestion(thread, occurredAt) : null;
       const owned = anchor !== null;
       const when = occurredAt && Number.isFinite(Date.parse(occurredAt)) ? occurredAt : "";
       const at = anchor ? `${anchor.created_at}/${when}/${eventId}` : bubble.created_at;
@@ -658,6 +660,7 @@ export class MessageProjector {
   }
 
   private factBinding(id: string): {
+    requestless?: boolean;
     threadId?: string;
     speaker?: string;
     occurredAt?: string;
@@ -669,6 +672,7 @@ export class MessageProjector {
     if (!raw) return {};
     try {
       const parsed = JSON.parse(raw) as {
+        requestId?: unknown;
         threadId?: unknown;
         speaker?: unknown;
         occurredAt?: unknown;
@@ -679,6 +683,7 @@ export class MessageProjector {
       const text = (value: unknown) => typeof value === "string" && value ? value : undefined;
       const turnState = parsed.turnState === "open" || parsed.turnState === "ended" ? parsed.turnState : undefined;
       return {
+        requestless: parsed.requestId === "",
         threadId: text(parsed.threadId),
         speaker: text(parsed.speaker),
         occurredAt: text(parsed.occurredAt),
@@ -693,7 +698,7 @@ export class MessageProjector {
 
   entryProjection(bubble: BubbleRecord): EntryProjection | undefined {
     const bound = this.factBinding(bubble.id);
-    return projectEntry({
+    const entry = projectEntry({
       id: bubble.id,
       kind: bubble.kind,
       body: bubble.body,
@@ -706,6 +711,8 @@ export class MessageProjector {
       turnState: bound.turnState,
       turnOk: bound.turnOk,
     });
+    return bound.requestless && entry?.association === "unbound" && entry.speaker === "assistant"
+      ? { ...entry, requestless: true } : entry;
   }
 
   /**

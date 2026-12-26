@@ -30,6 +30,7 @@ export function retainCardChoices(
   },
   html: string,
 ): void {
+  if (chat.getAttribute("data-markup") === html) return;
   const checks = [];
   const texts = [];
   for (const input of chat.querySelectorAll("input")) {
@@ -61,7 +62,6 @@ export function retainCardChoices(
     && customCard.getAttribute("data-card") && customQuestion.getAttribute("data-question")
     ? { card: customCard.getAttribute("data-card") ?? "", question: customQuestion.getAttribute("data-question") ?? "" }
     : null;
-  if (chat.getAttribute("data-markup") === html) return;
   chat.setAttribute("data-markup", html);
   chat.innerHTML = html;
   const quoted = (value: string) => value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
@@ -195,7 +195,6 @@ ${AGENT_PAGE_CSS}  </style>
     const stepKind = ${stepKind.toString()};
     const renderSourceSession = ${renderSourceSession.toString()};
     const renderRich = ${renderRich.toString()};
-    const seenProgress = new Set();
     const chat = document.querySelector("#chat");
     const memory = document.querySelector("#memory");
     const executor = document.querySelector("#executor");
@@ -219,12 +218,47 @@ ${AGENT_PAGE_CSS}  </style>
     let view = { kind: "chat", id: null, fresh: false, thread: "" };
     let lastState = null;
     let paintedView = "";
+    // Remember reading positions in this window only. Keep no chat content.
+    const reading = new Map();
+    let unread = false;
+    function lastReply() {
+      const replies = chat.querySelectorAll("[data-reply]");
+      return replies[replies.length - 1]?.dataset.reply;
+    }
+    function readingAnchor() {
+      const edge = conversation.getBoundingClientRect().top;
+      for (const node of chat.querySelectorAll("[data-message],details[data-progress]")) {
+        const box = node.getBoundingClientRect();
+        if (box.height && box.bottom > edge) return { id: node.dataset.message || node.dataset.progress, offset: box.top - edge };
+      }
+    }
+    function atLatest() {
+      return conversation.scrollHeight - conversation.scrollTop - conversation.clientHeight < 24;
+    }
+    function leaveView() {
+      if (!paintedView) return;
+      const key = paintedView;
+      const atEnd = atLatest();
+      const open = new Set([...chat.querySelectorAll("details[open][data-progress]")].map((node) => node.dataset.progress));
+      reading.delete(key);
+      reading.set(key, { open, anchor: !atEnd && readingAnchor(), unread, reply: lastReply(), top: atEnd ? null : conversation.scrollTop, logs: logPositions() });
+      if (reading.size > 40) reading.delete(reading.keys().next().value);
+      paintedView = "";
+    }
+    function logPositions() {
+      return new Map([...chat.querySelectorAll(".step-log")].map((node) =>
+        [node.closest("details").dataset.progress, node.scrollTop]));
+    }
     let appliedRevision = 0;
     /** Resolves once the server has switched to the conversation being opened. */
     let activating = null;
     let switchSeq = 0;
     const rich = (text) => renderRich(text, escapeText, escapeAttr);
+    const sendButton = document.querySelector("#send");
+    let ready = false;
+    function syncSend() { sendButton.disabled = !ready || !draft.value.trim(); }
     function fitDraft() {
+      syncSend();
       draft.style.height = "auto";
       const next = Math.min(draft.scrollHeight, 200);
       draft.style.height = next + "px";
@@ -232,7 +266,12 @@ ${AGENT_PAGE_CSS}  </style>
     }
     draft.focus();
     fitDraft();
-    draft.addEventListener("input", fitDraft);
+    draft.addEventListener("input", () => {
+      const follow = atLatest();
+      fitDraft();
+      if (follow) conversation.scrollTop = conversation.scrollHeight;
+      syncJump();
+    });
     document.querySelector("#composer").addEventListener("click", (event) => {
       const target = event.target;
       if (target === event.currentTarget || target.classList.contains("composer-bottom") || target.classList.contains("composer-tools")) draft.focus();
@@ -357,6 +396,7 @@ ${AGENT_PAGE_CSS}  </style>
       syncMemoryCounts();
     }
     function setMemoryOpen(open) {
+      if (open) leaveView();
       memory.hidden = !open;
       chat.hidden = open;
       memoryToggle.setAttribute("aria-expanded", String(open));
@@ -488,6 +528,8 @@ ${AGENT_PAGE_CSS}  </style>
       activating = null;
       report("");
       if (!memory.hidden) setMemoryOpen(false);
+      // Measure before the incoming draft changes the height of the composer.
+      if (view.kind !== "chat" || view.id !== id) leaveView();
       view = { kind: "chat", id, fresh, thread: "" };
       clearScheduleScope();
       const saved = drafts.get(id);
@@ -582,11 +624,9 @@ ${AGENT_PAGE_CSS}  </style>
         bridge.openRecord({ target: "thread", record_id: view.thread, thread_id: view.thread });
       }
     };
-    const sendButton = document.querySelector("#send");
     const sendWait = document.querySelector("#send-wait");
     let known = [];
     let outgoing = [];
-    let ready = false;
     let scheduleDraftRef = "";
     const scheduleScope = document.querySelector("#schedule-scope");
     const clearScheduleScope = () => {
@@ -802,27 +842,54 @@ ${AGENT_PAGE_CSS}  </style>
       if (button.dataset.act === "wait-queued") {
         return;
       }
-      if (button.dataset.act === "copy-source") {
+      if (button.dataset.act === "copy-source" || button.dataset.act === "copy-message" || button.dataset.act === "copy-code" || button.dataset.act === "copy-table") {
         const reply = button.closest(".source-reply");
-        const body = reply ? reply.querySelector(".source-text").innerText : "";
-        const text = body && reply.dataset.heading ? reply.dataset.heading + "\\n" + body : body;
+        const message = button.dataset.bubble ? known.find((entry) => entry.id === button.dataset.bubble) : null;
+        const code = button.closest(".md-code-wrap")?.querySelector("code");
+        const table = button.closest(".md-table-wrap")?.querySelector("table");
+        const body = button.dataset.act === "copy-source"
+          ? (reply ? reply.querySelector(".source-text").innerText : "")
+          : button.dataset.act === "copy-message"
+            ? String(message?.body || "")
+            : button.dataset.act === "copy-code"
+              ? String(code?.innerText || "")
+              : table ? [...table.rows].map((row) => [...row.cells].map((cell) => cell.innerText).join("\\t")).join("\\n") : "";
+        const text = body && reply?.dataset.heading && button.dataset.act === "copy-source" ? reply.dataset.heading + "\\n" + body : body;
         if (!text) return;
         let copied = false;
         try {
-          await navigator.clipboard.writeText(text);
+          await Promise.race([
+            navigator.clipboard.writeText(text),
+            new Promise((_, reject) => setTimeout(() => reject(new Error("copy timeout")), 400)),
+          ]);
           copied = true;
         } catch {
           const field = document.createElement("textarea");
           field.value = text;
+          field.setAttribute("readonly", "");
           field.style.position = "fixed";
+          field.style.left = "0";
+          field.style.top = "0";
           field.style.opacity = "0";
           document.body.appendChild(field);
+          field.focus();
           field.select();
+          field.setSelectionRange(0, text.length);
           copied = document.execCommand("copy");
           field.remove();
         }
+        const idle = button.dataset.act === "copy-source" || button.dataset.act === "copy-code" || button.dataset.act === "copy-table" ? "复制" : "复制";
         button.textContent = copied ? "已复制" : "复制失败";
-        setTimeout(() => { button.textContent = "复制"; }, 1500);
+        setTimeout(() => { button.textContent = idle; }, 1500);
+        return;
+      }
+      if (button.dataset.act === "edit-message") {
+        const original = known.find((entry) => entry.id === button.dataset.bubble);
+        if (!original || original.role !== "user" || !inConversation(lastState, original)) return;
+        if (draft.value.trim()) return report("请先保存或发送当前草稿。");
+        draft.value = original.body;
+        fitDraft();
+        draft.focus();
         return;
       }
       if (button.dataset.act === "retarget" || button.dataset.act === "cancel-queued" || button.dataset.act === "retry-queued" || button.dataset.act === "check-queued") {
@@ -936,9 +1003,31 @@ ${AGENT_PAGE_CSS}  </style>
       }
       await submitAction(button, path, JSON.stringify({ answers }));
     };
+    function syncQuestion(card) {
+      const submit = card.querySelector('[data-act="answer"]');
+      if (!submit || pendingCards.has(card.dataset.card)) return;
+      const questions = [...card.querySelectorAll("[data-question]")];
+      const missing = questions.filter((item) => item.dataset.skip !== "1" &&
+        !item.querySelector("input:checked") && !item.querySelector("input[data-custom]")?.value.trim());
+      submit.disabled = missing.length > 0 || !!card.querySelector("[data-unnamed]");
+      const hint = card.querySelector(".answer-hint");
+      const hintText = !missing.length ? "" : questions.length > 1 ? "还有 " + missing.length + " 项待回答"
+        : !missing[0].querySelector("[data-custom]") ? "请选择答案"
+        : missing[0].querySelector("input[type=radio], input[type=checkbox]") ? "请选择或填写答案" : "请填写答案";
+      if (hint && hint.textContent !== hintText) hint.textContent = hintText;
+    }
+    chat.addEventListener("input", (event) => {
+      const card = event.target.closest("[data-card]");
+      if (card) syncQuestion(card);
+    });
     function syncPending() {
       for (const card of chat.querySelectorAll("[data-card]")) {
-        if (!pendingCards.has(card.dataset.card)) continue;
+        if (!pendingCards.has(card.dataset.card)) {
+          syncQuestion(card);
+          continue;
+        }
+        const submit = card.querySelector('[data-act="answer"]');
+        if (submit) submit.textContent = "提交中…";
         card.setAttribute("aria-busy", "true");
         for (const control of card.querySelectorAll("button:not([data-act=thread]), input")) control.disabled = true;
       }
@@ -951,7 +1040,7 @@ ${AGENT_PAGE_CSS}  </style>
       button.disabled = true;
       syncPending();
       const id = view.id;
-      report("正在提交…");
+      report(button.dataset.act === "answer" ? "" : "正在提交…");
       try {
         await post(path, body);
         if (id === view.id) report("");
@@ -985,7 +1074,8 @@ ${AGENT_PAGE_CSS}  </style>
       if (!state) return;
       const key = viewKey();
       const switched = key !== paintedView;
-      const nearBottom = conversation.scrollHeight - conversation.scrollTop - conversation.clientHeight < 100;
+      const nearBottom = atLatest();
+      if (switched) leaveView();
       const interactive = state.executors.filter((item) => item.interactive);
       missingExecutor.hidden = !memory.hidden || interactive.length > 0 || view.kind !== "chat";
       const current = interactive.find((item) => item.id === state.executor_id);
@@ -1003,21 +1093,25 @@ ${AGENT_PAGE_CSS}  </style>
       executor.disabled = Boolean(switchingAgent || awaitingState || activating || mismatch);
       known = state.bubbles;
       ready = !executor.disabled;
-      sendButton.disabled = !ready;
+      syncSend();
       sendWait.hidden = ready;
       if (!ready) sendWait.textContent = switchingAgent ? "正在切换 Agent…" : activating ? "正在打开会话…" : "请重新选择对话";
       const sources = sourceGroups(state.bubbles);
       if (view.kind === "source" && !sources.some((group) => group.threadId === view.thread)) {
         view = { kind: "chat", id: view.id, fresh: view.fresh, thread: "" };
       }
-      renderSidebar(state, sources);
+      const continuations = pendingReplies(state);
+      renderSidebar(state, sources, continuations);
       composerWrap.hidden = !memory.hidden || view.kind !== "chat";
       chat.hidden = !memory.hidden;
       viewOpen.hidden = !memory.hidden || view.kind !== "source" || !view.thread;
       if (!memory.hidden) {
         viewTitle.textContent = "记忆";
         viewTitle.classList.remove("is-editable");
-      } else if (!viewTitle.isContentEditable) {
+        if (!memoryDirty) fillMemory(state);
+        return;
+      }
+      if (!viewTitle.isContentEditable) {
         const listed = (state.conversations || []).find((item) => item.id === view.id);
         const group = sources.find((item) => item.threadId === view.thread);
         viewTitle.textContent = view.kind === "source" ? (group ? group.title : "执行记录") : (listed ? listed.title : "新对话");
@@ -1025,15 +1119,33 @@ ${AGENT_PAGE_CSS}  </style>
       }
       const html = view.kind === "source"
         ? renderSourceView(sources.find((item) => item.threadId === view.thread))
-        : renderChat(state);
+        : renderChat(state, continuations.get(view.id));
+      const changed = chat.getAttribute("data-markup") !== html;
+      const saved = switched ? reading.get(key) : null;
+      const offsets = switched ? saved?.logs : changed ? logPositions() : null;
+      const anchor = switched ? saved?.anchor : changed && !nearBottom && readingAnchor();
+      const previous = switched ? saved?.reply : lastReply();
       retainCardChoices(chat, html);
+      if (saved) {
+        for (const node of chat.querySelectorAll("details[data-progress]")) node.open = saved.open.has(node.dataset.progress);
+      }
+      if (offsets?.size) {
+        for (const node of chat.querySelectorAll(".step-log")) node.scrollTop = offsets.get(node.closest("details").dataset.progress) || 0;
+      }
       syncPending();
       outgoing = outgoing.filter((item) => !state.bubbles.some((bubble) => bubble.client_id === item.clientId));
       renderOutgoing();
+      updateTimers();
       paintedView = key;
-      if (switched) landOnLatest();
-      else if (nearBottom) conversation.scrollTop = conversation.scrollHeight;
-      if (!memory.hidden && !memoryDirty) fillMemory(state);
+      if (switched) unread = Boolean(saved?.unread);
+      const latest = lastReply();
+      if ((switched ? saved?.top != null : !nearBottom) && latest && latest !== previous) unread = true;
+      const target = anchor && [...chat.querySelectorAll("[data-message],details[data-progress]")]
+        .find(node => (node.dataset.message || node.dataset.progress) === anchor.id);
+      if (target) conversation.scrollTop += target.getBoundingClientRect().top - conversation.getBoundingClientRect().top - anchor.offset;
+      else if (saved?.top != null) conversation.scrollTop = saved.top;
+      else if (switched) landOnLatest();
+      else if (nearBottom && changed) conversation.scrollTop = conversation.scrollHeight;
       syncJump();
     }
     function inConversation(state, bubble) {
@@ -1042,19 +1154,57 @@ ${AGENT_PAGE_CSS}  </style>
     function isLoose(bubble) {
       return Boolean(bubble.projection && bubble.projection.association === "unbound");
     }
-    function renderSidebar(state, sources) {
+    // A question can finish the original run. The executor then starts a
+    // separate turn on the same thread, before its answer reaches this view.
+    function pendingReplies(state) {
+      const last = new Map();
+      const turns = new Map();
+      const pending = new Map();
+      for (const bubble of state.bubbles) {
+        if (isLoose(bubble)) continue;
+        const id = bubble.conversation_id || state.active_conversation || "";
+        if (bubble.kind !== "activity") last.set(id, bubble);
+        const fact = bubble.projection;
+        if (fact?.entry_kind !== "status" || !fact.turn_state) continue;
+        const prior = turns.get(fact.source_thread_id);
+        if (!prior || prior.occurred_at < fact.occurred_at) turns.set(fact.source_thread_id, fact);
+      }
+      for (const card of state.cards) {
+        if (!card.answered_at || !card.run_id) continue;
+        const start = Date.parse(card.answered_at);
+        const age = Date.now() - start;
+        if (!(age >= 0 && age < 300000)) continue;
+        const session = (state.sessions || []).find((item) => item.run_id === card.run_id);
+        if (!session || (state.activities || []).some((item) => item.bubble_id === session.bubble_id)) continue;
+        const turn = turns.get(session.thread_id);
+        const active = turn?.turn_state === "open" && Date.parse(turn.occurred_at) >= start;
+        for (const [id, item] of last) {
+          if (item.id !== card.bubble_id) continue;
+          pending.set(id, { start, active, waiting: active || age < 20000 });
+        }
+      }
+      return pending;
+    }
+    function renderSidebar(state, sources, continuations) {
       const items = (state.conversations || []).slice();
       if (view.kind === "chat" && view.id && !items.some((item) => item.id === view.id)) {
         items.unshift({ id: view.id, title: "新对话", fresh: true });
       }
+      const pendingIds = new Set(state.cards.filter((card) =>
+        ["question", "send", "unresolved"].includes(card.type) && ["open", "failed"].includes(card.status)
+      ).map((card) => card.bubble_id));
+      const pendingChats = new Set(state.bubbles.filter((bubble) => pendingIds.has(bubble.id))
+        .map((bubble) => bubble.conversation_id || state.active_conversation));
       const threads = items.map((item) => {
         const current = view.kind === "chat" && item.id === view.id;
         return '<div class="side-item' + (current ? " is-current" : "") + '">'
           + '<button data-nav="chat" data-id="' + escapeAttr(item.id) + '" type="button"' + (current ? ' aria-current="page"' : "") + ">"
-          + '<span class="item-title">' + escapeText(item.title) + "</span>"
-          + (item.running ? '<span class="live-dot" aria-label="进行中"></span>' : "")
+          + '<span class="item-title" title="' + escapeAttr(item.title) + '">' + escapeText(item.title) + "</span>"
+          + (pendingChats.has(item.id) ? '<span class="item-pending">待处理</span>'
+            : item.running || continuations.get(item.id)?.waiting ? '<span class="live-dot" aria-label="进行中"></span>'
+            : item.updated_at && Number.isFinite(Date.parse(item.updated_at)) ? '<span class="item-time">' + shortDate(item.updated_at) + '</span>' : "")
           + "</button>"
-          + (item.fresh ? "" : '<button class="item-action" data-nav="archive" data-id="' + escapeAttr(item.id) + '" type="button" aria-label="归档" title="归档"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>')
+          + (item.fresh ? "" : '<button class="item-action" data-nav="archive" data-id="' + escapeAttr(item.id) + '" type="button" aria-label="归档" title="归档"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12v3H2zM3 6v7h10V6M6 9h4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>')
           + "</div>";
       }).join("");
       if (threadList.getAttribute("data-markup") !== threads) {
@@ -1119,7 +1269,7 @@ ${AGENT_PAGE_CSS}  </style>
       if (!group) return '<div class="empty-note">没有执行记录</div>';
       return renderSourceSession(group.bubbles, group.threadId, escapeText, escapeAttr, rich);
     }
-    function renderChat(state) {
+    function renderChat(state, continuation) {
       const bubbles = state.bubbles.filter((bubble) => inConversation(state, bubble) && !isLoose(bubble));
       const starter = state.cards.find((card) => card.type === "starter");
       const visible = bubbles.filter((bubble) => !(starter && bubble.id === starter.bubble_id));
@@ -1137,12 +1287,57 @@ ${AGENT_PAGE_CSS}  </style>
             : "")
           + "</div>";
       }
+      const followup = !continuation ? "" : continuation.waiting
+        ? '<div class="activity pending" role="status"><span class="activity-dot"></span>'
+          + (continuation.active ? "正在继续处理" : "已提交回答，等待后续消息")
+          + '<span class="elapsed" data-start="' + continuation.start + '" aria-hidden="true"></span></div>'
+        : '<div class="activity" role="status">回答已提交，尚未收到后续消息</div>';
       return tasks.map((task) => {
         const stop = task.status === "running"
           ? ' <button class="quiet" data-act="stop" data-task="' + escapeAttr(task.id) + '" type="button">停止</button>'
           : "";
         return '<div class="task">' + escapeText(task.title) + " · " + escapeText(task.status_line || task.status) + stop + "</div>";
-      }).join("") + renderConversation(visible, state.cards, state.activities || [], state.sessions || []);
+      }).join("") + renderConversation(visible, state.cards, state.activities || [], state.sessions || []) + followup;
+    }
+    // Several accepted additions can be processed together or in successive
+    // executor turns. Never promote these source-only lines to delivered answers.
+    function earlierRecord(root, run, bubbles, additions) {
+      if (!run.thread_id || run.status !== "completed" || !root.created_at) return "";
+      const prefix = root.created_at + "/";
+      const group = bubbles.filter(item => item.created_at?.startsWith(prefix));
+      const statuses = group.map(item => item.projection).filter(p => p?.source_thread_id === run.thread_id
+        && p.association === "bound" && p.entry_kind === "status" && p.turn_state)
+        .sort((a, b) => Date.parse(a.occurred_at) - Date.parse(b.occurred_at));
+      const turns = statuses.length / 2;
+      if (!Number.isInteger(turns) || turns < 2 || turns > additions + 1) return "";
+      const answers = group.filter(item => item.role === "agent" && item.kind === "text").map(item => item.body.trim());
+      if (!answers.length) return "";
+      const records = lastState.bubbles.filter(item => inConversation(lastState, item) && isLoose(item)
+        && item.projection.source_thread_id === run.thread_id && item.projection.speaker === "assistant")
+        .map(item => item.projection);
+      const earlier = [];
+      let previousEnd = -Infinity;
+      for (let i = 0; i < statuses.length; i += 2) {
+        const start = statuses[i], end = statuses[i + 1];
+        const from = Date.parse(start.occurred_at), to = Date.parse(end.occurred_at);
+        if (start.turn_state !== "open" || end.turn_state !== "ended" || !end.turn_ok
+          || !(from > previousEnd && to >= from)) return "";
+        previousEnd = to;
+        const lines = records.filter(record => {
+          const at = Date.parse(record.occurred_at);
+          return from <= at && at <= to;
+        });
+        if (lines.length !== 1 || !lines[0].requestless || !lines[0].reply) return "";
+        const text = lines[0].reply.trim();
+        if (i + 2 === statuses.length) {
+          if (text !== answers.at(-1)) return "";
+        } else if (text && !answers.includes(text)) earlier.push(text);
+      }
+      if (!earlier.length) return "";
+      const count = earlier.length > 1 ? "（" + earlier.length + " 条）" : "";
+      return '<details class="earlier bubble agent" data-progress="earlier-' + escapeAttr(root.id)
+        + '"><summary>较早回复' + count + '</summary>'
+        + earlier.map(text => '<div class="earlier-reply">' + rich(text) + '</div>').join("") + '</details>';
     }
     function renderConversation(bubbles, cards, activities, sessions) {
       const byBubble = new Map();
@@ -1150,31 +1345,65 @@ ${AGENT_PAGE_CSS}  </style>
         if (!byBubble.has(session.bubble_id)) byBubble.set(session.bubble_id, []);
         byBubble.get(session.bubble_id).push(session);
       }
+      const additions = new Map();
+      const roots = new Map(sessions.filter(s => s.run_id).map(s => [s.run_id, s]));
+      const users = new Set(bubbles.filter(b => b.role === "user").map(b => b.id));
+      bubbles = bubbles.filter(item => {
+        const run = roots.get(item.accepted_steer);
+        if (!run || !users.has(run.bubble_id) || item.role !== "user" || item.turn_state !== "done" || byBubble.has(item.id)) return true;
+        if (!additions.has(run.bubble_id)) additions.set(run.bubble_id, []);
+        additions.get(run.bubble_id).push(item);
+        return false;
+      });
       let html = "";
+      let currentUser = "";
       for (let index = 0; index < bubbles.length; ) {
         const bubble = bubbles[index];
+        if (bubble.role === "user") currentUser = bubble.id;
         if (isBoundProgress(bubble) || isShownAnswer(bubble)) {
+          // The first fact can change when an older page arrives. The message
+          // preceding the trail is stable across backfill and status updates.
+          const trailAnchor = bubbles[index - 1]?.id || bubble.id;
           const facts = [];
           const answers = [];
-          while (index < bubbles.length && (isBoundProgress(bubbles[index]) || isShownAnswer(bubbles[index]))) {
-            if (isShownAnswer(bubbles[index])) answers.push(bubbles[index]);
-            else facts.push(bubbles[index]);
+          while (index < bubbles.length && (isBoundProgress(bubbles[index]) || isShownAnswer(bubbles[index]) || isTurnAnswer(bubbles[index], cards))) {
+            if (isBoundProgress(bubbles[index])) facts.push(bubbles[index]);
+            else answers.push(bubbles[index]);
             index += 1;
           }
-          if (facts.length) html += renderSourceTrail(facts, false, "");
+          // Older executors emitted a bare marker after the tool events.
+          // Preserve it in the log without treating it as an extra operation.
+          const marker = bubbles[index];
+          if (facts.length && marker && marker.role !== "user" && !marker.projection
+            && !cards.some((card) => card.bubble_id === marker.id) && /^tool[/_]?(call|result)$/i.test(marker.body?.trim())) {
+            facts.push(marker);
+            index += 1;
+          }
+          if (facts.length) html += renderSourceTrail(facts, false, "", currentUser, trailAnchor);
           for (const answer of answers) html += renderBubble(answer, cards, activities);
           continue;
         }
-        html += renderBubble(bubble, cards, activities);
+        const extra = additions.get(bubble.id) || [];
+        const appended = extra.map(item => renderBubble({ ...item, note: item.note || "已追加" }, cards, activities)).join("");
+        html += renderBubble(bubble, cards, activities, appended, isBoundProgress(bubbles[index + 1] || {}));
+        if (bubble.role === "user" && bubble.turn_state === "done") {
+          const spent = turnDuration(bubble, extra, bubbles);
+          if (spent) html += '<div class="turn-time">用时 ' + spent + "</div>";
+        }
+        if (extra.length && byBubble.get(bubble.id)?.length === 1) {
+          html += earlierRecord(bubble, roots.get(extra[0].accepted_steer), bubbles, extra.length);
+        }
         if (bubble.role === "user") {
           const runs = byBubble.get(bubble.id) || [];
           for (const run of runs) {
+            if (bubble.turn_state === "running" && !["cancelled", "failed"].includes(run.status)) continue;
             const agent = lastState.executors.find((entry) => entry.id === run.executor_id);
-            const status = { completed: "已结束", cancelled: "已停止", failed: "未完成" }[run.status];
+            const status = { cancelled: "已停止", failed: "未完成" }[run.status];
             const link = run.thread_id && !(bubbles[index + 1] && isBoundProgress(bubbles[index + 1]))
               ? '<button type="button" class="quiet" data-act="thread" data-thread="' + escapeAttr(run.thread_id) + '">查看执行会话</button>' : "";
             const retry = run.status === "failed"
               ? '<button type="button" class="quiet" data-act="restore-draft" data-bubble="' + escapeAttr(bubble.id) + '">填回草稿</button>' : "";
+            if ((!status || run.status === "cancelled") && runs.length === 1 && bubbles[index + 1] && isBoundProgress(bubbles[index + 1])) continue;
             html += '<div class="activity run-origin">' + escapeText([agent?.label || run.executor_id, status].filter(Boolean).join(" · ")) + link + retry + "</div>";
           }
           if (!runs.length && bubble.turn_state === "pending" && !bubble.start_request && !bubble.note) {
@@ -1194,12 +1423,38 @@ ${AGENT_PAGE_CSS}  </style>
         && bubble.projection.entry_kind === "message"
         && bubble.projection.delivery === "shown";
     }
-    function turnLive(group) {
+    function isTurnAnswer(bubble, cards) {
+      return bubble.role === "agent" && bubble.kind === "text" && !cards.some((card) => card.bubble_id === bubble.id);
+    }
+    function turnDuration(root, extras, bubbles) {
+      const start = Date.parse(String(root.created_at || "").split("#")[0]);
+      if (!Number.isFinite(start)) return "";
+      const attached = new Set(extras.map((item) => item.id));
+      let end = start;
+      let seen = false;
+      for (const item of bubbles) {
+        if (item.id === root.id) { seen = true; continue; }
+        if (!seen) continue;
+        if (item.role === "user" && !attached.has(item.id)) break;
+        const stamps = [item.projection && item.projection.occurred_at, ...(String(item.created_at || "").match(/\\d{4}-\\d{2}-\\d{2}T[\\d:.]+Z/g) || [])];
+        for (const stamp of stamps) {
+          const time = Date.parse(stamp);
+          if (Number.isFinite(time) && time > end) end = time;
+        }
+      }
+      if (end <= start) return "";
+      const seconds = Math.max(1, Math.round((end - start) / 1000));
+      if (seconds < 60) return seconds + "秒";
+      const minutes = Math.floor(seconds / 60);
+      const rest = seconds % 60;
+      return rest ? minutes + "分钟 " + rest + "秒" : minutes + "分钟";
+    }
+    function turnLive(group, currentUser) {
       const thread = group[0] && group[0].projection ? group[0].projection.source_thread_id : "";
-      const session = (lastState.sessions || []).find((item) => item.run_id && item.thread_id === thread);
+      const session = (lastState.sessions || []).find((item) => item.run_id && item.thread_id === thread && item.bubble_id === currentUser);
       if (!session) return false;
       const activity = (lastState.activities || []).find((item) => item.bubble_id === session.bubble_id);
-      return Boolean(activity && activity.state !== "ended" && activity.state !== "failed");
+      return activity?.state === "working" || activity?.state === "pending";
     }
     function nativeOf(item) {
       const text = item.body && item.body.indexOf("来源会话 · ") === 0 ? item.body.slice("来源会话 · ".length) : (item.body || "");
@@ -1215,17 +1470,47 @@ ${AGENT_PAGE_CSS}  </style>
       if (stepKind(nativeOf(item)) !== "thought" || text.length <= 72) return text;
       return text.slice(0, 72) + "…";
     }
-    function progressSummary(group) {
-      const count = group.filter((item) => item.kind === "activity" && !quietStep(item) && stepKind(nativeOf(item)) === "step").length;
-      const state = turnLive(group) ? "正在处理" : "已处理";
-      return count ? state + " · " + count + " 步" : state;
+    const actionLabels = new Map([
+      ["search_conversations", "搜索会话"], ["read_conversation_window", "阅读会话"],
+      ["read_task_conversation", "查看任务上下文"], ["list_schedules", "查看定时任务"],
+      ["create_schedule", "创建定时任务"], ["ask_user", "询问用户"],
+      ["send_message", "请求发送消息"], ["bash", "运行命令"],
+      ["glob", "查找文件"], ["grep", "搜索内容"], ["read", "读取文件"], ["mcp", "调用外部工具"],
+      ["list_mcp_resources", "查看可用资源"], ["cordis_inspect", "检查资源"],
+    ]);
+    function actionLabel(item) {
+      const native = nativeOf(item);
+      if (stepKind(native) !== "step" || /^tool[/_]?result$/i.test(native)) return "";
+      const name = stepLabel(item).split(" · ")[1]?.split("__").pop() || "";
+      if (/^tool[/_]?call$/i.test(native)) return actionLabels.get(name.toLowerCase()) || (name ? "调用 " + name.slice(0, 48) : "调用工具");
+      return native === "plan" ? "更新计划" : "其他操作";
     }
-    function progressOpen(key, group) {
-      if (seenProgress.has(key)) return "";
-      seenProgress.add(key);
-      return turnLive(group) ? " open" : "";
+    function progressView(group, key, quoted, records, currentUser) {
+      const counts = new Map();
+      let latest = "";
+      for (const item of group) {
+        if (item.kind !== "activity" || quietStep(item)) continue;
+        const action = actionLabel(item);
+        if (!action) continue;
+        latest = action;
+        counts.set(action, (counts.get(action) || 0) + 1);
+      }
+      const live = !quoted && turnLive(group, currentUser);
+      const top = [...counts].sort((a, b) => b[1] - a[1]);
+      const total = top.reduce((sum, entry) => sum + entry[1], 0);
+      const preview = live ? (latest ? latest + " · " + total + " 次操作" : "") : top.length > 2
+        ? total + " 次操作 · " + top.slice(0, 2).map(([label]) => label).join("、") + "等"
+        : top.map(([label, n]) => label + (n > 1 ? " " + n + " 次" : "")).join("、");
+      const title = quoted ? "进度" : live ? (latest ? "最近操作" : "正在处理") : "执行记录";
+      const rows = top.map(([label, n]) => '<div class="step-row"><span>' + escapeText(label) + '</span><span>' + n + ' 次</span></div>').join("");
+      const log = '<div class="step-log">' + records + '</div>';
+      return '<details class="activity-progress" data-progress="' + escapeAttr(key) + '"><summary>'
+        + '<span>' + title + '</span>' + (preview ? '<span class="step-preview">' + escapeText(preview) + '</span>' : "")
+        + '</summary><div class="step-body"><div class="step-grid">' + rows + '</div>'
+        + (rows ? '<details data-progress="log:' + escapeAttr(key) + '"><summary>详细记录</summary>' + log + '</details>' : log)
+        + '</div></details>';
     }
-    function renderSourceTrail(group, quoted, threadId) {
+    function renderSourceTrail(group, quoted, threadId, currentUser, trailAnchor) {
       const message = group.find((item) => item.kind === "source");
       const boundRecord = message && message.projection && message.projection.display === "record";
       const boundNotes = boundRecord
@@ -1249,21 +1534,24 @@ ${AGENT_PAGE_CSS}  </style>
             if (quoted && item.projection?.entry_kind !== "status") hidden += 1;
             continue;
           }
-          const label = stepLabel(item);
-          const detail = item.note || (label !== text ? text : "");
+          const native = nativeOf(item);
+          const label = /^tool[/_]?result$/i.test(native) ? "工具返回"
+            : /^tool[/_]?call$/i.test(native) ? actionLabel(item)
+            : stepKind(native) === "thought" ? "思考记录" : stepLabel(item);
+          const detail = [label !== text ? text : "", item.note].filter(Boolean).join("\\n");
           facts.push(detail
             ? '<div class="activity-fact"><details data-progress="' + escapeAttr(item.id) + '"><summary>' + escapeText(label) + '</summary><pre>' + escapeText(detail) + '</pre></details></div>'
             : '<div class="activity-fact">' + escapeText(label) + '</div>');
+        } else if (item.body && /^tool[/_]?(call|result)$/i.test(item.body.trim())) {
+          facts.push('<div class="activity-fact">' + escapeText([item.body, item.note].filter(Boolean).join(" · ")) + '</div>');
         } else if (item.body) {
           answers.push('<div class="source-body">' + rich(item.body) + '</div>');
         }
       }
       if (hidden) facts.push('<div class="activity-fact is-hidden-count">另有 ' + hidden + ' 条底层记录</div>');
       const factLines = facts.join("");
-      const progressKey = "activity:" + group[0].id;
-      const progress = factLines
-        ? '<details class="activity-progress" data-progress="' + escapeAttr(progressKey) + '"' + (quoted ? "" : progressOpen(progressKey, group)) + '><summary>' + escapeText(quoted ? "进度" : progressSummary(group)) + '</summary>' + factLines + '</details>'
-        : "";
+      const progressKey = "activity:" + trailAnchor;
+      const progress = factLines ? progressView(group, progressKey, quoted, factLines, currentUser) : "";
       const record = boundRecord
         ? boundNotes.map((item) => '<details class="raw-record" data-progress="' + escapeAttr(item.id) + '"><summary>原始记录</summary><pre>' + escapeText(item.note) + "</pre></details>").join("")
         : (rawNote
@@ -1276,7 +1564,7 @@ ${AGENT_PAGE_CSS}  </style>
       const section = quoted ? " source-section" : "";
       return '<div class="source-trail' + section + (message ? "" : " is-plain") + '" data-association="' + (quoted ? "unbound" : "bound") + '">' + head + answers.join("") + record + progress + open + '</div>';
     }
-    function renderBubble(bubble, cards, activities) {
+    function renderBubble(bubble, cards, activities, appended = "", hasProgress = false) {
       const card = cards.find((item) => item.bubble_id === bubble.id);
       const body = bubble.body;
       if (bubble.kind === "handover") {
@@ -1290,8 +1578,12 @@ ${AGENT_PAGE_CSS}  </style>
         ? '<details class="raw-record" data-progress="' + escapeAttr(bubble.id) + '"><summary>原始记录</summary><pre>' + escapeText(status) + "</pre></details>"
         : (status ? '<span class="note">' + escapeText(status) + "</span>" : "");
       const client = bubble.client_id ? ' data-client="' + escapeAttr(bubble.client_id) + '"' : "";
-      const text = bubble.role === "user" ? escapeText(body) : rich(withoutIds(body));
+      const text = bubble.role === "user" ? escapeText(body)
+        : bubble.kind === "card" && withoutIds(body) === "cancelled。不会重新执行。" ? "已停止，不会重新执行。" : rich(withoutIds(body));
       if (!card) {
+        if (bubble.role !== "user" && !shownAnswer && /^tool[/_]?(call|result)$/i.test(String(body || "").trim())) {
+          return '<details class="raw-record" data-progress="marker:' + escapeAttr(bubble.id) + '"><summary>工具记录</summary><pre>' + escapeText(body) + '</pre></details>' + note;
+        }
         const activity = activities.find((item) => item.bubble_id === bubble.id);
         const state = activity && activity.state === "waiting"
           ? "waiting"
@@ -1318,17 +1610,23 @@ ${AGENT_PAGE_CSS}  </style>
                   ? "未完成"
                   : state === "working"
                     ? "处理中"
-                    : "等待响应";
+                    : hasProgress ? "处理中" : "等待响应";
         const meta = showActivity && !starting ? activityMeta(bubble, activity, state) : "";
-        const hasRun = (lastState.sessions || []).some((item) => item.bubble_id === bubble.id && item.run_id);
+        const session = (lastState.sessions || []).find((item) => item.bubble_id === bubble.id && item.run_id);
+        const hasRun = Boolean(session);
         const stoppable = showActivity && !starting && hasRun && (state === "working" || state === "pending" || state === "waiting");
         const stop = !stoppable
           ? ""
           : activity && activity.stopping
             ? '<span class="activity-meta">正在停止</span>'
             : '<button class="quiet activity-stop" data-act="stop-turn" data-bubble="' + escapeAttr(bubble.id) + '" type="button">停止</button>';
+        const answer = session && cards.findLast((entry) => entry.run_id === session.run_id && entry.answered_at);
+        const start = Date.parse(answer?.answered_at || (bubble.created_at || "").split("#")[0]);
+        const timer = Number.isFinite(start) && (state === "working" || state === "pending")
+          ? '<span class="elapsed" data-start="' + start + '" aria-hidden="true"></span>' : "";
         const indicator = showActivity
-          ? '<div class="bubble agent"><div class="activity ' + state + '" role="status"><span class="activity-dot" aria-hidden="true"></span>' + label
+          ? '<div class="bubble agent"><div class="activity ' + state + '" role="status"><span class="activity-dot" aria-hidden="true"></span>' + (state === "pending" && answer
+              ? "已提交回答，等待后续消息" : label) + timer
             + (meta ? '<span class="activity-meta">' + escapeText(meta) + "</span>" : "") + stop + '</div></div>'
           : "";
         const actions = Array.isArray(bubble.allowed_actions) ? bubble.allowed_actions : [];
@@ -1341,7 +1639,15 @@ ${AGENT_PAGE_CSS}  </style>
               : actions.indexOf("retry") >= 0
                 ? '<div class="card-actions"><button data-act="retry-queued" data-bubble="' + escapeAttr(bubble.id) + '" type="button">重试</button></div>'
                 : "";
-        return '<div class="bubble ' + klass + '"' + client + ">" + text + note + waitActions + "</div>" + indicator;
+        const id = escapeAttr(bubble.id);
+        const reply = bubble.role === "agent" && bubble.kind === "text" ? ' data-reply="' + id + '"' : "";
+        const canCopy = bubble.kind === "text" && (bubble.role === "user" || bubble.role === "agent");
+        const messageActions = canCopy
+          ? '<div class="msg-actions"><button class="quiet" data-act="copy-message" data-bubble="' + id + '" type="button">复制</button>'
+            + (bubble.role === "user" ? '<button class="quiet" data-act="edit-message" data-bubble="' + id + '" type="button">编辑</button>' : "")
+            + "</div>"
+          : "";
+        return '<div class="msg' + (bubble.role === "user" ? " is-user" : "") + '"><div data-message="' + id + '"' + reply + ' class="bubble ' + klass + '"' + client + ">" + text + note + waitActions + "</div>" + messageActions + "</div>" + appended + indicator;
       }
       const thread = card.payload && card.payload.thread_id
         ? ' data-thread="' + escapeAttr(card.payload.thread_id) + '"'
@@ -1351,10 +1657,12 @@ ${AGENT_PAGE_CSS}  </style>
         ? " unresolved"
         : card.type === "session" || (!open && card.type !== "schedule") ? " settled" : "";
       const kicker = open ? cardKicker(card) : "";
-      const lead = card.type === "schedule" || (open && card.type === "question" && repeatsPrompt(card, body))
+      const answeredGroup = card.status === "done" && Array.isArray(card.payload?.answer)
+        && card.payload.answer.filter((entry) => entry.selected?.length || entry.custom).length > 1;
+      const lead = card.type === "schedule" || ((open || answeredGroup) && card.type === "question" && repeatsPrompt(card, body))
         ? ""
         : "<div>" + rich(withoutIds(body)) + "</div>";
-      return '<div class="bubble card' + source + '" data-card="' + escapeAttr(card.id) + '"' + thread + ">"
+      return '<div class="bubble card' + source + '" data-message="' + escapeAttr(bubble.id) + '" data-card="' + escapeAttr(card.id) + '"' + thread + ">"
         + (kicker ? '<div class="card-kicker">' + kicker + "</div>" : "")
         + lead + renderCard(card) + "</div>";
     }
@@ -1366,7 +1674,7 @@ ${AGENT_PAGE_CSS}  </style>
     }
     function cardKicker(card) {
       if (card.type === "question") return "需要你回答";
-      if (card.type === "send") return "确认后发送";
+      if (card.type === "send") return "待确认的消息";
       if (card.type === "unresolved") return "需要你决定";
       return "";
     }
@@ -1384,11 +1692,9 @@ ${AGENT_PAGE_CSS}  </style>
     function activityMeta(bubble, activity, state) {
       const now = Date.now();
       const parts = [];
-      const elapsed = minutesSince(bubble.created_at, now);
-      if (elapsed !== null && elapsed >= 1) parts.push(elapsed + " 分钟");
       const updated = activity && activity.updated_at ? minutesSince(activity.updated_at, now) : null;
       if (updated !== null && (state === "working" || state === "pending")) {
-        parts.push(updated < 1 ? "刚有更新" : "最近更新 " + updated + " 分钟前");
+        if (updated >= 1) parts.push("最近更新 " + updated + " 分钟前");
       }
       return parts.join(" · ");
     }
@@ -1437,13 +1743,38 @@ ${AGENT_PAGE_CSS}  </style>
         ? '<div class="note">' + escapeText(card.payload.notice) + "</div>"
         : "";
       if (card.status !== "open" && card.status !== "failed") {
+        if (card.type === "question" && card.status === "expired" && card.payload?.notice === "这道题已经结束，不用再答") notice = "";
+        if (card.type === "question" && card.status === "done" && Array.isArray(card.payload?.answer)) {
+          const answers = card.payload.answer.flatMap((answer) => {
+            const question = card.payload.items?.find((item) => item.id === answer.id);
+            const chosen = (answer.selected || []).map((value) => question?.option_labels?.[value] || value);
+            const value = [...chosen, answer.custom].filter(Boolean).join("、");
+            return value ? [{ prompt: question?.prompt || "", value }] : [];
+          });
+          if (answers.length > 1) {
+            const rows = answers.map(({ prompt, value }) =>
+              '<dt>' + escapeText(prompt) + '</dt><dd>' + escapeText(value) + '</dd>').join("");
+            return '<details class="answered-choice" data-progress="answers:' + escapeAttr(card.id) + '">'
+              + '<summary><span>你的回答</span>' + escapeText(answers.map((entry) => entry.value).join(" · "))
+              + '</summary><dl>' + rows + '</dl></details>' + notice;
+          }
+          if (answers.length) return '<div class="answered-choice"><span>你的回答</span>' + escapeText(answers[0].value) + '</div>' + notice;
+        }
         const openThread = card.type === "send" && card.status === "checking" && card.payload && card.payload.review
           ? ' <button class="quiet" data-act="thread" type="button">查看原会话</button>'
           : "";
         return '<div class="card-meta">' + escapeText(statusLabel(card)) + "</div>" + notice + openThread;
       }
       if (card.type === "send") {
-        return notice + '<blockquote class="send-draft">' + escapeText(card.payload.text || "") + '</blockquote><div class="card-actions"><button data-act="confirm" type="button">发送</button><button class="quiet" data-act="cancel" type="button">不发</button></div>';
+        const draftText = card.payload.text || "";
+        const lines = draftText.split("\\n");
+        const full = '<blockquote class="send-draft">' + escapeText(draftText) + '</blockquote>';
+        const preview = lines.length > 5 || draftText.length > 200
+          ? '<details class="draft-preview" data-progress="draft:' + escapeAttr(card.id) + '"><summary>'
+            + '<span class="draft-excerpt">' + escapeText(Array.from(lines.slice(0, 5).join("\\n")).slice(0, 200).join("").trimEnd()) + '…</span>'
+            + '<span class="show-draft">查看全文 · ' + Array.from(draftText).length + ' 字</span><span class="hide-draft">收起全文</span></summary>' + full + '</details>'
+          : full;
+        return notice + preview + '<div class="card-actions"><button class="quiet" data-act="cancel" type="button">不发</button><button data-act="confirm" type="button">确认发送</button></div>';
       }
       if (card.type !== "question") return '<div class="card-meta">' + escapeText(statusLabel(card)) + "</div>";
       return renderQuestion(card, notice);
@@ -1512,7 +1843,7 @@ ${AGENT_PAGE_CSS}  </style>
       }).join("");
       notice = head + notice;
       const answerable = items.some((item) => item.id && item.read_only !== true);
-      const answer = answerable ? '<button data-act="answer" type="button">回答</button>' : "";
+      const answer = answerable ? '<span class="answer-hint"></span><button data-act="answer" type="button">提交回答</button>' : "";
       return notice + rendered + (answer || openThread ? '<div class="card-actions">' + answer + openThread + "</div>" : "");
     }
     function statusLabel(card) {
@@ -1549,9 +1880,32 @@ ${AGENT_PAGE_CSS}  </style>
     function escapeAttr(value) { return escapeText(value).replace(/"/g, "&quot;"); }
     const jumpLatest = document.querySelector("#jump-latest");
     function syncJump() {
-      jumpLatest.hidden = view.kind !== "chat" || conversation.scrollHeight - conversation.scrollTop - conversation.clientHeight < 400;
+      jumpLatest.hidden = view.kind !== "chat" || atLatest();
+      if (jumpLatest.hidden) unread = false;
+      const label = unread ? "有新回复"
+        : chat.querySelector(".activity.waiting") ? "等你回答"
+        : chat.querySelector(".activity.unresolved") ? "结果待确认"
+        : chat.querySelector(".activity.working, .activity.pending") ? "处理中" : "";
+      if (label) jumpLatest.dataset.label = label;
+      else delete jumpLatest.dataset.label;
+      jumpLatest.setAttribute("aria-label", label ? label + "，回到最新" : "回到最新");
     }
     conversation.addEventListener("scroll", syncJump, { passive: true });
+    chat.addEventListener("toggle", syncJump, true);
+    chat.addEventListener("click", (event) => {
+      const summary = event.target.closest("summary");
+      const details = summary && summary.parentElement;
+      if (!details || details.tagName !== "DETAILS") return;
+      const viewBox = conversation.getBoundingClientRect();
+      const follow = atLatest() || summary.getBoundingClientRect().bottom > viewBox.bottom - 96;
+      requestAnimationFrame(() => {
+        if (!details.open || !follow) return;
+        const box = details.getBoundingClientRect();
+        const next = conversation.getBoundingClientRect();
+        if (box.bottom > next.bottom - 8) conversation.scrollTop += box.bottom - next.bottom + 16;
+        syncJump();
+      });
+    });
     jumpLatest.onclick = () => conversation.scrollTo({ top: conversation.scrollHeight, behavior: "smooth" });
     function landOnLatest() {
       conversation.scrollTop = conversation.scrollHeight;
@@ -1569,8 +1923,19 @@ ${AGENT_PAGE_CSS}  </style>
         sendWait.textContent = "连接中断，正在重试…";
       }
     }
-    update();
-    setInterval(update, 1000);
+    function updateTimers() {
+      for (const node of chat.querySelectorAll(".elapsed")) {
+        const seconds = Math.max(0, Math.floor((Date.now() - Number(node.dataset.start)) / 1000));
+        const text = seconds < 60 ? seconds + " 秒" : Math.floor(seconds / 60) + " 分 " + seconds % 60 + " 秒";
+        if (node.textContent !== text) node.textContent = text;
+      }
+    }
+    async function poll() {
+      await update();
+      const running = chat.querySelector(".activity.working, .activity.pending");
+      window.setTimeout(poll, running && !document.hidden ? 600 : 1000);
+    }
+    poll();
   </script>
 </body>
 </html>`;
