@@ -175,6 +175,7 @@ ${AGENT_PAGE_CSS}  </style>
         <main id="chat" aria-label="对话"></main>
       </div>
     </div>
+    <div id="action-feedback" role="alert" class="notice" hidden></div>
     <div class="composer-wrap"><button id="jump-latest" class="quiet" type="button" hidden aria-label="回到最新"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.4V12.6M3.8 8.6 8 12.8l4.2-4.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button><form id="composer">
       <textarea id="draft" aria-label="输入消息" placeholder="发消息…" rows="1"></textarea>
       <div class="composer-bottom">
@@ -216,7 +217,7 @@ ${AGENT_PAGE_CSS}  </style>
     let view = { kind: "chat", id: null, fresh: false, thread: "" };
     let lastState = null;
     let paintedView = "";
-    let paintedExecutor = null;
+    let appliedRevision = 0;
     /** Resolves once the server has switched to the conversation being opened. */
     let activating = null;
     let switchSeq = 0;
@@ -418,16 +419,41 @@ ${AGENT_PAGE_CSS}  </style>
         void saveMemory();
       }
     });
-    executor.onchange = async () => {
-      await fetch("/api/executor", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          executor_id: executor.value,
-          ...(view.kind === "chat" && view.id ? { conversation_id: view.id } : {}),
-        }),
+    const feedback = document.querySelector("#action-feedback");
+    const pendingCards = new Set();
+    let switchingAgent = false;
+    let awaitingState = false;
+    let revision = 0;
+    function report(message) {
+      feedback.textContent = message;
+      feedback.hidden = !message;
+    }
+    async function post(path, body) {
+      const response = await fetch(path, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body, signal: AbortSignal.timeout(15000),
       });
-      await refresh();
+      if (!response.ok) {
+        const result = await response.json().catch(() => ({}));
+        throw new Error(result.error?.message || "操作未成功，请查看最新状态");
+      }
+    }
+    executor.onchange = async () => {
+      const chosen = executor.value;
+      const id = view.id;
+      switchingAgent = true;
+      report("");
+      paint();
+      try {
+        await post("/api/executor", JSON.stringify({ executor_id: chosen, conversation_id: id }));
+      } catch (error) {
+        if (id === view.id) report("切换未确认，请核对当前 Agent。" + error.message);
+      } finally {
+        awaitingState = true;
+        appliedRevision = ++revision;
+        switchingAgent = false;
+        await update();
+      }
     };
     const narrow = () => window.innerWidth <= 760;
     function syncSideButtons() {
@@ -450,22 +476,44 @@ ${AGENT_PAGE_CSS}  </style>
     };
     window.addEventListener("resize", syncSideButtons);
     syncSideButtons();
+    const drafts = new Map();
     async function openChat(id, fresh) {
+      if (view.id) {
+        if (draft.value || scheduleDraftRef) drafts.set(view.id, { value: draft.value, ref: scheduleDraftRef, title: scheduleScope.textContent });
+        else drafts.delete(view.id);
+      }
       const seq = ++switchSeq;
+      activating = null;
+      report("");
       if (!memory.hidden) setMemoryOpen(false);
       view = { kind: "chat", id, fresh, thread: "" };
       clearScheduleScope();
+      const saved = drafts.get(id);
+      drafts.delete(id);
+      draft.value = saved?.value || "";
+      if (saved?.ref) {
+        scheduleDraftRef = saved.ref;
+        scheduleScope.textContent = saved.title;
+        scheduleScope.hidden = false;
+      }
+      fitDraft();
       document.body.classList.remove("side-open");
       syncSideButtons();
       paint();
       draft.focus();
-      if (fresh) return;
-      // Messages wait for this, so a send right after switching lands on the restored chain.
-      const switching = fetch("/api/conversations/" + encodeURIComponent(id) + "/activate", { method: "POST" }).catch(() => {});
-      activating = switching;
-      await switching;
-      if (activating === switching) activating = null;
-      if (seq === switchSeq) await refresh();
+      activating = post("/api/conversations/" + encodeURIComponent(id) + "/activate");
+      paint();
+      try {
+        await activating;
+      } catch {
+        if (seq === switchSeq) report("无法打开对话，请重新选择。");
+      } finally {
+        if (seq === switchSeq) {
+          activating = null;
+          await update();
+          paint();
+        }
+      }
     }
     function openSource(threadId) {
       if (!memory.hidden) setMemoryOpen(false);
@@ -554,6 +602,7 @@ ${AGENT_PAGE_CSS}  </style>
         clientId: crypto.randomUUID(),
         text,
         conversationId: view.id,
+        executorId: lastState.executor_id,
         ...(scheduleDraftRef ? { scheduleRef: scheduleDraftRef } : {}),
         failed: false,
         inflight: false,
@@ -574,6 +623,7 @@ ${AGENT_PAGE_CSS}  </style>
     function queueBody(group) {
       return JSON.stringify({
         conversation_id: group[0] ? group[0].conversationId : undefined,
+        executor_id: group[0]?.executorId || undefined,
         messages: group.map((item) => ({
           text: item.text,
           client_id: item.clientId,
@@ -587,13 +637,13 @@ ${AGENT_PAGE_CSS}  </style>
       for (const item of outgoing) {
         if (item.acked) continue;
         if (item.failed) break;
-        if (batch.length && item.conversationId !== batch[0].conversationId) break;
+        if (batch.length && (item.conversationId !== batch[0].conversationId || item.executorId !== batch[0].executorId)) break;
         batch.push(item);
       }
       return batch;
     }
     async function deliverQueue() {
-      if (activating) await activating;
+      if (activating) await activating.catch(() => {});
       const batch = deliverableMessages();
       if (!batch.length) return;
       for (const item of batch) item.inflight = true;
@@ -603,6 +653,7 @@ ${AGENT_PAGE_CSS}  </style>
       if (unsaved.length && bridge && typeof bridge.rememberOutgoing === "function") {
         try {
           await bridge.rememberOutgoing(unsaved.map((item) => ({
+            conversation_id: item.conversationId || undefined, executor_id: item.executorId || undefined,
             client_id: item.clientId,
             text: item.text,
             ...(item.scheduleRef ? { schedule_ref: item.scheduleRef } : {}),
@@ -645,6 +696,7 @@ ${AGENT_PAGE_CSS}  </style>
       const unsaved = pending.filter((item) => !item.saved);
       if (unsaved.length && bridge && typeof bridge.rememberOutgoing === "function") {
         const saving = bridge.rememberOutgoing(unsaved.map((item) => ({
+          conversation_id: item.conversationId || undefined, executor_id: item.executorId || undefined,
           client_id: item.clientId,
           text: item.text,
           ...(item.scheduleRef ? { schedule_ref: item.scheduleRef } : {}),
@@ -654,7 +706,7 @@ ${AGENT_PAGE_CSS}  </style>
       const groups = [];
       for (const item of pending) {
         const last = groups[groups.length - 1];
-        if (last && last[0].conversationId === item.conversationId) last.push(item);
+        if (last && last[0].conversationId === item.conversationId && last[0].executorId === item.executorId) last.push(item);
         else groups.push([item]);
       }
       for (const group of groups) {
@@ -716,10 +768,28 @@ ${AGENT_PAGE_CSS}  </style>
     chat.onclick = async (event) => {
       const button = event.target.closest("button[data-act]");
       if (!button) return;
+      if (button.dataset.act === "restore-draft") {
+        const original = known.find((entry) => entry.id === button.dataset.bubble);
+        if (!original || !inConversation(lastState, original)) return;
+        if (draft.value.trim()) return report("请先保存或发送当前草稿。");
+        if (original.target_executor_id && original.target_executor_id !== lastState.executor_id) {
+          return report("请先切回这条消息原来的 Agent。");
+        }
+        clearScheduleScope();
+        draft.value = original.body;
+        scheduleDraftRef = original.schedule_ref || "";
+        if (scheduleDraftRef) {
+          scheduleScope.hidden = false;
+          scheduleScope.textContent = "原定时任务 ×";
+        }
+        fitDraft();
+        draft.focus();
+        report("已填入草稿。请先核对原任务是否已执行，再决定是否发送。");
+        return;
+      }
       if (button.dataset.act === "stop") {
         button.disabled = true;
-        await fetch("/api/tasks/" + encodeURIComponent(button.dataset.task || "") + "/stop", { method: "POST" });
-        await refresh();
+        await submitAction(button, "/api/tasks/" + encodeURIComponent(button.dataset.task || "") + "/stop");
         return;
       }
       if (button.dataset.act === "wait-queued") {
@@ -754,8 +824,7 @@ ${AGENT_PAGE_CSS}  </style>
           : button.dataset.act === "cancel-queued" ? "cancel"
             : button.dataset.act === "retry-queued" ? "retry"
               : "check";
-        await fetch("/api/messages/" + encodeURIComponent(button.dataset.bubble || "") + "/" + action, { method: "POST" });
-        await refresh();
+        await submitAction(button, "/api/messages/" + encodeURIComponent(button.dataset.bubble || "") + "/" + action);
         return;
       }
       const card = button.closest("[data-card]");
@@ -780,8 +849,7 @@ ${AGENT_PAGE_CSS}  </style>
         const body = button.dataset.act === "schedule-enabled"
           ? JSON.stringify({ enabled: button.dataset.enabled === "1" })
           : "{}";
-        await fetch(schedulePath, { method: "POST", headers: { "content-type": "application/json" }, body });
-        await refresh();
+        await submitAction(button, schedulePath, body);
         return;
       }
       if (button.dataset.act === "suggest") {
@@ -792,6 +860,7 @@ ${AGENT_PAGE_CSS}  </style>
           clientId: crypto.randomUUID(),
           text,
           conversationId: view.id,
+          executorId: lastState.executor_id,
           failed: false,
           inflight: false,
           acked: false,
@@ -809,6 +878,11 @@ ${AGENT_PAGE_CSS}  </style>
       if (button.dataset.act === "thread") {
         const threadId = button.dataset.thread || (card && card.dataset.thread) || "";
         const bridge = window.regenic;
+        if (threadId && !bridge?.openRecord) {
+          if (sourceGroups(lastState.bubbles).some((group) => group.threadId === threadId)) openSource(threadId);
+          else report("请在桌面应用内打开执行会话。");
+          return;
+        }
         if (threadId && bridge && typeof bridge.openRecord === "function") {
           bridge.openRecord({ target: "thread", record_id: threadId, thread_id: threadId });
         }
@@ -824,11 +898,6 @@ ${AGENT_PAGE_CSS}  </style>
           ...(custom ? { custom } : {}),
         };
       });
-      const lock = () => {
-        const group = [...card.querySelectorAll("button[data-act]")].filter((item) => item.dataset.act !== "thread");
-        for (const item of group) item.disabled = true;
-        return () => { for (const item of group) item.disabled = false; };
-      };
       if (button.dataset.act === "answer" && card.querySelector("[data-unnamed]")) {
         let note = card.querySelector(".note");
         if (!note) {
@@ -858,20 +927,45 @@ ${AGENT_PAGE_CSS}  </style>
           return;
         }
       }
-      const unlock = lock();
-      try {
-        await fetch(path, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ answers }),
-        });
-      } finally {
-        unlock();
-      }
-      await refresh();
+      await submitAction(button, path, JSON.stringify({ answers }));
     };
+    function syncPending() {
+      for (const card of chat.querySelectorAll("[data-card]")) {
+        if (!pendingCards.has(card.dataset.card)) continue;
+        card.setAttribute("aria-busy", "true");
+        for (const control of card.querySelectorAll("button:not([data-act=thread]), input")) control.disabled = true;
+      }
+    }
+    async function submitAction(button, path, body) {
+      const card = button.closest("[data-card]");
+      const key = card ? card.dataset.card : path;
+      if (pendingCards.has(key)) return;
+      pendingCards.add(key);
+      button.disabled = true;
+      syncPending();
+      const id = view.id;
+      report("正在提交…");
+      try {
+        await post(path, body);
+        if (id === view.id) report("");
+      } catch (error) {
+        if (id === view.id) report("提交未确认，请核对状态。" + error.message);
+      } finally {
+        pendingCards.delete(key);
+        button.disabled = false;
+        chat.removeAttribute("data-markup");
+        await update();
+        paint();
+      }
+    }
     async function refresh() {
-      const state = await (await fetch("/api/state")).json();
+      const request = ++revision;
+      const response = await fetch("/api/state", { signal: AbortSignal.timeout(10000) });
+      if (!response.ok) throw new Error("读取状态失败");
+      const state = await response.json();
+      if (request < appliedRevision) return;
+      appliedRevision = request;
+      awaitingState = false;
       lastState = state;
       if (view.id === null) view.id = state.active_conversation || "";
       paint();
@@ -896,17 +990,15 @@ ${AGENT_PAGE_CSS}  </style>
       if (executor.getAttribute("data-markup") !== options) {
         executor.innerHTML = options;
         executor.setAttribute("data-markup", options);
-        paintedExecutor = null;
       }
-      // The shown conversation's Agent, not the one picked in the previous conversation.
-      if (current && paintedExecutor !== current.id) {
-        executor.value = current.id;
-        paintedExecutor = current.id;
-      }
+      const mismatch = state.active_conversation && view.id !== state.active_conversation;
+      if (!switchingAgent) executor.value = current ? current.id : "";
+      executor.disabled = Boolean(switchingAgent || awaitingState || activating || mismatch);
       known = state.bubbles;
-      ready = true;
-      sendButton.disabled = false;
-      sendWait.hidden = true;
+      ready = !executor.disabled;
+      sendButton.disabled = !ready;
+      sendWait.hidden = ready;
+      if (!ready) sendWait.textContent = switchingAgent ? "正在切换 Agent…" : activating ? "正在打开会话…" : "请重新选择对话";
       const sources = sourceGroups(state.bubbles);
       if (view.kind === "source" && !sources.some((group) => group.threadId === view.thread)) {
         view = { kind: "chat", id: view.id, fresh: view.fresh, thread: "" };
@@ -928,6 +1020,7 @@ ${AGENT_PAGE_CSS}  </style>
         ? renderSourceView(sources.find((item) => item.threadId === view.thread))
         : renderChat(state);
       retainCardChoices(chat, html);
+      syncPending();
       outgoing = outgoing.filter((item) => !state.bubbles.some((bubble) => bubble.client_id === item.clientId));
       renderOutgoing();
       paintedView = key;
@@ -1045,6 +1138,11 @@ ${AGENT_PAGE_CSS}  </style>
       }).join("") + renderConversation(visible, state.cards, state.activities || [], state.sessions || []);
     }
     function renderConversation(bubbles, cards, activities, sessions) {
+      const byBubble = new Map();
+      for (const session of sessions) {
+        if (!byBubble.has(session.bubble_id)) byBubble.set(session.bubble_id, []);
+        byBubble.get(session.bubble_id).push(session);
+      }
       let html = "";
       for (let index = 0; index < bubbles.length; ) {
         const bubble = bubbles[index];
@@ -1061,6 +1159,21 @@ ${AGENT_PAGE_CSS}  </style>
           continue;
         }
         html += renderBubble(bubble, cards, activities);
+        if (bubble.role === "user") {
+          const runs = byBubble.get(bubble.id) || [];
+          for (const run of runs) {
+            const agent = lastState.executors.find((entry) => entry.id === run.executor_id);
+            const status = { completed: "已结束", cancelled: "已停止", failed: "未完成" }[run.status];
+            const link = run.thread_id
+              ? '<button type="button" class="quiet" data-act="thread" data-thread="' + escapeAttr(run.thread_id) + '">查看执行会话</button>' : "";
+            const retry = run.status === "failed"
+              ? '<button type="button" class="quiet" data-act="restore-draft" data-bubble="' + escapeAttr(bubble.id) + '">填回草稿</button>' : "";
+            html += '<div class="activity run-origin">' + escapeText([agent?.label || run.executor_id, status].filter(Boolean).join(" · ")) + link + retry + "</div>";
+          }
+          if (!runs.length && bubble.turn_state === "pending" && !bubble.start_request && !bubble.note) {
+            html += '<div class="activity" role="status">排队中</div>';
+          }
+        }
         index += 1;
       }
       return html;
@@ -1091,8 +1204,10 @@ ${AGENT_PAGE_CSS}  </style>
       const answers = [];
       const facts = [];
       for (const item of group) {
-        if (item.kind === "activity" && !(item.projection && item.projection.entry_kind === "status")) {
+        if (item.kind === "activity") {
           const text = item.body.indexOf("来源会话 · ") === 0 ? item.body.slice("来源会话 · ".length) : item.body;
+          const native = item.projection?.native_type || text.split(" · ")[0];
+          if (item.projection?.entry_kind === "status" || /^(thinking(Message)?|reasoning)$/i.test(native)) continue;
           facts.push(item.note
             ? '<div class="activity-fact"><details data-progress="' + escapeAttr(item.id) + '"><summary>' + escapeText(text) + '</summary><pre>' + escapeText(item.note) + '</pre></details></div>'
             : '<div class="activity-fact">' + escapeText(text) + '</div>');
@@ -1101,7 +1216,7 @@ ${AGENT_PAGE_CSS}  </style>
         }
       }
       const factLines = facts.join("");
-      const progressKey = group.map((item) => item.id).join(" ");
+      const progressKey = "activity:" + group[0].id;
       const progress = factLines
         ? '<details class="activity-progress" data-progress="' + escapeAttr(progressKey) + '"><summary>进度</summary>' + factLines + '</details>'
         : "";
@@ -1158,7 +1273,7 @@ ${AGENT_PAGE_CSS}  </style>
                 : state === "failed"
                   ? "未完成"
                   : state === "working"
-                    ? (stalled(activity) ? "似乎卡住了" : "处理中")
+                    ? "处理中"
                     : "等待响应";
         const meta = showActivity && !starting ? activityMeta(bubble, activity, state) : "";
         const indicator = showActivity
@@ -1214,10 +1329,6 @@ ${AGENT_PAGE_CSS}  </style>
     function minutesSince(value, now) {
       const time = Date.parse(String(value || "").split("#")[0]);
       return Number.isFinite(time) ? Math.max(0, Math.floor((now - time) / 60000)) : null;
-    }
-    function stalled(activity) {
-      const updated = activity && activity.updated_at ? Date.parse(String(activity.updated_at).split("#")[0]) : NaN;
-      return Number.isFinite(updated) && Date.now() - updated >= 3 * 60 * 1000;
     }
     function activityMeta(bubble, activity, state) {
       const now = Date.now();
