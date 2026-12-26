@@ -348,6 +348,8 @@ export interface KernelPort {
    * Activity facts and user-visible messages are returned. This does not start a run.
    */
   listThreadActivities(threadId: string, after?: { at: string; id: string }, history?: boolean): Promise<ThreadActivityPage>;
+  /** True when Core advertises inbox_history_v1, so `history` on a thread read is honored. */
+  inboxHistory?(): Promise<boolean>;
   startRun(input: StartRunInput): Promise<RunSnapshot>;
   /** True when Core advertises schedule_tools_v1. */
   scheduleTools?(): Promise<boolean>;

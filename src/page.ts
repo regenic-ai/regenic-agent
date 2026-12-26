@@ -3,7 +3,7 @@ import { validateAnswers } from "./questions";
 import { AGENT_PAGE_CSS } from "./page-style";
 import { renderRich } from "./rich-text";
 import { renderScheduleCard } from "./schedule-card";
-import { renderSourceSession } from "./source-session";
+import { renderSourceSession, stepKind } from "./source-session";
 
 /** Keep checked and typed answers when a poll redraws the chat. Identical markup is left alone. */
 export function retainCardChoices(
@@ -192,6 +192,7 @@ ${AGENT_PAGE_CSS}  </style>
     const retainCardChoices = ${retainCardChoices.toString()};
     const validateAnswers = ${validateAnswers.toString()};
     const renderScheduleCard = ${renderScheduleCard.toString()};
+    const stepKind = ${stepKind.toString()};
     const renderSourceSession = ${renderSourceSession.toString()};
     const renderRich = ${renderRich.toString()};
     const seenProgress = new Set();
@@ -793,6 +794,11 @@ ${AGENT_PAGE_CSS}  </style>
         await submitAction(button, "/api/tasks/" + encodeURIComponent(button.dataset.task || "") + "/stop");
         return;
       }
+      if (button.dataset.act === "stop-turn") {
+        button.disabled = true;
+        await submitAction(button, "/api/turns/" + encodeURIComponent(button.dataset.bubble || "") + "/stop");
+        return;
+      }
       if (button.dataset.act === "wait-queued") {
         return;
       }
@@ -1202,18 +1208,15 @@ ${AGENT_PAGE_CSS}  </style>
     function quietStep(item) {
       if (!item || item.kind !== "activity") return false;
       if (item.projection && item.projection.entry_kind === "status") return true;
-      const native = nativeOf(item);
-      return /^(?:permission\\/preset|sandbox\\/mode|approval\\/policy|agent\\/inbox\\/spliced|system\\/message|user\\/message|request\\/header|request\\/context|session\\/title(?:-llm-request)?|assistant\\/message)$/i.test(native)
-        || /(?:step\\/(?:start|end)|delivery-accepted|job\\/(?:registered|settled)|retry-started|assistant\\/attempt)$/.test(native);
+      return stepKind(nativeOf(item)) === "quiet";
     }
     function stepLabel(item) {
       const text = item.body && item.body.indexOf("来源会话 · ") === 0 ? item.body.slice("来源会话 · ".length) : (item.body || "");
-      const native = nativeOf(item);
-      if (!/^(thinking(Message)?|reasoning)$/i.test(native) || text.length <= 72) return text;
+      if (stepKind(nativeOf(item)) !== "thought" || text.length <= 72) return text;
       return text.slice(0, 72) + "…";
     }
     function progressSummary(group) {
-      const count = group.filter((item) => item.kind === "activity" && !quietStep(item)).length;
+      const count = group.filter((item) => item.kind === "activity" && !quietStep(item) && stepKind(nativeOf(item)) === "step").length;
       const state = turnLive(group) ? "正在处理" : "已处理";
       return count ? state + " · " + count + " 步" : state;
     }
@@ -1242,9 +1245,8 @@ ${AGENT_PAGE_CSS}  </style>
       for (const item of group) {
         if (item.kind === "activity") {
           const text = item.body.indexOf("来源会话 · ") === 0 ? item.body.slice("来源会话 · ".length) : item.body;
-          const native = nativeOf(item);
-          if (quietStep(item) || (quoted && /^(thinking(Message)?|reasoning)$/i.test(native))) {
-            if (item.projection?.entry_kind !== "status") hidden += 1;
+          if (quietStep(item) || (quoted && stepKind(nativeOf(item)) === "thought")) {
+            if (quoted && item.projection?.entry_kind !== "status") hidden += 1;
             continue;
           }
           const label = stepLabel(item);
@@ -1318,9 +1320,16 @@ ${AGENT_PAGE_CSS}  </style>
                     ? "处理中"
                     : "等待响应";
         const meta = showActivity && !starting ? activityMeta(bubble, activity, state) : "";
+        const hasRun = (lastState.sessions || []).some((item) => item.bubble_id === bubble.id && item.run_id);
+        const stoppable = showActivity && !starting && hasRun && (state === "working" || state === "pending" || state === "waiting");
+        const stop = !stoppable
+          ? ""
+          : activity && activity.stopping
+            ? '<span class="activity-meta">正在停止</span>'
+            : '<button class="quiet activity-stop" data-act="stop-turn" data-bubble="' + escapeAttr(bubble.id) + '" type="button">停止</button>';
         const indicator = showActivity
           ? '<div class="bubble agent"><div class="activity ' + state + '" role="status"><span class="activity-dot" aria-hidden="true"></span>' + label
-            + (meta ? '<span class="activity-meta">' + escapeText(meta) + "</span>" : "") + '</div></div>'
+            + (meta ? '<span class="activity-meta">' + escapeText(meta) + "</span>" : "") + stop + '</div></div>'
           : "";
         const actions = Array.isArray(bubble.allowed_actions) ? bubble.allowed_actions : [];
         const waitActions = actions.indexOf("retarget") >= 0

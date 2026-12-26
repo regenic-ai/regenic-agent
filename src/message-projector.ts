@@ -504,8 +504,10 @@ export class MessageProjector {
 
   /**
    * The user bubble this step belongs to.
-   * A matching request id wins. Otherwise the step belongs to the turn
-   * whose session window contains its time, and only when that window is one run.
+   * A matching request id wins. Otherwise the step belongs to the latest
+   * front turn on this session that started at or before the step's time.
+   * That compares the assistant's clock with the executor's, so a step is
+   * placed by its first occurrence and only ever moved earlier.
    */
   private factAnchor(threadId: string, requestId: string | undefined, occurredAt: string | undefined): BubbleRecord | null {
     if (this.requestOwned(threadId, requestId) && requestId) return this.bubbleForRequest(requestId, threadId);

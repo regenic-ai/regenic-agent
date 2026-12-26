@@ -390,6 +390,14 @@ export function createHttpKernel(options: {
         return false;
       }
     },
+    inboxHistory: async () => {
+      try {
+        const body = asRecord(await call(request, origin, options.personalKey, "GET", "/v1/me/inbox-history"));
+        return body.capability === "inbox_history_v1";
+      } catch {
+        return false;
+      }
+    },
     clientTools: async () => {
       try {
         const body = asRecord(await call(request, origin, options.personalKey, "GET", "/v1/me/client-tools"));

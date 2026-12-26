@@ -2921,6 +2921,52 @@ describe("personal agent", () => {
     }
   });
 
+  it("stops a live chat turn and ends it once the kernel confirms", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("慢慢查", "stop-turn");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.pushItem(runId, { seq: 1, kind: "transcript", body: { activity: "working" } });
+      await agent.poll();
+      const bubble = agent.snapshot().bubbles.find((item) => item.client_id === "stop-turn");
+      assert.equal(agent.snapshot().activities[0].state, "working");
+      kernel.leaveStopRunning = true;
+      await agent.stopTurn(bubble.id);
+      assert.deepEqual(kernel.stops, [runId]);
+      assert.equal(agent.snapshot().activities[0].stopping, true);
+      kernel.runs.get(runId).status = "cancelled";
+      await agent.poll();
+      assert.deepEqual(agent.snapshot().activities, []);
+      assert.equal(agent.snapshot().sessions.find((item) => item.run_id === runId).status, "cancelled");
+      await agent.stopTurn(bubble.id);
+      assert.equal(kernel.stops.length, 1);
+      assert.equal(kernel.starts.length, 1);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("waits for Core to honor history before the one-time step reread", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      kernel.history = false;
+      await agent.postMessage("看历史", "history-gate");
+      const id = kernel.starts[0].returned.run_id;
+      kernel.pushItem(id, { seq: 1, kind: "source", body: { thread_id: "sess-history", output: "unresolved" } });
+      await agent.poll();
+      await agent.poll();
+      assert.equal(kernel.activityReads.some((read) => read.history), false);
+      assert.equal(agent.store.meta("activity_steps_v4"), null);
+      kernel.history = true;
+      agent.coreHistory = null;
+      await agent.poll();
+      assert.equal(kernel.activityReads.some((read) => read.threadId === "sess-history" && read.history && read.after === null), true);
+      assert.equal(agent.store.meta("activity_steps_v4"), "1");
+    } finally {
+      agent.close();
+    }
+  });
+
   it("keeps one bubble when the same source step is revised", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     try {
@@ -7963,6 +8009,8 @@ describe("kernel http client", () => {
     assert.match(html, /已处理/);
     assert.match(html, /正在处理/);
     assert.match(html, /quietStep/);
+    assert.match(html, /const stepKind = function stepKind/);
+    assert.match(html, /data-act="stop-turn"/);
     assert.match(html, /另有 /);
     assert.match(html, /接不上助手的工具/);
     assert.match(html, /isShownAnswer/);
@@ -8770,8 +8818,12 @@ class FakeKernel {
     this.activityLog.push({ thread_id: threadId, ...row });
   }
 
-  async listThreadActivities(threadId, after) {
-    this.activityReads.push({ threadId, after: after ?? null });
+  async inboxHistory() {
+    return this.history !== false;
+  }
+
+  async listThreadActivities(threadId, after, history) {
+    this.activityReads.push({ threadId, after: after ?? null, history: history === true });
     if (this.activityError) {
       const error = this.activityError;
       this.activityError = null;

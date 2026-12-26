@@ -230,6 +230,7 @@ export const AGENT_PAGE_CSS = `
     .activity.waiting, .activity.unresolved, .activity.failed { color: var(--warn); }
     .activity-meta { color: var(--faint); font-size: 12px; }
     .activity-meta::before { content: "·"; margin-right: 8px; }
+    .activity-stop { margin-left: 8px; padding: 0 6px; font-size: 12px; }
     @keyframes pulse { 0%, 100% { opacity: .3; } 50% { opacity: 1; } }
     @media (prefers-reduced-motion: reduce) { .activity-dot, .live-dot { animation: none; } }
     .bubble.agent:has(.activity) + .source-trail { margin-top: -12px; }

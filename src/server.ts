@@ -175,6 +175,12 @@ async function handle(
       send(response, 200, agent.snapshot());
       return;
     }
+    const turn = url.pathname.match(/^\/api\/turns\/([^/]+)\/stop$/);
+    if (request.method === "POST" && turn?.[1]) {
+      await agent.stopTurn(decodeURIComponent(turn[1]));
+      send(response, 200, agent.snapshot());
+      return;
+    }
     const task = url.pathname.match(/^\/api\/tasks\/([^/]+)\/stop$/);
     if (request.method === "POST" && task?.[1]) {
       await agent.stopTask(decodeURIComponent(task[1]));
