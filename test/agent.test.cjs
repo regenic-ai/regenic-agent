@@ -24,6 +24,17 @@ function browserIt(name, run) {
 }
 
 describe("personal agent", () => {
+  it("renders inline code within bold labels without formatting literal code", () => {
+    const { renderRich } = require("../dist/rich-text");
+    const escape = (text) => String(text).replaceAll("<", "&lt;");
+    assert.equal(renderRich("**服务端（`@regenic/api`）**", escape, escape),
+      "<strong>服务端（<code>@regenic/api</code>）</strong>");
+    assert.equal(renderRich("`**<demo>**`", escape, escape), "<code>**&lt;demo>**</code>");
+    assert.match(renderRich("| A | B |\n| --- | --- |\n| 1 | 2 |\n\n**测试**", escape, escape),
+      /<\/table><\/div>\n<strong>测试<\/strong>$/);
+    assert.match(renderRich("```sh\npnpm test\n```", escape, escape), /data-act="copy-code"/);
+  });
+
   it("sends a spoken daily request through a normal run when schedule tools are available", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
     const kernel = new FakeKernel();
@@ -2102,7 +2113,7 @@ describe("personal agent", () => {
           if (await chrome.evaluate(condition)) return;
           await new Promise((resolve) => setTimeout(resolve, 50));
         }
-        assert.fail("activity did not update");
+        assert.fail("activity did not update: " + condition);
       };
       await waitFor(`document.querySelector(".activity")?.textContent.includes("处理中")`);
       state.activities[0].state = "waiting";
@@ -2111,6 +2122,205 @@ describe("personal agent", () => {
       state.bubbles[0].turn_state = "done";
       state.bubbles.push({ id: "a1", role: "agent", body: "完成了", turn_state: "done", note: null });
       await waitFor(`!document.querySelector(".activity") && document.querySelector("#chat").innerText.includes("完成了")`);
+      // A source turn can remain live after the original run has settled.
+      state.sessions = [{ run_id: "r1", thread_id: "s1", bubble_id: "u1" }];
+      state.bubbles.push({ id: "q", role: "agent", kind: "card", body: "选哪个？" });
+      state.cards = [{ id: "c1", run_id: "r1", bubble_id: "q", type: "question", status: "open",
+        payload: { source: "run", items: [{ id: "one", prompt: "选哪个？", options: ["A", "B"] }] } }];
+      await waitFor(`document.querySelector('[data-act="answer"]')?.disabled`);
+      await chrome.evaluate(`document.querySelector('[value="B"]').click()`);
+      await waitFor(`!document.querySelector('[data-act="answer"]').disabled`);
+      state.cards[0].status = "done";
+      state.cards[0].answered_at = new Date(Date.now() - 35000).toISOString();
+      state.cards[0].payload.answer = [{ id: "one", selected: ["B"] }];
+      state.bubbles.push({ id: "st", kind: "activity", body: "来源会话进行中", projection: {
+        entry_kind: "status", association: "bound", turn_state: "open", source_thread_id: "s1",
+        occurred_at: new Date(Date.now() - 30000).toISOString(),
+      } });
+      await waitFor(`document.querySelector(".activity.pending")?.textContent.includes("正在继续处理")`);
+      state.bubbles.push({ id: "a2", role: "agent", kind: "text", body: "后续答复" });
+      await waitFor(`!document.querySelector(".activity.pending") && document.querySelector("#chat").innerText.includes("后续答复")`);
+      const at = n => new Date(1700000000000 + n * 1000).toISOString();
+      state.sessions = [{ run_id: "r2", thread_id: "s2", bubble_id: "root", status: "completed" }];
+      state.cards = [];
+      const source = (n, reply) => ({ id: "src" + n, kind: "source", role: "system", body: reply,
+        projection: { speaker: "assistant", requestless: true, association: "unbound", source_thread_id: "s2", occurred_at: at(n), reply } });
+      state.bubbles = [
+        { id: "root", role: "user", body: "第一问", created_at: at(0), turn_state: "done" },
+        ...[1,3,4,6].map((n,i) => ({ id: "t"+n, role: "system", kind: "activity", body: "状态", created_at: at(0)+"/"+n,
+          projection: { entry_kind: "status", source_thread_id: "s2", association: "bound", turn_state: i%2 ? "ended" : "open",
+            turn_ok: true, occurred_at: at(n) } })),
+        { id: "result", role: "agent", body: "最终回复", kind: "text", created_at: at(0)+"/result/1" },
+        { id: "extra", role: "user", body: "追问", turn_state: "done", accepted_steer: "r2" },
+        source(2, "[脚本](</local/package.json#L3>)"), source(5, "最终回复"),
+      ];
+      await waitFor(`document.querySelector(".earlier code")?.textContent === "脚本"`);
+      assert.equal(await chrome.evaluate(`Array.from(document.querySelectorAll("[data-message]"), el => el.dataset.message).join()`), "root,extra,result");
+      state.bubbles.at(-2).projection.requestless = false;
+      await waitFor(`!document.querySelector(".earlier") && document.querySelector("#chat").innerText.includes("已追加")`);
+      state.bubbles.at(-2).projection.requestless = true;
+      state.bubbles.at(-1).projection.reply = "中间回复";
+      state.bubbles.push(
+        { id: "extra2", role: "user", body: "再补充", turn_state: "done", accepted_steer: "r2" },
+        ...[7, 9].map((n, i) => ({ ...state.bubbles[i + 1], id: "t" + n,
+          created_at: at(0) + "/" + n, projection: { ...state.bubbles[i + 1].projection, occurred_at: at(n) } })),
+        source(8, "最终回复"),
+      );
+      await waitFor(`document.querySelector(".earlier")?.textContent.includes("中间回复")`);
+      assert.equal(await chrome.evaluate(`Array.from(document.querySelectorAll("[data-message]"), el => el.dataset.message).join()`), "root,extra,extra2,result");
+      assert.equal(await chrome.evaluate(`document.querySelector(".earlier").textContent.includes("最终回复")`), false);
+      state.bubbles.at(-2).projection.turn_ok = false;
+      await waitFor(`!document.querySelector(".earlier")`);
+    } finally {
+      if (chrome) await chrome.close();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  browserIt("keeps a late tool step with the turn and offers copy, edit and duration", async () => {
+    const { createServer } = require("node:http");
+    const start = "2026-12-26T10:46:01.945Z";
+    const state = {
+      executor_id: "inst-a", executors: [{ id: "inst-a", label: "DSH", interactive: true, client_tools: true }],
+      sessions: [{ run_id: "r1", thread_id: "s1", bubble_id: "u1", status: "completed" }],
+      activities: [], tasks: [], cards: [],
+      memory: { about: "", rules: "", log: "" },
+      bubbles: [
+        { id: "u1", role: "user", kind: "text", body: "只测试 Worker", created_at: start + "#000001", turn_state: "done" },
+        { id: "op1", role: "system", kind: "activity", body: "tool/call · Read", created_at: start + "#000001/2026-12-26T10:46:03.000Z/op1",
+          projection: { association: "bound", entry_kind: "activity", source_thread_id: "s1", occurred_at: "2026-12-26T10:46:03.000Z" } },
+        { id: "a1", role: "agent", kind: "text", body: "运行：\n```sh\npnpm test\n```", created_at: start + "#000001/result/1", turn_state: "done" },
+        { id: "op2", role: "system", kind: "activity", body: "tool/call · Grep", created_at: start + "#000001/2026-12-26T10:46:20.000Z/op2",
+          projection: { association: "bound", entry_kind: "activity", source_thread_id: "s1", occurred_at: "2026-12-26T10:46:20.000Z" } },
+      ],
+    };
+    const server = createServer((req, res) => {
+      if (req.url === "/api/state") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(state));
+      } else {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(agentPageHtml());
+      }
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    let chrome;
+    try {
+      chrome = await openChrome(`http://127.0.0.1:${server.address().port}/`);
+      await waitForComposer(chrome);
+      const waitFor = async (condition) => {
+        for (let n = 0; n < 80; n += 1) {
+          if (await chrome.evaluate(condition)) return;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        assert.fail("chat did not settle: " + condition);
+      };
+      await waitFor(`document.querySelector(".turn-time")?.textContent === "用时 18秒"`);
+      assert.equal(await chrome.evaluate(`document.querySelectorAll(".activity-progress").length`), 1);
+      assert.equal(await chrome.evaluate(`document.querySelector("#chat").innerText.indexOf("执行记录") < document.querySelector("#chat").innerText.indexOf("pnpm test")`), true);
+      assert.equal(await chrome.evaluate(`document.querySelector('[data-message="u1"]')?.closest(".msg")?.querySelector('[data-act="edit-message"]') != null`), true);
+      assert.equal(await chrome.evaluate(`document.querySelector('[data-act="copy-code"]')?.textContent`), "复制");
+      assert.equal(await chrome.evaluate(`document.querySelector('[data-act="copy-table"]') == null`), true);
+      await chrome.evaluate(`document.querySelector('[data-act="edit-message"]').click()`);
+      await waitFor(`document.querySelector("#draft")?.value === "只测试 Worker"`);
+    } finally {
+      if (chrome) await chrome.close();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  browserIt("keeps the reading position and expanded log across updates, conversation switches and memory", async () => {
+    const { createServer } = require("node:http");
+    const message = (id, body) => ({ id, role: "agent", kind: "text", conversation_id: "a", body });
+    const step = (n) => ({
+      id: "op" + n, conversation_id: "a", kind: "activity", body: "tool/call · Read", note: "文件 " + n,
+      projection: { association: "bound", entry_kind: "activity", source_thread_id: "thread" },
+    });
+    const state = {
+      active_conversation: "a", conversations: [{ id: "a", title: "长对话" }, { id: "b", title: "另一条" }],
+      executor_id: "inst-a", executors: [{ id: "inst-a", label: "DSH", interactive: true, client_tools: true }],
+      sessions: [{ run_id: "r", thread_id: "thread", bubble_id: "u", status: "running" }],
+      activities: [{ bubble_id: "u", state: "working" }], tasks: [], cards: [],
+      memory: { about: "", rules: "", log: "", preview: [], recent: [] },
+      bubbles: [
+        message("history", "之前的记录\n".repeat(40)),
+        { ...message("u", "核对项目"), role: "user", turn_state: "running" },
+        ...Array.from({ length: 40 }, (_, i) => step(i)),
+        message("long", "继续阅读\n".repeat(45)),
+        { ...message("other", "其他内容"), conversation_id: "b" },
+      ],
+    };
+    const server = createServer((req, res) => {
+      if (req.url === "/api/state") return res.end(JSON.stringify(state));
+      if (req.url.endsWith("/activate")) {
+        state.active_conversation = req.url.split("/")[3];
+        return res.end();
+      }
+      res.setHeader("content-type", "text/html; charset=utf-8");
+      res.end(agentPageHtml());
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    let chrome;
+    try {
+      chrome = await openChrome(`http://127.0.0.1:${server.address().port}/`);
+      await waitForComposer(chrome);
+      const evaluate = (expression) => chrome.evaluate(`(async () => {
+        const $ = selector => document.querySelector(selector);
+        const log = () => $(".step-log");
+        const position = () => [$(".activity-progress").getBoundingClientRect().top, log().scrollTop];
+        ${expression}
+      })()`);
+      assert.equal(await evaluate(`
+        $("#draft").value = "补充说明\\n".repeat(4);
+        $("#draft").dispatchEvent(new Event("input"));
+        return $("#jump-latest").hidden && atLatest();
+      `), true);
+      const initial = await evaluate(`
+        $(".activity-progress > summary").click();
+        $(".step-body details > summary").click();
+        log().scrollTop = 140;
+        $(".activity-progress").scrollIntoView();
+        await new Promise(requestAnimationFrame);
+        await new Promise(requestAnimationFrame);
+        return position();
+      `);
+      assert.equal(initial[1], 140);
+      const assertPosition = ([top, logTop]) => {
+        // Browser scroll offsets can be rounded to a device pixel.
+        assert.ok(Math.abs(top - initial[0]) <= 1, `trail moved from ${initial[0]} to ${top}`);
+        assert.equal(logTop, initial[1]);
+      };
+      state.bubbles.splice(2, 0, step(-1));
+      state.bubbles[0].body += "补录\n".repeat(10);
+      assertPosition(await evaluate("await refresh(); return position();"));
+      assert.equal(await evaluate(`return $("#jump-latest").dataset.label;`), "处理中");
+      state.activities[0].state = "waiting";
+      assert.equal(await evaluate(`await refresh(); return $("#jump-latest").dataset.label;`), "等你回答");
+      await evaluate(`await openChat("b", false); return $("#chat").innerText;`);
+      state.bubbles.push(message("reply", "刚刚完成"));
+      state.activities = [];
+      state.bubbles[1].turn_state = "done";
+      state.sessions[0].status = "completed";
+      assertPosition(await evaluate(`await openChat("a", false); return position();`));
+      assert.equal(await evaluate(`return $("#draft").value;`), "补充说明\n".repeat(4));
+      assert.equal(await evaluate(`return $("#jump-latest").dataset.label;`), "有新回复");
+      assertPosition(await evaluate(`
+        $("#memory-toggle").click();
+        await refresh();
+        $("#memory-toggle").click();
+        return position();
+      `));
+      assert.equal(await evaluate(`return $("#jump-latest").dataset.label;`), "有新回复");
+      const latest = await evaluate(`
+        const panel = $("#conversation");
+        const distance = () => panel.scrollHeight - panel.clientHeight - panel.scrollTop;
+        $("#jump-latest").click();
+        // The jump control hides before the smooth scroll has finished.
+        for (let n = 0; n < 120 && distance() > 1; n++) await new Promise(requestAnimationFrame);
+        return { hidden: $("#jump-latest").hidden, distance: distance(),
+          clipped: $('[data-message="reply"]').getBoundingClientRect().bottom - panel.getBoundingClientRect().bottom };
+      `);
+      assert.ok(latest.hidden && latest.distance <= 1 && latest.clipped <= 0, JSON.stringify(latest));
     } finally {
       if (chrome) await chrome.close();
       await new Promise((resolve) => server.close(resolve));
@@ -2201,6 +2411,7 @@ describe("personal agent", () => {
     let chrome;
     try {
       chrome = await openChrome(`http://127.0.0.1:${server.address().port}/`);
+      await waitForComposer(chrome);
       const seen = await chrome.evaluate(`
         new Promise((resolve) => {
           const wait = (test) => new Promise((done, fail) => {
@@ -5164,6 +5375,8 @@ describe("personal agent", () => {
       await agent.poll();
       const card = agent.snapshot().cards.find((item) => item.type === "question" && item.question_id?.startsWith("call-"));
       assert.equal(card.status, "open");
+      assert.equal(agent.snapshot().cards.some((c) => c.type === "unresolved"), false);
+      assert.equal(agent.snapshot().activities[0].state, "waiting");
       kernel.pushThreadEvent("sess-ask", {
         record_class: "utterance",
         purpose: "message",
@@ -5186,6 +5399,7 @@ describe("personal agent", () => {
       });
       await agent.poll();
       const snapshot = agent.snapshot();
+      assert.equal(snapshot.cards.some((c) => c.type === "unresolved"), false);
       const before = snapshot.bubbles.find((bubble) => bubble.id === "b-src-evt-before");
       assert.equal(before.kind, "source");
       assert.equal(before.projection.association, "unbound");
@@ -5197,6 +5411,18 @@ describe("personal agent", () => {
       assert.equal(after.created_at.startsWith(snapshot.bubbles.find((bubble) => bubble.id === card.bubble_id).created_at), true);
       const order = snapshot.bubbles.map((bubble) => bubble.id);
       assert.ok(order.indexOf(card.bubble_id) < order.indexOf("b-src-evt-after"));
+      for (const [id, at, request_id] of [["foreign", "03:06:01", "other-request"], ["later", "05:00:00", undefined]]) {
+        const stamp = "2026-12-18T" + at + ".000Z";
+        kernel.pushThreadEvent("sess-ask", {
+          record_class: "utterance", purpose: "message", kind: "assistant", direction: "inbound",
+          request_id, body_text: "另一项任务", event: { id, ingested_at: stamp, occurred_at: stamp },
+        });
+      }
+      await agent.poll();
+      await agent.poll();
+      for (const id of ["foreign", "later"]) {
+        assert.equal(agent.snapshot().bubbles.find((item) => item.id === "b-src-" + id).projection.association, "unbound");
+      }
     } finally {
       agent.close();
     }
@@ -6643,22 +6869,15 @@ describe("personal agent", () => {
     let chrome;
     try {
       chrome = await openChrome(`http://127.0.0.1:${pagePort}/`);
-      await chrome.evaluate(`new Promise((resolve, reject) => {
-        const started = Date.now();
-        const wait = () => {
-          const send = document.querySelector("#send");
-          if (send && !send.disabled) resolve("ready");
-          else if (Date.now() - started > 8000) reject(new Error("send stayed disabled"));
-          else setTimeout(wait, 20);
-        };
-        wait();
-      })`);
+      await waitForComposer(chrome);
       await chrome.evaluate(`(() => {
         const draft = document.querySelector("#draft");
         const form = document.querySelector("#composer");
         draft.value = "第一条";
+        document.querySelector("#draft").dispatchEvent(new Event("input", { bubbles: true }));
         form.requestSubmit();
         draft.value = "第二条";
+        document.querySelector("#draft").dispatchEvent(new Event("input", { bubbles: true }));
         form.requestSubmit();
         return document.querySelector("#chat").innerText;
       })()`);
@@ -6716,19 +6935,11 @@ describe("personal agent", () => {
     let chrome;
     try {
       chrome = await openChrome(`http://127.0.0.1:${pagePort}/`);
-      await chrome.evaluate(`new Promise((resolve, reject) => {
-        const started = Date.now();
-        const wait = () => {
-          const send = document.querySelector("#send");
-          if (send && !send.disabled) resolve("ready");
-          else if (Date.now() - started > 8000) reject(new Error("send stayed disabled"));
-          else setTimeout(wait, 20);
-        };
-        wait();
-      })`);
+      await waitForComposer(chrome);
       await chrome.evaluate(`(() => {
         const draft = document.querySelector("#draft");
         draft.value = "还没发出去";
+        document.querySelector("#draft").dispatchEvent(new Event("input", { bubbles: true }));
         document.querySelector("#composer").requestSubmit();
         return "sent";
       })()`);
@@ -6796,18 +7007,10 @@ describe("personal agent", () => {
     let chrome;
     try {
       chrome = await openChrome(`http://127.0.0.1:${pageServer.address().port}/`);
-      await chrome.evaluate(`new Promise((resolve, reject) => {
-        const started = Date.now();
-        const wait = () => {
-          const send = document.querySelector("#send");
-          if (send && !send.disabled) resolve("ready");
-          else if (Date.now() - started > 8000) reject(new Error("send stayed disabled"));
-          else setTimeout(wait, 20);
-        };
-        wait();
-      })`);
+      await waitForComposer(chrome);
       await chrome.evaluate(`(() => {
         document.querySelector("#draft").value = "先";
+        document.querySelector("#draft").dispatchEvent(new Event("input", { bubbles: true }));
         document.querySelector("#composer").requestSubmit();
         return "sent";
       })()`);
@@ -6823,6 +7026,7 @@ describe("personal agent", () => {
       })`);
       await chrome.evaluate(`(() => {
         document.querySelector("#draft").value = "后";
+        document.querySelector("#draft").dispatchEvent(new Event("input", { bubbles: true }));
         document.querySelector("#composer").requestSubmit();
         return "sent";
       })()`);
@@ -6906,16 +7110,7 @@ describe("personal agent", () => {
     let chrome;
     try {
       chrome = await openChrome(`http://127.0.0.1:${pageServer.address().port}/`);
-      await chrome.evaluate(`new Promise((resolve, reject) => {
-        const started = Date.now();
-        const wait = () => {
-          const send = document.querySelector("#send");
-          if (send && !send.disabled) resolve("ready");
-          else if (Date.now() - started > 8000) reject(new Error("send stayed disabled"));
-          else setTimeout(wait, 20);
-        };
-        wait();
-      })`);
+      await waitForComposer(chrome);
       await chrome.evaluate(`(() => {
         window.regenic = {
           rememberOutgoing(entries) {
@@ -6928,6 +7123,7 @@ describe("personal agent", () => {
           },
         };
         document.querySelector("#draft").value = "留下";
+        document.querySelector("#draft").dispatchEvent(new Event("input", { bubbles: true }));
         document.querySelector("#composer").requestSubmit();
         return "sent";
       })()`);
@@ -7006,16 +7202,7 @@ describe("personal agent", () => {
     let chrome;
     try {
       chrome = await openChrome(`http://127.0.0.1:${pageServer.address().port}/`);
-      await chrome.evaluate(`new Promise((resolve, reject) => {
-        const started = Date.now();
-        const wait = () => {
-          const send = document.querySelector("#send");
-          if (send && !send.disabled) resolve("ready");
-          else if (Date.now() - started > 8000) reject(new Error("send stayed disabled"));
-          else setTimeout(wait, 20);
-        };
-        wait();
-      })`);
+      await waitForComposer(chrome);
       await chrome.evaluate(`(() => {
         window.regenic = {
           rememberOutgoing() {
@@ -7023,6 +7210,7 @@ describe("personal agent", () => {
           },
         };
         document.querySelector("#draft").value = "你能做什么";
+        document.querySelector("#draft").dispatchEvent(new Event("input", { bubbles: true }));
         document.querySelector("#composer").requestSubmit();
         return "sent";
       })()`);
@@ -8094,7 +8282,7 @@ describe("kernel http client", () => {
     assert.match(html, /"已结束"/);
     assert.match(html, /未完成/);
     assert.match(html, /最近更新 /);
-    assert.match(html, /刚有更新/);
+    assert.match(html, /updateTimers/);
     assert.match(html, /activity\.updated_at/);
     assert.match(html, /control\.disabled = true/);
     assert.match(html, /bubble\.kind === "activity"/);
@@ -8748,6 +8936,28 @@ describe("kernel http client", () => {
     }
   });
 });
+
+async function waitForComposer(chrome) {
+  await chrome.evaluate(`new Promise((resolve, reject) => {
+    const started = Date.now();
+    const wait = () => {
+      if (document.querySelector("#send-wait")?.hidden) {
+        const draft = document.querySelector("#draft");
+        const send = document.querySelector("#send");
+        if (!send.disabled) return reject(new Error("empty draft enabled send"));
+        draft.value = "test";
+        draft.dispatchEvent(new Event("input", { bubbles: true }));
+        if (send.disabled) return reject(new Error("typing did not enable send"));
+        draft.value = "";
+        draft.dispatchEvent(new Event("input", { bubbles: true }));
+        if (!send.disabled) return reject(new Error("clearing draft did not disable send"));
+        resolve("ready");
+      } else if (Date.now() - started > 8000) reject(new Error("composer not ready"));
+      else setTimeout(wait, 20);
+    };
+    wait();
+  })`);
+}
 
 async function openChrome(url) {
   if (!testChrome || chromeStartupFailed) throw new Error("Browser tests are disabled");

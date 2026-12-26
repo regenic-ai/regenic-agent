@@ -50,6 +50,7 @@ export interface EntryProjection {
   occurred_at?: string;
   /** The visible SAY of an unbound assistant line. The body keeps the raw text. */
   reply?: string;
+  requestless?: boolean;
   /** The raw text has directives besides SAY, so the page offers it folded. */
   reply_record?: boolean;
   /** An unbound line that is a fired reminder, not something a person typed. */

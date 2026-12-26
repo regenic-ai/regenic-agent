@@ -7,10 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Chat messages can be copied, and a user message can be filled back into the composer. Code blocks and tables have their own copy action.
+- A finished turn shows how long it took.
+
 ### Fixed
 
 - An open question stays answerable when the same turn also calls stay_quiet. A card whose call has already ended closes instead of failing the next click. An unreadable client-call list does not close those cards.
 - A reply the Agent writes after you answer its question shows under that question. It used to be stored as an unbound source line and hidden from the chat.
+- Accepted follow-ups stay with their original turn. Earlier replies from matching executor turns can be expanded separately from the final answer.
+- Reading a conversation or an expanded execution log no longer jumps back to the start when older steps arrive or you return from another chat or Memory.
+- Tool steps that arrive after the answer stay with that turn's execution record, instead of appearing as a second record under the reply.
 
 ## [0.2.9] - 2026-12-25
 
