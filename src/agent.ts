@@ -272,7 +272,7 @@ export class PersonalAgent {
   private recoverUnresolved(): void {
     for (const run of this.store.runs()) {
       if (run.output_state !== "unresolved" && run.output_state !== "closed" && !RELEASED.has(run.output_state ?? "")) continue;
-      if (run.summary?.trim() || run.activity_state === "working") continue;
+      if (run.summary?.trim() || run.activity_state === "working" || this.awaitingFirstUpdate(run)) continue;
       this.showUnresolved(run);
     }
   }
@@ -744,6 +744,15 @@ export class PersonalAgent {
     }
   }
 
+  // A bound source can arrive a poll before the first transcript or answer.
+  // Only defer that initial item. Later evidence and terminal states take priority.
+  private awaitingFirstUpdate(run: RunRecord): boolean {
+    if (run.output_state !== "unresolved" || run.items_cursor !== 1 || run.activity_state ||
+      run.activity_seen || run.status !== "running" || !run.last_item_at) return false;
+    const age = this.now().getTime() - Date.parse(run.last_item_at);
+    return age >= 0 && age < 15_000 && !!this.store.meta(`prompt_request:${run.run_id}`);
+  }
+
   snapshot(): AgentSnapshot {
     const cards = this.store.cards();
     const activities: AgentSnapshot["activities"] = this.store.runs().flatMap((run) => {
@@ -752,7 +761,7 @@ export class PersonalAgent {
         card.run_id === run.run_id && card.type === "question" && card.status === "open");
       return [{
         bubble_id: run.bubble_id,
-        state: frontActivity(run, waiting),
+        state: !waiting && this.awaitingFirstUpdate(run) ? "pending" : frontActivity(run, waiting),
         ...(run.last_item_at ? { updated_at: run.last_item_at } : {}),
       }];
     });
@@ -2253,7 +2262,7 @@ export class PersonalAgent {
     if (!stopped) await this.syncPendingCalls(sourced, snapshot.pending_calls ?? []);
     const held = this.store.run(local.run_id);
     if (held && !TERMINAL.has(held.status) && held.role === "front") {
-      if (held.output_state === "unresolved" && held.activity_state !== "working" && !held.summary?.trim()) {
+      if (held.output_state === "unresolved" && held.activity_state !== "working" && !held.summary?.trim() && !this.awaitingFirstUpdate(held)) {
         this.showUnresolved(held);
       } else this.clearUnresolved(held.run_id);
     }

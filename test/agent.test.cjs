@@ -1930,6 +1930,26 @@ describe("personal agent", () => {
     agent.close();
   });
 
+  it("waits for the first update before offering decisions on a newly bound source", async () => {
+    let now = Date.parse("2026-12-16T07:00:00.000Z");
+    const { agent, kernel } = await openAgent(() => new Date(now));
+    await agent.postMessage("检查进度", "initial-source");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.pushItem(runId, {
+      seq: 1, kind: "source", created_at: new Date(now).toISOString(),
+      body: { thread_id: "dsh:source", request_id: "req", output: "unresolved" },
+    });
+    await agent.poll();
+    const hasCard = () => agent.snapshot().cards.some(c => c.type === "unresolved");
+    assert.equal(hasCard(), false);
+    assert.equal(agent.snapshot().activities[0].state, "pending");
+    now += 16000;
+    await agent.poll();
+    assert.equal(hasCard(), true);
+    assert.equal(agent.snapshot().activities[0].state, "unresolved");
+    agent.close();
+  });
+
   it("shows a verified result once while the run stays open", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     await agent.postMessage("等结果", "live-result");
@@ -8504,13 +8524,13 @@ function assistantLine(id, text, requestId, at) {
   };
 }
 
-async function openAgent() {
+async function openAgent(now = () => new Date("2026-12-16T07:00:00.000Z")) {
   const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
   const kernel = new FakeKernel();
   const agent = new PersonalAgent({
     dataDir,
     kernel,
-    now: () => new Date("2026-12-16T07:00:00.000Z"),
+    now,
     timeZone: "Asia/Shanghai",
   });
   await agent.start();
