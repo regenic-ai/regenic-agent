@@ -1,5 +1,5 @@
-import { activityFactLabel, resultEvidenceIds, type RunItemView, type ThreadActivityFact, type ThreadSourceMessage } from "./kernel";
-import { activityFactId, linkedMessageId, projectEntry, sourceMessageId, type EntryProjection } from "./projection";
+import { activityFactLabel, resultEvidenceIds, type RunItemView, type ThreadActivityFact, type ThreadSourceMessage, type ThreadStatusFact } from "./kernel";
+import { activityFactId, linkedMessageId, projectEntry, sourceMessageId, statusFactId, type EntryProjection } from "./projection";
 import { parseStartRequest } from "./start-request";
 import type { AgentStore, BubbleRecord, RunRecord } from "./store";
 
@@ -332,7 +332,7 @@ export class MessageProjector {
     const body = owned ? label : `来源会话 · ${label}`;
     const id = activityFactId(fact.id);
     if (owned) this.store.setMeta(`fact_verified:${id}`, "1");
-    this.rememberFact(id, threadId, fact.request_id, fact.occurred_at);
+    this.rememberFact(id, threadId, fact.request_id, fact.occurred_at, undefined, fact.native_type);
     const existing = this.store.bubble(id);
     const at = this.factAt(threadId, owned ? fact.request_id : undefined, fact.occurred_at, fact.id)
       ?? existing?.created_at
@@ -352,6 +352,41 @@ export class MessageProjector {
       task_id: null,
       turn_state: "done",
       note: fact.payload ?? null,
+      client_request_id: null,
+      steer_run_id: null,
+      start_request: null,
+      seq: null,
+      created_at: at,
+    });
+  }
+
+  showThreadStatus(threadId: string, fact: ThreadStatusFact): void {
+    if (!fact.id) return;
+    const id = statusFactId(fact.id);
+    const ended = fact.turn_state === "ended";
+    const body = ended ? "来源会话已结束" : fact.turn_state === "open" || fact.activity === "working"
+      ? "来源会话进行中"
+      : "来源会话状态";
+    this.rememberFact(id, threadId, fact.request_id, fact.occurred_at, undefined, fact.native_type, fact.turn_state, fact.turn_ok);
+    const existing = this.store.bubble(id);
+    const at = fact.occurred_at && Number.isFinite(Date.parse(fact.occurred_at))
+      ? fact.occurred_at
+      : existing?.created_at ?? this.stamp();
+    if (existing) {
+      if (existing.body !== body || existing.created_at !== at) {
+        this.store.updateBubble(id, { body, created_at: at });
+      }
+      return;
+    }
+    this.store.insertBubble({
+      id,
+      role: "system",
+      kind: "activity",
+      body,
+      client_id: null,
+      task_id: null,
+      turn_state: "done",
+      note: null,
       client_request_id: null,
       steer_run_id: null,
       start_request: null,
@@ -449,12 +484,18 @@ export class MessageProjector {
     requestId: string | undefined,
     occurredAt: string | undefined,
     speaker?: string,
+    nativeType?: string,
+    turnState?: "open" | "ended",
+    turnOk?: boolean,
   ): void {
     const payload = JSON.stringify({
       threadId,
       requestId: requestId ?? "",
       occurredAt: occurredAt ?? "",
       speaker: speaker ?? "",
+      nativeType: nativeType ?? "",
+      turnState: turnState ?? "",
+      ...(typeof turnOk === "boolean" ? { turnOk } : {}),
     });
     if (this.store.meta(`fact_bind:${id}`) !== payload) this.store.setMeta(`fact_bind:${id}`, payload);
   }
@@ -469,7 +510,9 @@ export class MessageProjector {
         ? bubble.id.slice("b-src-".length)
         : bubble.id.startsWith("b-act-")
           ? bubble.id.slice("b-act-".length)
-          : "";
+          : bubble.id.startsWith("b-st-")
+            ? bubble.id.slice("b-st-".length)
+            : "";
       if (!eventId || this.store.meta(`rendered:${bubble.id}`) === "1") continue;
       const raw = this.store.meta(`fact_bind:${bubble.id}`);
       if (!raw) continue;
@@ -487,6 +530,7 @@ export class MessageProjector {
       const anchor = owned && requestId ? this.bubbleForRequest(requestId, thread) : null;
       const when = occurredAt && Number.isFinite(Date.parse(occurredAt)) ? occurredAt : "";
       const at = anchor ? `${anchor.created_at}/${when}/${eventId}` : bubble.created_at;
+      if (bubble.id.startsWith("b-st-")) continue;
       if (bubble.id.startsWith("b-act-")) {
         const bare = bubble.body.replace(/^来源会话 · /, "");
         const body = owned ? bare : `来源会话 · ${bare}`;
@@ -508,13 +552,35 @@ export class MessageProjector {
     return this.factBinding(id).threadId ?? null;
   }
 
-  private factBinding(id: string): { threadId?: string; speaker?: string; occurredAt?: string } {
+  private factBinding(id: string): {
+    threadId?: string;
+    speaker?: string;
+    occurredAt?: string;
+    nativeType?: string;
+    turnState?: "open" | "ended";
+    turnOk?: boolean;
+  } {
     const raw = this.store.meta(`fact_bind:${id}`);
     if (!raw) return {};
     try {
-      const parsed = JSON.parse(raw) as { threadId?: unknown; speaker?: unknown; occurredAt?: unknown };
+      const parsed = JSON.parse(raw) as {
+        threadId?: unknown;
+        speaker?: unknown;
+        occurredAt?: unknown;
+        nativeType?: unknown;
+        turnState?: unknown;
+        turnOk?: unknown;
+      };
       const text = (value: unknown) => typeof value === "string" && value ? value : undefined;
-      return { threadId: text(parsed.threadId), speaker: text(parsed.speaker), occurredAt: text(parsed.occurredAt) };
+      const turnState = parsed.turnState === "open" || parsed.turnState === "ended" ? parsed.turnState : undefined;
+      return {
+        threadId: text(parsed.threadId),
+        speaker: text(parsed.speaker),
+        occurredAt: text(parsed.occurredAt),
+        nativeType: text(parsed.nativeType),
+        turnState,
+        ...(typeof parsed.turnOk === "boolean" ? { turnOk: parsed.turnOk } : {}),
+      };
     } catch {
       return {};
     }
@@ -531,6 +597,9 @@ export class MessageProjector {
       record: this.store.meta(`fact_record:${bubble.id}`) === "1",
       speaker: bound.speaker,
       occurredAt: bound.occurredAt,
+      nativeType: bound.nativeType,
+      turnState: bound.turnState,
+      turnOk: bound.turnOk,
     });
   }
 

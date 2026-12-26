@@ -17,6 +17,11 @@ export function activityFactId(eventId: string): string {
   return `b-act-${eventId}`;
 }
 
+/** Conversation id for one saved thread status. */
+export function statusFactId(eventId: string): string {
+  return `b-st-${eventId}`;
+}
+
 /**
  * Entry for one cited event.
  * Several ids are several messages. The first id is only the entry when a
@@ -30,7 +35,7 @@ export function linkedMessageId(evidenceIds: readonly string[]): string | null {
 export interface EntryProjection {
   source_thread_id: string | null;
   association: "bound" | "unbound";
-  entry_kind: "message" | "activity";
+  entry_kind: "message" | "activity" | "status";
   delivery: "shown" | "unverified";
   /**
    * How the page shows this entry.
@@ -49,6 +54,11 @@ export interface EntryProjection {
   reply_record?: boolean;
   /** An unbound line that is a fired reminder, not something a person typed. */
   scheduled?: ScheduledPrompt;
+  /** Source-native activity type, copied from the saved event. */
+  native_type?: string;
+  /** Copied turn boundary. Absent when the status row did not name one. */
+  turn_state?: "open" | "ended";
+  turn_ok?: boolean;
 }
 
 /** Typed fields for one stored source entry. Ordinary chat bubbles have none. */
@@ -62,6 +72,9 @@ export function projectEntry(input: {
   record?: boolean;
   speaker?: string;
   occurredAt?: string;
+  nativeType?: string;
+  turnState?: "open" | "ended";
+  turnOk?: boolean;
 }): EntryProjection | undefined {
   const occurred = input.occurredAt && Number.isFinite(Date.parse(input.occurredAt))
     ? { occurred_at: input.occurredAt }
@@ -94,6 +107,18 @@ export function projectEntry(input: {
       ...(scheduled ? { scheduled } : {}),
     };
   }
+  if (input.kind === "activity" && input.id.startsWith("b-st-")) {
+    return {
+      source_thread_id: input.threadId,
+      association: "unbound",
+      entry_kind: "status",
+      delivery: "unverified",
+      ...occurred,
+      ...(input.nativeType ? { native_type: input.nativeType } : {}),
+      ...(input.turnState ? { turn_state: input.turnState } : {}),
+      ...(typeof input.turnOk === "boolean" ? { turn_ok: input.turnOk } : {}),
+    };
+  }
   if (input.kind === "activity") {
     return {
       source_thread_id: input.threadId,
@@ -101,6 +126,7 @@ export function projectEntry(input: {
       entry_kind: "activity",
       delivery: input.verified ? "shown" : "unverified",
       ...(input.verified ? {} : occurred),
+      ...(input.nativeType ? { native_type: input.nativeType } : {}),
     };
   }
   if (input.kind === "text" && input.id.startsWith("b-src-")) {

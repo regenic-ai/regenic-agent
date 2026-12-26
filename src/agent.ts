@@ -910,14 +910,15 @@ export class PersonalAgent {
     for (const threadId of threads) {
       let page;
       try {
-        page = await this.io(`activities:${threadId}`, () => this.kernel.listThreadActivities(threadId, this.activityCursor(threadId)));
+        page = await this.io(`activities:${threadId}`, () => this.kernel.listThreadActivities(threadId, this.sourceReadCursor(threadId)));
       } catch {
         continue;
       }
       this.store.transaction(() => {
         for (const fact of page.facts) this.messages.showActivityFact(threadId, fact);
+        for (const status of page.statuses ?? []) this.messages.showThreadStatus(threadId, status);
         for (const message of page.messages) this.messages.showSourceMessage(threadId, message);
-        if (page.cursor) this.store.setMeta(sourceCursorKey(threadId), JSON.stringify(page.cursor));
+        if (page.cursor) this.store.setMeta(sourceCursorKey(threadId), JSON.stringify({ ...page.cursor, status: true }));
       });
     }
     // An attributed line can still be intermediate. Keep recovery active.
@@ -933,11 +934,17 @@ export class PersonalAgent {
     }
   }
 
-  private activityCursor(threadId: string): { at: string; id: string } | undefined {
+  /**
+   * The saved cursor is the last projected inbox event.
+   * Cursors written before thread status was projected omit `status`, so the
+   * next read starts from the current window again and copies those rows.
+   */
+  private sourceReadCursor(threadId: string): { at: string; id: string } | undefined {
     const raw = this.store.meta(sourceCursorKey(threadId));
     if (!raw) return undefined;
     try {
-      const parsed = JSON.parse(raw) as { at?: unknown; id?: unknown };
+      const parsed = JSON.parse(raw) as { at?: unknown; id?: unknown; status?: unknown };
+      if (parsed.status !== true) return undefined;
       if (typeof parsed.at === "string" && parsed.at && typeof parsed.id === "string" && parsed.id) {
         return { at: parsed.at, id: parsed.id };
       }

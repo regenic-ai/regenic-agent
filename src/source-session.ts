@@ -16,22 +16,22 @@ export function renderSourceSession(
       reply_record?: boolean;
       fold_note?: boolean;
       scheduled?: { at?: string | null; title?: string; count?: number };
+      entry_kind?: string;
+      native_type?: string;
+      turn_state?: "open" | "ended";
     } | null;
   }>,
   threadId: string,
   escapeText: (value: unknown) => string,
   escapeAttr: (value: unknown) => string,
-  now?: number,
   format?: (text: string) => string,
 ): string {
   type Entry = (typeof bubbles)[number];
-  type Run = { trigger: Entry | null; steps: Entry[]; replies: Entry[]; notes: Entry[]; others: Entry[]; start: number | null; end: number | null };
-  const RUNNING_WINDOW = 20 * 60000;
+  type Run = { trigger: Entry | null; steps: Entry[]; replies: Entry[]; notes: Entry[]; others: Entry[]; statuses: Entry[]; start: number | null; end: number | null };
   const TRIGGER_JOIN = 5 * 60000;
   const REPLY_GAP = 30 * 60000;
   const IDLE_GAP = 3 * 60 * 60000;
   const noise = /(?:step\/(?:start|end)|delivery-accepted|job\/(?:registered|settled)|retry-started|assistant\/attempt)$/;
-  const clock = typeof now === "number" ? now : Date.now();
   const when = (entry: Entry) => {
     const time = Date.parse(String((entry.projection && entry.projection.occurred_at) || ""));
     return Number.isFinite(time) ? time : null;
@@ -41,13 +41,6 @@ export function renderSourceSession(
     const date = new Date(time);
     const pad = (n: number) => (n < 10 ? "0" : "") + n;
     return (date.getMonth() + 1) + "月" + date.getDate() + "日 " + pad(date.getHours()) + ":" + pad(date.getMinutes());
-  };
-  const span = (start: number | null, end: number | null) => {
-    if (start === null || end === null) return "";
-    const minutes = Math.round((end - start) / 60000);
-    if (minutes < 1) return "用时不到 1 分钟";
-    if (minutes < 60) return "用时 " + minutes + " 分钟";
-    return "用时 " + Math.floor(minutes / 60) + " 小时" + (minutes % 60 ? " " + (minutes % 60) + " 分" : "");
   };
   const rich = (value: string) => format ? format(value) : basic(value);
   const basic = (value: string) => {
@@ -82,6 +75,18 @@ export function renderSourceSession(
   const rawRecord = (id: string, raw: string, label: string) =>
     '<details class="raw-record" data-progress="' + escapeAttr(id) + '"><summary>' + label + "</summary><pre>"
     + escapeText(raw) + "</pre></details>";
+  const nativeOf = (entry: Entry) => {
+    const named = entry.projection && entry.projection.native_type ? String(entry.projection.native_type) : "";
+    if (named) return named;
+    const text = entry.body.indexOf("来源会话 · ") === 0 ? entry.body.slice("来源会话 · ".length) : entry.body;
+    return text.split(" · ")[0] || "";
+  };
+  const isTool = (entry: Entry) => /^(?:tool[/_]?call|tool)$/i.test(nativeOf(entry));
+  const isRetry = (entry: Entry) => nativeOf(entry) === "llm/retry";
+  const isNoise = (entry: Entry) => noise.test(nativeOf(entry));
+  const turnOf = (entry: Entry) => entry.projection && (entry.projection.turn_state === "open" || entry.projection.turn_state === "ended")
+    ? entry.projection.turn_state
+    : "";
 
   const ordered = bubbles
     .map((entry, index) => ({ entry, index, at: when(entry) }))
@@ -89,7 +94,7 @@ export function renderSourceSession(
     .map((item) => item.entry);
 
   const runs: Run[] = [];
-  const fresh = (): Run => ({ trigger: null, steps: [], replies: [], notes: [], others: [], start: null, end: null });
+  const fresh = (): Run => ({ trigger: null, steps: [], replies: [], notes: [], others: [], statuses: [], start: null, end: null });
   let run = fresh();
   const touch = (entry: Entry) => {
     const time = when(entry);
@@ -98,7 +103,7 @@ export function renderSourceSession(
     if (run.end === null || time > run.end) run.end = time;
   };
   const begin = () => {
-    if (run.trigger || run.steps.length || run.replies.length || run.notes.length || run.others.length) runs.push(run);
+    if (run.trigger || run.steps.length || run.replies.length || run.notes.length || run.others.length || run.statuses.length) runs.push(run);
     run = fresh();
   };
   const idle = (entry: Entry) => {
@@ -108,8 +113,16 @@ export function renderSourceSession(
   for (const entry of ordered) {
     const projection = entry.projection || {};
     if (idle(entry)) begin();
+    if (projection.entry_kind === "status" || entry.id.indexOf("b-st-") === 0) {
+      const turn = turnOf(entry);
+      if (turn === "open" && (run.replies.length || run.statuses.some((item) => turnOf(item) === "ended"))) begin();
+      run.statuses.push(entry);
+      touch(entry);
+      if (turn === "ended") begin();
+      continue;
+    }
     if (entry.kind === "activity") {
-      if (run.replies.length && /user\/message/.test(entry.body)) begin();
+      if (run.replies.length && nativeOf(entry) === "user/message") begin();
       run.steps.push(entry);
       touch(entry);
       continue;
@@ -143,36 +156,30 @@ export function renderSourceSession(
 
   let lastReplied = -1;
   runs.forEach((item, index) => { if (item.replies.length) lastReplied = index; });
-  const stillRunning = (item: Run, index: number) =>
-    index === runs.length - 1 && !item.replies.length && item.end !== null && clock - item.end < RUNNING_WINDOW;
-  const failed = runs.filter((item, index) => item.trigger && !item.replies.length && !stillRunning(item, index)).length;
 
   const html = runs.map((item, index) => {
     const latest = index === runs.length - 1;
-    const running = stillRunning(item, index);
-    const state = item.replies.length ? "done" : running ? "running" : item.trigger ? "missing" : "quiet";
-    const tools = item.steps.filter((entry) => /tool\/call/.test(entry.body)).length;
-    const retries = item.steps.filter((entry) => /llm\/retry$/.test(entry.body)).length;
+    const lastTurn = item.statuses.length ? turnOf(item.statuses[item.statuses.length - 1]!) : "";
+    const state = item.replies.length ? "done" : lastTurn === "open" ? "open" : lastTurn === "ended" ? "ended" : "quiet";
+    const tools = item.steps.filter(isTool).length;
+    const retries = item.steps.filter(isRetry).length;
     const lastReply = item.replies.length ? replyText(item.replies[item.replies.length - 1]!) : "";
     const scheduled = item.trigger && item.trigger.projection ? item.trigger.projection.scheduled : null;
     const lead = lastReply || (item.others.length ? item.others[item.others.length - 1]!.body : "");
     const named = heading(lead)
       || (scheduled && scheduled.title ? String(scheduled.title) + (scheduled.count && scheduled.count > 1 ? " 等 " + scheduled.count + " 项" : "") : "");
     const firstLine = plain(lead.split("\n").map((line) => line.trim()).find((line) => line.length > 0) || "");
-    const title = named || firstLine || "一次执行";
-    const status = state === "running" ? "正在执行" : state === "missing" ? "没有产出报告" : "";
-    const finished = item.replies.length ? when(item.replies[item.replies.length - 1]!) : item.end;
+    const title = named || firstLine || "来源记录";
     const meta = [
-      status,
-      state === "missing" && retries ? "模型重试 " + retries + " 次" : "",
+      lastTurn === "open" ? "来源会话进行中" : lastTurn === "ended" ? "来源会话已结束" : "",
+      retries ? "模型重试 " + retries + " 次" : "",
       tools ? tools + " 次工具调用" : "",
-      state === "running" ? "" : span(item.start, finished),
     ].filter(Boolean).join(" · ");
     const time = stamp(item.trigger ? when(item.trigger) : item.start);
     const rest = named ? preview(lead) : plain(lead.split("\n").map((line) => line.trim()).filter((line) => line.length > 0).slice(1, 3).join(" "));
     const glance = rest;
     const open = latest || index === lastReplied;
-    const key = "run:" + ((item.trigger || item.replies[0] || item.others[0] || item.notes[0] || item.steps[0]) as Entry).id;
+    const key = "run:" + ((item.trigger || item.replies[0] || item.others[0] || item.notes[0] || item.steps[0] || item.statuses[0]) as Entry).id;
 
     const replies = item.replies.map((entry) => {
       const raw = entry.projection && entry.projection.reply && entry.projection.reply_record ? entry.body : "";
@@ -190,14 +197,14 @@ export function renderSourceSession(
     }).join("");
     const lines = [
       ...item.notes.map((entry) => '<div class="activity-fact">说明 · ' + escapeText(plain(entry.body)) + "</div>"),
-      ...item.steps.filter((entry) => !noise.test(entry.body)).map((entry) => {
+      ...item.steps.filter((entry) => !isNoise(entry)).map((entry) => {
         const text = entry.body.indexOf("来源会话 · ") === 0 ? entry.body.slice("来源会话 · ".length) : entry.body;
         return entry.note
           ? '<div class="activity-fact"><details data-progress="' + escapeAttr(entry.id) + '"><summary>' + escapeText(text) + "</summary><pre>" + escapeText(entry.note) + "</pre></details></div>"
           : '<div class="activity-fact">' + escapeText(text) + "</div>";
       }),
     ];
-    const hidden = item.steps.filter((entry) => noise.test(entry.body)).length;
+    const hidden = item.steps.filter(isNoise).length;
     const process = lines.length || hidden
       ? '<details class="activity-progress source-steps" data-progress="' + escapeAttr("steps:" + key) + '"><summary>过程'
         + (tools ? " · " + tools + " 次工具调用" : "") + "</summary>" + lines.join("")
@@ -205,8 +212,7 @@ export function renderSourceSession(
       : "";
     const prompt = item.trigger ? rawRecord("prompt:" + item.trigger.id, item.trigger.body, "定时提示词") : "";
     const empty = !item.replies.length && !item.others.length
-      ? '<div class="run-empty">' + (state === "running" ? "处理中…" : state === "missing" ? "已结束，没有产出报告。" : "没有可显示的内容。")
-        + (state === "missing" && threadId ? ' <button class="quiet" data-act="thread" data-thread="' + escapeAttr(threadId) + '" type="button">打开原会话查看</button>' : "") + "</div>"
+      ? '<div class="run-empty">没有可显示的回答。</div>'
       : "";
     return '<details class="source-run is-' + state + '" data-progress="' + escapeAttr(key) + '"' + (open ? " open" : "") + ">"
       + '<summary class="run-head"><span class="run-dot" aria-hidden="true"></span><span class="run-main">'
@@ -222,15 +228,14 @@ export function renderSourceSession(
   const count = runs.length;
   const latestAt = runs.length ? runs[runs.length - 1]!.start : null;
   const hint = [
-    count ? count + " 次执行" : "",
-    failed ? failed + " 次没有产出报告" : "",
+    count ? count + " 组来源记录" : "",
     latestAt !== null ? "最近 " + stamp(latestAt) : "",
   ].filter(Boolean).join(" · ");
   const openThread = threadId
     ? '<button class="quiet source-open" data-act="thread" data-thread="' + escapeAttr(threadId) + '" type="button">打开原会话</button>'
     : "";
   return '<section class="source-trail source-section" data-association="unbound">'
-    + '<div class="source-head"><div><div class="source-label">执行记录</div>'
+    + '<div class="source-head"><div><div class="source-label">来源会话记录</div>'
     + (hint ? '<div class="source-hint">' + escapeText(hint) + "</div>" : "") + "</div>"
     + openThread + "</div>"
     + '<div class="source-timeline">' + html + "</div></section>";
