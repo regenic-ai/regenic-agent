@@ -1254,7 +1254,7 @@ describe("personal agent", () => {
           }
           throw Error("missing UI feedback");
         }
-        await until(()=>get("#executor").value==="a");
+        await until(()=>get("#executor")?.value==="a");
         get("#executor").value="b";
         const switching=get("#executor").onchange();
         const locked=get("#send").disabled;
