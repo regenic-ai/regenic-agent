@@ -1898,8 +1898,11 @@ ${AGENT_PAGE_CSS}  </style>
       if (!details || details.tagName !== "DETAILS") return;
       const viewBox = conversation.getBoundingClientRect();
       const follow = atLatest() || summary.getBoundingClientRect().bottom > viewBox.bottom - 96;
+      const held = conversation.scrollTop;
       requestAnimationFrame(() => {
         if (!details.open || !follow) return;
+        // A later scroll means the reader already moved on.
+        if (Math.abs(conversation.scrollTop - held) > 1) return;
         const box = details.getBoundingClientRect();
         const next = conversation.getBoundingClientRect();
         if (box.bottom > next.bottom - 8) conversation.scrollTop += box.bottom - next.bottom + 16;

@@ -2280,6 +2280,8 @@ describe("personal agent", () => {
         $(".step-body details > summary").click();
         log().scrollTop = 140;
         $(".activity-progress").scrollIntoView();
+        await new Promise(requestAnimationFrame);
+        await new Promise(requestAnimationFrame);
         return position();
       `);
       assert.equal(initial[1], 140);
