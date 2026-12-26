@@ -485,9 +485,10 @@ export class PersonalAgent {
         schedule: () => this.applyScheduleChoiceCard(card, payload, clean),
         run: async () => {
           if (!card.run_id || !card.question_id) throw new AgentError("这张卡片没有对应的运行");
-          const requestId = `ans-${card.id}-${this.createId()}`;
-          const runId = card.run_id;
           const questionId = card.question_id;
+          const requestId = card.client_request_id
+            ?? (questionId.startsWith("call-") ? `call-${questionId}` : `ans-${card.id}-${this.createId()}`);
+          const runId = card.run_id;
           this.store.updateCard(card.id, { status: "submitting", client_request_id: requestId });
           try {
             if (questionId.startsWith("call-")) {
@@ -2510,8 +2511,14 @@ export class PersonalAgent {
   }
 
   private async syncPendingCalls(run: RunRecord, calls: PendingCall[]): Promise<void> {
-    for (const call of calls) await this.applyPendingCall(this.placeForCall(call, run), call);
+    for (const call of this.callsInOrder(calls)) await this.applyPendingCall(this.placeForCall(call, run), call);
+    this.closeSettledCallCards(run.run_id, calls);
     if (this.scheduleTools) await this.projectScheduleReceipts(this.store.run(run.run_id) ?? run);
+  }
+
+  /** stay_quiet ends the turn. A question already waiting in the same batch still gets asked. */
+  private callsInOrder(calls: PendingCall[]): PendingCall[] {
+    return [...calls].sort((left, right) => Number(left.name === "stay_quiet") - Number(right.name === "stay_quiet"));
   }
 
   private placeForCall(call: PendingCall, run?: RunRecord): CallPlace {
@@ -2544,7 +2551,7 @@ export class PersonalAgent {
       if (accepted) this.markCallCardsDone(call.call_id);
       return;
     }
-    if (this.notedQuiet(place.run_id)) {
+    if (this.notedQuiet(place.run_id) && !this.openCallCard(call.call_id)) {
       await this.finishPending(place, call, undefined, "this turn is already quiet");
       return;
     }
@@ -2665,7 +2672,8 @@ export class PersonalAgent {
     quiet?: boolean,
   ): Promise<void> {
     this.store.setMeta(`call:${call.call_id}`, JSON.stringify(error ? { error } : { result, ...(quiet ? { quiet: true } : {}) }));
-    await this.submitCall(place.run_id, call.call_id, error ? { error } : { result, ...(quiet ? { quiet: true } : {}) });
+    const accepted = await this.submitCall(place.run_id, call.call_id, error ? { error } : { result, ...(quiet ? { quiet: true } : {}) });
+    if (accepted) this.markCallCardsDone(call.call_id);
   }
 
   private async finishCall(card: CardRecord, result: unknown): Promise<void> {
@@ -2697,6 +2705,37 @@ export class PersonalAgent {
       this.store.updateCard(card.id, { status: "done" });
       if (card.type === "question") this.saveQuestion(card.id, { notice: null });
     }
+  }
+
+  private openCallCard(callId: string): boolean {
+    return this.store.cards().some((card) =>
+      card.question_id === callId
+      && card.status !== "done"
+      && card.status !== "cancelled"
+      && card.status !== "expired");
+  }
+
+  /** A call that is no longer waiting cannot be answered from a leftover card. */
+  private closeSettledCallCards(runId: string, pending: PendingCall[]): void {
+    const live = new Set(pending.map((call) => call.call_id));
+    for (const card of this.store.cards()) {
+      if (card.run_id !== runId || !card.question_id?.startsWith("call-")) continue;
+      if (live.has(card.question_id)) continue;
+      this.settleClosedCallCard(card);
+    }
+  }
+
+  private settleClosedCallCard(card: CardRecord): void {
+    if (card.status === "done" || card.status === "cancelled" || card.status === "expired") return;
+    const saved = card.question_id ? this.store.meta(`call:${card.question_id}`) : null;
+    const parsed = saved ? JSON.parse(saved) as { result?: unknown; error?: string } : null;
+    if (parsed?.result !== undefined && !parsed.error && card.status !== "open") {
+      this.store.updateCard(card.id, { status: "done" });
+      if (card.type === "question") this.saveQuestion(card.id, { notice: null });
+      return;
+    }
+    this.store.updateCard(card.id, { status: "expired" });
+    if (card.type === "question") this.saveQuestion(card.id, { notice: "这道题已经结束，不用再答" });
   }
 
   private async startTaskCall(place: CallPlace, call: PendingCall): Promise<void> {
@@ -3424,10 +3463,10 @@ export class PersonalAgent {
 
   private settleAnswerError(cardId: string, error: unknown): void {
     if (error instanceof KernelRequestError && (
-      error.code === "question_closed" || error.code === "run_not_answerable"
+      error.code === "question_closed" || error.code === "run_not_answerable" || error.code === "answer_conflict"
     )) {
       this.store.updateCard(cardId, { status: "expired" });
-      this.saveQuestion(cardId, { notice: error.message });
+      this.saveQuestion(cardId, { notice: error.code === "answer_conflict" ? "这道题已经结束，不用再答" : error.message });
       return;
     }
     if (error instanceof KernelRequestError && error.httpStatus >= 400 && error.httpStatus < 500) {
@@ -3681,13 +3720,18 @@ export class PersonalAgent {
     } catch {
       return;
     }
-    for (const call of calls) {
+    for (const call of this.callsInOrder(calls)) {
       if (this.store.run(call.run_id)) continue;
       try {
         await this.applyPendingCall(this.placeForCall(call), call);
       } catch {
         // The next poll retries this call.
       }
+    }
+    const live = new Set(calls.map((call) => call.call_id));
+    for (const card of this.store.cards()) {
+      if (!card.question_id?.startsWith("call-") || live.has(card.question_id)) continue;
+      this.settleClosedCallCard(card);
     }
   }
 

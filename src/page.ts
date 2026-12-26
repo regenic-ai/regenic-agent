@@ -1529,6 +1529,7 @@ ${AGENT_PAGE_CSS}  </style>
         send: {
           done: "已发送",
           cancelled: "已取消",
+          expired: "已结束",
           submitting: "正在发送",
           checking: card.payload && card.payload.review ? "结果还没确认" : "正在重试",
           failed: "没有发送成功",

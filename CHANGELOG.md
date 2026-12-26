@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- An open question stays answerable when the same turn also calls stay_quiet. A card whose call has already ended closes instead of failing the next click. An unreadable client-call list does not close those cards.
+
 ## [0.2.9] - 2026-12-25
 
 ### Added
