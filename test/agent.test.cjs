@@ -2746,7 +2746,8 @@ describe("personal agent", () => {
       kernel.pending(id, "send_message", { thread_id: "demo:room", text: "草稿" });
       kernel.pending(id, "remember", { kind: "rule", text: "周五不在" });
       await current.poll();
-      kernel.complete(id, "可见回答");
+      const waiting = kernel.runs.get(id);
+      waiting.summary = "可见回答";
       await current.poll();
       const question = current.snapshot().cards.find((card) => card.type === "question");
       const send = current.snapshot().cards.find((card) => card.type === "send");
@@ -5122,6 +5123,47 @@ describe("personal agent", () => {
         "remember needs kind about, rule, or log and a line of text",
       ]);
       assert.equal(kernel.runs.get(runId).status, "running");
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("keeps an ask_user card answerable when the same turn also stays quiet", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("先问再静默", "ask-then-quiet");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.pending(runId, "stay_quiet", {});
+      kernel.pending(runId, "ask_user", { questions: [{ prompt: "每天几点汇报？", options: ["每天 20:00"] }] });
+      await agent.poll();
+      const card = agent.snapshot().cards.find((item) => item.type === "question" && item.question_id?.startsWith("call-"));
+      assert.ok(card);
+      assert.equal(card.status, "open");
+      assert.equal(kernel.answers.some((item) => item.input.error === "this turn is already quiet"), false);
+      await agent.answer(card.id, [{ id: "q1", selected: ["每天 20:00"] }]);
+      assert.equal(agent.snapshot().cards.find((item) => item.id === card.id).status, "done");
+      assert.deepEqual(kernel.answers.at(-1).input.result, { answers: [{ id: "q1", selected: ["每天 20:00"] }] });
+      assert.equal(kernel.answers.at(-1).input.clientRequestId, `call-${card.question_id}`);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("closes a leftover question card after its call has already ended", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("问完就结束", "closed-ask");
+      const runId = kernel.starts[0].returned.run_id;
+      const call = kernel.pending(runId, "ask_user", { questions: [{ prompt: "继续吗？", options: ["继续"] }] });
+      await agent.poll();
+      const card = agent.snapshot().cards.find((item) => item.question_id === call.call_id);
+      assert.equal(card.status, "open");
+      kernel.settleCall(runId, call.call_id);
+      kernel.complete(runId, "已结束");
+      await agent.poll();
+      const closed = agent.snapshot().cards.find((item) => item.id === card.id);
+      assert.equal(closed.status, "expired");
+      assert.equal(closed.payload.notice, "这道题已经结束，不用再答");
     } finally {
       agent.close();
     }
@@ -8626,6 +8668,29 @@ describe("kernel http client", () => {
       assert.equal(current.snapshot().bubbles.some((bubble) => bubble.body.includes("另一条")), false);
     } finally {
       current.close();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it("does not treat an unreadable client-call list as empty", async () => {
+    const { createServer } = require("node:http");
+    const server = createServer((request, response) => {
+      response.setHeader("content-type", "application/json");
+      if (request.url === "/v1/me/client-calls") {
+        response.end(JSON.stringify({}));
+        return;
+      }
+      response.statusCode = 404;
+      response.end(JSON.stringify({ error: { code: "missing", message: "missing" } }));
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const kernel = createHttpKernel({
+        origin: `http://127.0.0.1:${server.address().port}`,
+        personalKey: "key",
+      });
+      await assert.rejects(() => kernel.listClientCalls(), /client calls are unreadable/);
+    } finally {
       await new Promise((resolve) => server.close(resolve));
     }
   });

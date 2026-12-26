@@ -408,12 +408,13 @@ export function createHttpKernel(options: {
     },
     listClientCalls: async () => {
       const body = asRecord(await call(request, origin, options.personalKey, "GET", "/v1/me/client-calls"));
-      return Array.isArray(body.calls)
-        ? body.calls.flatMap((item) => {
-          const call = pendingCallFrom(item);
-          return call ? [call] : [];
-        })
-        : [];
+      if (!Array.isArray(body.calls)) {
+        throw new KernelRequestError(502, "invalid_response", "client calls are unreadable");
+      }
+      return body.calls.flatMap((item) => {
+        const call = pendingCallFrom(item);
+        return call ? [call] : [];
+      });
     },
     listScheduleOperations: async (runId) => {
       const body = await call(
