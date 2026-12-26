@@ -110,7 +110,7 @@ export function projectEntry(input: {
   if (input.kind === "activity" && input.id.startsWith("b-st-")) {
     return {
       source_thread_id: input.threadId,
-      association: "unbound",
+      association: input.verified ? "bound" : "unbound",
       entry_kind: "status",
       delivery: "unverified",
       ...occurred,

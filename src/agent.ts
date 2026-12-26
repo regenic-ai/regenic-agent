@@ -896,8 +896,13 @@ export class PersonalAgent {
   /**
    * Saved activity and message facts on a run's source session.
    * A request id copied from the event can attach a fact to that request.
-   * Anything else stays a labeled source view. Text and time never decide this.
+   * A step with no matching request id can still attach to the one turn
+   * whose session window contains it. The message text does not decide this.
    * Neither kind starts a run or marks the turn complete.
+   * The first successful pass rereads each thread from the start so revisions
+   * already stored as separate steps collapse onto one bubble. The reread is
+   * oldest first: a later revision can carry a newer time, and that time alone
+   * would place the step on the next turn.
    */
   private async projectSourceActivities(): Promise<void> {
     const threads = new Set<string>();
@@ -907,20 +912,28 @@ export class PersonalAgent {
     }
     this.messages.reconcileBoundFacts();
     if (threads.size === 0) return;
+    const reread = this.store.meta("activity_steps_v4") !== "1";
+    let rereadOk = true;
     for (const threadId of threads) {
       let page;
       try {
-        page = await this.io(`activities:${threadId}`, () => this.kernel.listThreadActivities(threadId, this.sourceReadCursor(threadId)));
+        page = await this.io(`activities:${threadId}`, () => this.kernel.listThreadActivities(
+          threadId,
+          reread ? undefined : this.sourceReadCursor(threadId),
+          reread,
+        ));
       } catch {
+        rereadOk = false;
         continue;
       }
       this.store.transaction(() => {
-        for (const fact of page.facts) this.messages.showActivityFact(threadId, fact);
+        for (const fact of orderedFacts(page.facts)) this.messages.showActivityFact(threadId, fact);
         for (const status of page.statuses ?? []) this.messages.showThreadStatus(threadId, status);
         for (const message of page.messages) this.messages.showSourceMessage(threadId, message);
         if (page.cursor) this.store.setMeta(sourceCursorKey(threadId), JSON.stringify({ ...page.cursor, status: true }));
       });
     }
+    if (reread && rereadOk) this.store.setMeta("activity_steps_v4", "1");
     // An attributed line can still be intermediate. Keep recovery active.
     for (const run of this.store.runs()) {
       if (!this.pendingEmptyRun(run)) continue;
@@ -2812,11 +2825,28 @@ export class PersonalAgent {
     }
     const page = await this.io(`listItems:${run.run_id}:${run.items_cursor}`, () => this.kernel.listItems(run.run_id, run.items_cursor));
     if (page.items.length > 0 && page.cursor <= run.items_cursor) throw new Error("运行条目游标没有推进");
+    const stored = this.store.run(run.run_id) ?? run;
+    // A finished cursor does not replay items. A completion claim already stored
+    // while the turn still looked busy has to be read again from the tail.
+    if (page.items.length === 0 && run.items_cursor > 0 && !TERMINAL.has(stored.status)
+      && (stored.activity_state === "working" || (!stored.activity_state && stored.activity_seen === 1))) {
+      const lookback = Math.max(0, run.items_cursor - 100);
+      const tail = await this.io(`listItems:${run.run_id}:${lookback}`, () => this.kernel.listItems(run.run_id, lookback));
+      const refreshed = latestActivity(tail.items);
+      if (refreshed && refreshed !== stored.activity_state) {
+        return {
+          caughtUp: true,
+          token,
+          boundRequest: [...tail.items].reverse().map(sourceRequestId).find((item) => item) ?? null,
+          progress: null,
+          patch: { activity_state: refreshed },
+        };
+      }
+    }
     const source = page.items.map(sourceThreadId).find((item) => item);
     const boundRequest = [...page.items].reverse().map(sourceRequestId).find((item) => item) ?? null;
     const observed = page.items.some(transcriptShowsWork);
     const activity = latestActivity(page.items);
-    const stored = this.store.run(run.run_id) ?? run;
     const { summary, more } = collectResults(stored, page.items);
     const unresolved = page.items.some(sourceOutputUnresolved)
       && !summary
@@ -3772,6 +3802,15 @@ function latestItemTime(items: RunItemView[], stored: string | null): string | u
     if (!newest || Date.parse(item.created_at) > Date.parse(newest)) newest = item.created_at;
   }
   return newest && newest !== stored ? newest : undefined;
+}
+
+/** Oldest occurrence first, so a step is placed by the time it first appeared. */
+function orderedFacts<T extends { id: string; occurred_at?: string }>(facts: T[]): T[] {
+  return [...facts].sort((left, right) => {
+    const leftAt = left.occurred_at && Number.isFinite(Date.parse(left.occurred_at)) ? Date.parse(left.occurred_at) : 0;
+    const rightAt = right.occurred_at && Number.isFinite(Date.parse(right.occurred_at)) ? Date.parse(right.occurred_at) : 0;
+    return leftAt - rightAt || left.id.localeCompare(right.id);
+  });
 }
 
 /** The newest turn face on a page. An executor's finish claim outranks an earlier working transcript. */

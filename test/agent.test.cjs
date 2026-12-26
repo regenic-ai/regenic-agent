@@ -1173,7 +1173,8 @@ describe("personal agent", () => {
     await restarted.start();
     assert.equal(restarted.snapshot().activities[0].state, "working");
     assert.equal(restarted.snapshot().bubbles.some((bubble) => bubble.body.includes("内部内容")), false);
-    assert.equal(kernel.itemReads.at(-1).after, 1);
+    assert.equal(kernel.starts.length, 1);
+    assert.equal(kernel.itemReads.some((read) => read.runId === runId && read.after === 1), true);
     restarted.close();
   });
 
@@ -1930,6 +1931,42 @@ describe("personal agent", () => {
     agent.close();
   });
 
+  it("rechecks a caught-up run whose completion claim was stored while it still looked busy", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    try {
+      await agent.postMessage("做完了吗", "claim-stale");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.pushItem(runId, { seq: 1, kind: "transcript", body: { activity: "working" } });
+      kernel.pushItem(runId, {
+        seq: 2,
+        kind: "source",
+        body: { thread_id: "sess-stale", output: "unresolved", claimed_status: "completed" },
+      });
+      await agent.poll();
+      assert.equal(agent.snapshot().activities[0].state, "unresolved");
+      agent.close();
+      const { DatabaseSync } = require("node:sqlite");
+      const db = new DatabaseSync(join(dataDir, "agent.db"));
+      db.prepare("UPDATE runs SET activity_state = 'working' WHERE run_id = ?").run(runId);
+      db.prepare("DELETE FROM cards WHERE id = ?").run(`card-${runId}-unresolved`);
+      db.prepare("DELETE FROM bubbles WHERE id = ?").run(`b-${runId}-unresolved`);
+      db.close();
+      const restarted = new PersonalAgent({ dataDir, kernel, now: () => new Date("2026-12-16T07:00:00.000Z"), timeZone: "Asia/Shanghai" });
+      await restarted.start();
+      try {
+        await restarted.poll();
+        assert.equal(restarted.snapshot().activities[0].state, "unresolved");
+        assert.equal(restarted.snapshot().cards.some((card) => card.type === "unresolved" && card.status === "open"), true);
+        assert.equal(kernel.starts.length, 1);
+      } finally {
+        restarted.close();
+      }
+    } catch (error) {
+      agent.close();
+      throw error;
+    }
+  });
+
   it("lets a later completion claim end an earlier working transcript", async () => {
     const { agent, kernel } = await openAgent();
     await agent.postMessage("做完了吗", "claim-after-work");
@@ -2126,7 +2163,7 @@ describe("personal agent", () => {
       assert.match(page.answer, /SAY/);
       assert.match(page.answer, /完整回答/);
       assert.match(page.answer, /NOTE/);
-      assert.match(page.notice, /只能对话/);
+      assert.match(page.notice, /接不上助手的工具/);
     } finally {
       if (chrome) await chrome.close();
       await new Promise((resolve) => server.close(resolve));
@@ -2884,6 +2921,132 @@ describe("personal agent", () => {
     }
   });
 
+  it("keeps one bubble when the same source step is revised", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    try {
+      await agent.postMessage("看修订", "revise-step");
+      const id = kernel.starts[0].returned.run_id;
+      kernel.pushItem(id, { seq: 1, kind: "source", body: { thread_id: "sess-revise", output: "unresolved" } });
+      kernel.pushThreadEvent("sess-revise", {
+        record_class: "activity",
+        native_type: "thinkingMessage",
+        body_text: "先想一步",
+        event: {
+          id: "evt-think-1",
+          external_id: "cursor:agent.0.thinking.0",
+          ingested_at: "2026-12-16T07:00:01.000Z",
+          occurred_at: "2026-12-16T07:00:01.000Z",
+        },
+      });
+      kernel.pushThreadEvent("sess-revise", {
+        record_class: "activity",
+        native_type: "thinkingMessage",
+        body_text: "先想一步，再调用工具",
+        event: {
+          id: "evt-think-2",
+          external_id: "cursor:agent.0.thinking.0",
+          ingested_at: "2026-12-16T07:00:02.000Z",
+          occurred_at: "2026-12-16T07:00:02.000Z",
+        },
+      });
+      await agent.poll();
+      const steps = agent.snapshot().bubbles.filter((bubble) => bubble.kind === "activity" && bubble.body.includes("先想一步"));
+      assert.equal(steps.length, 1);
+      assert.equal(steps[0].body, "thinkingMessage · 先想一步，再调用工具");
+      assert.equal(steps[0].projection.association, "bound");
+      const { DatabaseSync } = require("node:sqlite");
+      const db = new DatabaseSync(join(dataDir, "agent.db"));
+      db.prepare(`INSERT INTO bubbles (id, role, kind, body, client_id, task_id, turn_state, note, client_request_id, steer_run_id, start_request, seq, created_at)
+        VALUES (?, 'system', 'activity', ?, NULL, NULL, 'done', NULL, NULL, NULL, NULL, NULL, ?)`).run(
+        "b-act-evt-think-2",
+        "thinkingMessage · 先想一步，再调用工具",
+        "2026-12-16T07:00:02.000Z",
+      );
+      db.prepare("DELETE FROM meta WHERE key = ?").run("activity_steps_v4");
+      db.close();
+      await agent.poll();
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.id === "b-act-evt-think-2"), false);
+      assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body.includes("先想一步")).length, 1);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("keeps a revised step on the turn where it first appeared", async () => {
+    let now = Date.parse("2026-12-16T07:00:00.000Z");
+    const { agent, kernel } = await openAgent(() => new Date(now));
+    try {
+      await agent.postMessage("先看文件", "step-first");
+      const first = kernel.starts[0].returned.run_id;
+      kernel.pushItem(first, { seq: 1, kind: "source", body: { thread_id: "sess-step-order", output: "unresolved" } });
+      await agent.poll();
+      kernel.complete(first, "三个文件");
+      await agent.poll();
+      now += 2000;
+      await agent.postMessage("再问午饭", "step-second");
+      const second = kernel.starts[1].returned.run_id;
+      kernel.pushItem(second, { seq: 1, kind: "source", body: { thread_id: "sess-step-order", output: "unresolved" } });
+      await agent.poll();
+      kernel.pushThreadEvent("sess-step-order", {
+        record_class: "activity",
+        native_type: "thinkingMessage",
+        body_text: "上一轮的思考修订",
+        event: {
+          id: "evt-step-late",
+          external_id: "cursor:agent.0.thinking.0",
+          ingested_at: "2026-12-16T07:00:03.000Z",
+          occurred_at: "2026-12-16T07:00:03.000Z",
+        },
+      });
+      kernel.pushThreadEvent("sess-step-order", {
+        record_class: "activity",
+        native_type: "thinkingMessage",
+        body_text: "上一轮的思考",
+        event: {
+          id: "evt-step-early",
+          external_id: "cursor:agent.0.thinking.0",
+          ingested_at: "2026-12-16T07:00:01.000Z",
+          occurred_at: "2026-12-16T07:00:01.000Z",
+        },
+      });
+      await agent.poll();
+      await agent.poll();
+      const firstBubble = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "step-first");
+      const secondBubble = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "step-second");
+      const step = agent.snapshot().bubbles.find((bubble) => bubble.kind === "activity" && bubble.body.includes("上一轮的思考"));
+      assert.equal(step.body, "thinkingMessage · 上一轮的思考修订");
+      assert.equal(step.created_at.startsWith(firstBubble.created_at), true);
+      assert.equal(step.created_at.startsWith(secondBubble.created_at), false);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("shows a session step on the turn whose window contains it", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("看步骤", "window-step");
+      const id = kernel.starts[0].returned.run_id;
+      kernel.pushItem(id, { seq: 1, kind: "source", body: { thread_id: "sess-window", output: "unresolved" } });
+      await agent.poll();
+      kernel.pushThreadEvent("sess-window", {
+        record_class: "activity",
+        native_type: "tool/call",
+        body_text: "shell",
+        event: { id: "evt-window-step", ingested_at: "2026-12-16T07:00:01.000Z", occurred_at: "2026-12-16T07:00:01.000Z" },
+      });
+      await agent.poll();
+      const step = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-act-evt-window-step");
+      assert.equal(step.projection.association, "bound");
+      assert.equal(step.body.includes("来源会话"), false);
+      kernel.complete(id, "做完了");
+      await agent.poll();
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.role === "agent" && bubble.body === "做完了"), true);
+    } finally {
+      agent.close();
+    }
+  });
+
   it("binds a NOTE when the request id arrives later", async () => {
     const { agent, kernel } = await openAgent();
     try {
@@ -3594,7 +3757,8 @@ describe("personal agent", () => {
     });
     await agent.poll();
     const rows = agent.snapshot().bubbles.filter((bubble) => bubble.kind === "activity");
-    assert.deepEqual(rows.map((bubble) => bubble.body), ["来源会话 · tool/call · Read", "来源会话 · message/delta · 这不是回答"]);
+    assert.deepEqual(rows.map((bubble) => bubble.body), ["tool/call · Read", "message/delta · 这不是回答"]);
+    assert.equal(rows.every((bubble) => bubble.projection.association === "bound"), true);
     assert.equal(rows.every((bubble) => bubble.role === "system"), true);
     assert.equal(rows[0].note, JSON.stringify({ path: "a.ts" }));
     assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.role === "agent" && bubble.body.includes("这不是回答")), false);
@@ -3628,7 +3792,7 @@ describe("personal agent", () => {
     await restarted.poll();
     assert.equal(restarted.snapshot().bubbles.some((bubble) => bubble.body.includes("下一步")), false);
     await restarted.poll();
-    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body === "来源会话 · plan · 下一步").length, 1);
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body === "plan · 下一步").length, 1);
     assert.equal(kernel.starts.length, 2);
     restarted.close();
   });
@@ -3655,7 +3819,7 @@ describe("personal agent", () => {
     assert.equal(status.body, "来源会话已结束");
     assert.equal(status.projection.entry_kind, "status");
     assert.equal(status.projection.turn_state, "ended");
-    assert.equal(status.projection.association, "unbound");
+    assert.equal(status.projection.association, "bound");
     agent.close();
 
     const { DatabaseSync } = require("node:sqlite");
@@ -3734,7 +3898,7 @@ describe("personal agent", () => {
     await agent.poll();
     const snapshot = agent.snapshot();
     assert.equal(snapshot.bubbles.filter((bubble) => bubble.body === "tool/call · Read").length, 1);
-    assert.equal(snapshot.bubbles.filter((bubble) => bubble.body === "来源会话 · tool/call · Write").length, 1);
+    assert.equal(snapshot.bubbles.filter((bubble) => bubble.body === "tool/call · Write").length, 1);
     const owned = snapshot.bubbles.find((bubble) => bubble.id === "b-src-evt-owned-msg");
     assert.equal(owned.role, "agent");
     assert.equal(owned.kind, "text");
@@ -3750,10 +3914,10 @@ describe("personal agent", () => {
     assert.ok(order.indexOf(first.id) < order.indexOf("b-act-evt-own"));
     assert.ok(order.indexOf("b-act-evt-own") < order.indexOf(second.id));
     const outside = snapshot.bubbles.find((bubble) => bubble.id === "b-act-evt-out");
-    assert.equal(outside.projection.association, "unbound");
+    assert.equal(outside.projection.association, "bound");
     assert.equal(outside.projection.source_thread_id, "sess-shared");
     assert.equal(outside.projection.entry_kind, "activity");
-    assert.equal(outside.created_at.startsWith(first.created_at), false);
+    assert.equal(outside.created_at.startsWith(second.created_at), true);
     assert.equal(other.projection.association, "unbound");
     assert.equal(other.projection.delivery, "unverified");
     assert.equal(owned.projection.association, "bound");
@@ -3772,7 +3936,7 @@ describe("personal agent", () => {
     const restarted = new PersonalAgent({ dataDir, kernel });
     await restarted.start();
     assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body === "tool/call · Read").length, 1);
-    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body === "来源会话 · tool/call · Write").length, 1);
+    assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body === "tool/call · Write").length, 1);
     assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.kind === "source" && bubble.body === "别人的句子").length, 1);
     assert.equal(kernel.starts.length, 2);
     restarted.close();
@@ -7796,7 +7960,11 @@ describe("kernel http client", () => {
     assert.match(html, /class="activity-fact"/);
     assert.match(html, /<details data-progress="[^"]+"><summary>/);
     assert.match(html, /activity-progress/);
-    assert.match(html, /<summary>进度<\/summary>/);
+    assert.match(html, /已处理/);
+    assert.match(html, /正在处理/);
+    assert.match(html, /quietStep/);
+    assert.match(html, /另有 /);
+    assert.match(html, /接不上助手的工具/);
     assert.match(html, /isShownAnswer/);
     assert.match(html, /entry_kind === "message"/);
     assert.match(html, /delivery === "shown"/);

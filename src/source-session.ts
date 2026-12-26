@@ -31,7 +31,7 @@ export function renderSourceSession(
   const TRIGGER_JOIN = 5 * 60000;
   const REPLY_GAP = 30 * 60000;
   const IDLE_GAP = 3 * 60 * 60000;
-  const noise = /(?:step\/(?:start|end)|delivery-accepted|job\/(?:registered|settled)|retry-started|assistant\/attempt)$/;
+  const noise = /(?:step\/(?:start|end)|delivery-accepted|job\/(?:registered|settled)|retry-started|assistant\/attempt)$|^(?:permission\/preset|sandbox\/mode|approval\/policy|agent\/inbox\/spliced|system\/message|user\/message|request\/header|request\/context|session\/title(?:-llm-request)?|assistant\/message)$/i;
   const when = (entry: Entry) => {
     const time = Date.parse(String((entry.projection && entry.projection.occurred_at) || ""));
     return Number.isFinite(time) ? time : null;

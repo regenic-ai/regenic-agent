@@ -171,7 +171,7 @@ ${AGENT_PAGE_CSS}  </style>
           </div>
         </section>
         <div class="notice" id="missing-executor" hidden role="status"><strong>还没有可用的 Agent。</strong>在「应用」中安装后，留下的消息会自动处理。</div>
-        <div class="notice" id="chat-only-executor" hidden role="status"><strong>这个执行器只能对话。</strong>发消息、后台任务和记忆需要支持客户端工具的执行器。</div>
+        <div class="notice" id="chat-only-executor" hidden role="status"><strong>这个执行器接不上助手的工具。</strong>提问、定时和记忆需要支持客户端工具的执行器。它自己的命令和检索仍可使用。</div>
         <main id="chat" aria-label="对话"></main>
       </div>
     </div>
@@ -194,6 +194,7 @@ ${AGENT_PAGE_CSS}  </style>
     const renderScheduleCard = ${renderScheduleCard.toString()};
     const renderSourceSession = ${renderSourceSession.toString()};
     const renderRich = ${renderRich.toString()};
+    const seenProgress = new Set();
     const chat = document.querySelector("#chat");
     const memory = document.querySelector("#memory");
     const executor = document.querySelector("#executor");
@@ -1070,12 +1071,12 @@ ${AGENT_PAGE_CSS}  </style>
     }
     /** Executor sessions that ran on their own. They are read here, never continued here. */
     function sourceGroups(bubbles) {
+      const owned = new Set((lastState.sessions || []).filter((session) => session.run_id && session.thread_id).map((session) => session.thread_id));
       const groups = [];
       for (const bubble of bubbles) {
         if (!isLoose(bubble)) continue;
-        const threadId = bubble.projection && bubble.projection.source_thread_id
-          ? bubble.projection.source_thread_id
-          : "";
+        const threadId = bubble.projection && bubble.projection.source_thread_id ? bubble.projection.source_thread_id : "";
+        if (threadId && owned.has(threadId)) continue;
         let group = groups.find((item) => item.threadId === threadId);
         if (!group) {
           group = { threadId: threadId, bubbles: [], title: "", prompt: "", reply: "", at: 0 };
@@ -1154,8 +1155,8 @@ ${AGENT_PAGE_CSS}  </style>
             else facts.push(bubbles[index]);
             index += 1;
           }
-          for (const answer of answers) html += renderBubble(answer, cards, activities);
           if (facts.length) html += renderSourceTrail(facts, false, "");
+          for (const answer of answers) html += renderBubble(answer, cards, activities);
           continue;
         }
         html += renderBubble(bubble, cards, activities);
@@ -1164,7 +1165,7 @@ ${AGENT_PAGE_CSS}  </style>
           for (const run of runs) {
             const agent = lastState.executors.find((entry) => entry.id === run.executor_id);
             const status = { completed: "已结束", cancelled: "已停止", failed: "未完成" }[run.status];
-            const link = run.thread_id
+            const link = run.thread_id && !(bubbles[index + 1] && isBoundProgress(bubbles[index + 1]))
               ? '<button type="button" class="quiet" data-act="thread" data-thread="' + escapeAttr(run.thread_id) + '">查看执行会话</button>' : "";
             const retry = run.status === "failed"
               ? '<button type="button" class="quiet" data-act="restore-draft" data-bubble="' + escapeAttr(bubble.id) + '">填回草稿</button>' : "";
@@ -1187,6 +1188,40 @@ ${AGENT_PAGE_CSS}  </style>
         && bubble.projection.entry_kind === "message"
         && bubble.projection.delivery === "shown";
     }
+    function turnLive(group) {
+      const thread = group[0] && group[0].projection ? group[0].projection.source_thread_id : "";
+      const session = (lastState.sessions || []).find((item) => item.run_id && item.thread_id === thread);
+      if (!session) return false;
+      const activity = (lastState.activities || []).find((item) => item.bubble_id === session.bubble_id);
+      return Boolean(activity && activity.state !== "ended" && activity.state !== "failed");
+    }
+    function nativeOf(item) {
+      const text = item.body && item.body.indexOf("来源会话 · ") === 0 ? item.body.slice("来源会话 · ".length) : (item.body || "");
+      return (item.projection && item.projection.native_type) || String(text).split(" · ")[0] || "";
+    }
+    function quietStep(item) {
+      if (!item || item.kind !== "activity") return false;
+      if (item.projection && item.projection.entry_kind === "status") return true;
+      const native = nativeOf(item);
+      return /^(?:permission\\/preset|sandbox\\/mode|approval\\/policy|agent\\/inbox\\/spliced|system\\/message|user\\/message|request\\/header|request\\/context|session\\/title(?:-llm-request)?|assistant\\/message)$/i.test(native)
+        || /(?:step\\/(?:start|end)|delivery-accepted|job\\/(?:registered|settled)|retry-started|assistant\\/attempt)$/.test(native);
+    }
+    function stepLabel(item) {
+      const text = item.body && item.body.indexOf("来源会话 · ") === 0 ? item.body.slice("来源会话 · ".length) : (item.body || "");
+      const native = nativeOf(item);
+      if (!/^(thinking(Message)?|reasoning)$/i.test(native) || text.length <= 72) return text;
+      return text.slice(0, 72) + "…";
+    }
+    function progressSummary(group) {
+      const count = group.filter((item) => item.kind === "activity" && !quietStep(item)).length;
+      const state = turnLive(group) ? "正在处理" : "已处理";
+      return count ? state + " · " + count + " 步" : state;
+    }
+    function progressOpen(key, group) {
+      if (seenProgress.has(key)) return "";
+      seenProgress.add(key);
+      return turnLive(group) ? " open" : "";
+    }
     function renderSourceTrail(group, quoted, threadId) {
       const message = group.find((item) => item.kind === "source");
       const boundRecord = message && message.projection && message.projection.display === "record";
@@ -1203,22 +1238,29 @@ ${AGENT_PAGE_CSS}  </style>
           : (quoted ? "执行记录" : "");
       const answers = [];
       const facts = [];
+      let hidden = 0;
       for (const item of group) {
         if (item.kind === "activity") {
           const text = item.body.indexOf("来源会话 · ") === 0 ? item.body.slice("来源会话 · ".length) : item.body;
-          const native = item.projection?.native_type || text.split(" · ")[0];
-          if (item.projection?.entry_kind === "status" || /^(thinking(Message)?|reasoning)$/i.test(native)) continue;
-          facts.push(item.note
-            ? '<div class="activity-fact"><details data-progress="' + escapeAttr(item.id) + '"><summary>' + escapeText(text) + '</summary><pre>' + escapeText(item.note) + '</pre></details></div>'
-            : '<div class="activity-fact">' + escapeText(text) + '</div>');
+          const native = nativeOf(item);
+          if (quietStep(item) || (quoted && /^(thinking(Message)?|reasoning)$/i.test(native))) {
+            if (item.projection?.entry_kind !== "status") hidden += 1;
+            continue;
+          }
+          const label = stepLabel(item);
+          const detail = item.note || (label !== text ? text : "");
+          facts.push(detail
+            ? '<div class="activity-fact"><details data-progress="' + escapeAttr(item.id) + '"><summary>' + escapeText(label) + '</summary><pre>' + escapeText(detail) + '</pre></details></div>'
+            : '<div class="activity-fact">' + escapeText(label) + '</div>');
         } else if (item.body) {
           answers.push('<div class="source-body">' + rich(item.body) + '</div>');
         }
       }
+      if (hidden) facts.push('<div class="activity-fact is-hidden-count">另有 ' + hidden + ' 条底层记录</div>');
       const factLines = facts.join("");
       const progressKey = "activity:" + group[0].id;
       const progress = factLines
-        ? '<details class="activity-progress" data-progress="' + escapeAttr(progressKey) + '"><summary>进度</summary>' + factLines + '</details>'
+        ? '<details class="activity-progress" data-progress="' + escapeAttr(progressKey) + '"' + (quoted ? "" : progressOpen(progressKey, group)) + '><summary>' + escapeText(quoted ? "进度" : progressSummary(group)) + '</summary>' + factLines + '</details>'
         : "";
       const record = boundRecord
         ? boundNotes.map((item) => '<details class="raw-record" data-progress="' + escapeAttr(item.id) + '"><summary>原始记录</summary><pre>' + escapeText(item.note) + "</pre></details>").join("")
