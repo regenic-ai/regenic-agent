@@ -2172,7 +2172,7 @@ describe("personal agent", () => {
       assert.equal(page.caption.includes("未归属到某一轮"), false);
       assert.equal(page.inChat, false);
       assert.equal(page.chat.includes("别人的句子"), false);
-      assert.match(page.loose, /执行记录/);
+      assert.match(page.loose, /来源会话记录/);
       assert.match(page.loose, /别人的句子/);
     } finally {
       if (chrome) await chrome.close();
@@ -3517,6 +3517,51 @@ describe("personal agent", () => {
     await restarted.poll();
     assert.equal(restarted.snapshot().bubbles.filter((bubble) => bubble.body === "来源会话 · plan · 下一步").length, 1);
     assert.equal(kernel.starts.length, 2);
+    restarted.close();
+  });
+
+  it("projects thread status and rereads a cursor that never copied it", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.postMessage("查一下", "status-facts");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.pushItem(runId, { seq: 1, kind: "source", body: { thread_id: "sess-status", output: "unresolved" } });
+    kernel.pushThreadEvent("sess-status", {
+      record_class: "status",
+      native_type: "turn/end",
+      turn: { state: "ended", ok: true },
+      event: { id: "evt-status", ingested_at: "2026-12-18T02:02:00.000Z", occurred_at: "2026-12-18T02:02:00.000Z" },
+    });
+    kernel.pushThreadEvent("sess-status", {
+      record_class: "activity",
+      native_type: "tool/call",
+      body_text: "Read",
+      event: { id: "evt-tool", ingested_at: "2026-12-18T02:03:00.000Z", occurred_at: "2026-12-18T02:03:00.000Z" },
+    });
+    await agent.poll();
+    const status = agent.snapshot().bubbles.find((bubble) => bubble.id === "b-st-evt-status");
+    assert.equal(status.body, "来源会话已结束");
+    assert.equal(status.projection.entry_kind, "status");
+    assert.equal(status.projection.turn_state, "ended");
+    assert.equal(status.projection.association, "unbound");
+    agent.close();
+
+    const { DatabaseSync } = require("node:sqlite");
+    const db = new DatabaseSync(join(dataDir, "agent.db"));
+    db.prepare("DELETE FROM bubbles WHERE id = ?").run("b-st-evt-status");
+    db.prepare("DELETE FROM meta WHERE key = ?").run("fact_bind:b-st-evt-status");
+    db.prepare("UPDATE meta SET value = ? WHERE key = ?").run(
+      JSON.stringify({ at: "2026-12-18T02:03:00.000Z", id: "evt-tool" }),
+      "source_cursor:sess-status",
+    );
+    db.close();
+
+    const restarted = new PersonalAgent({ dataDir, kernel });
+    const readsBefore = kernel.activityReads.length;
+    await restarted.start();
+    await restarted.poll();
+    const restored = restarted.snapshot().bubbles.find((bubble) => bubble.id === "b-st-evt-status");
+    assert.equal(restored.body, "来源会话已结束");
+    assert.equal(kernel.activityReads.slice(readsBefore).some((read) => read.threadId === "sess-status" && read.after === null), true);
     restarted.close();
   });
 

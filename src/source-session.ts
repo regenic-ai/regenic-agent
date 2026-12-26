@@ -82,8 +82,8 @@ export function renderSourceSession(
     return text.split(" · ")[0] || "";
   };
   const isTool = (entry: Entry) => /^(?:tool[/_]?call|tool)$/i.test(nativeOf(entry));
-  const isRetry = (entry: Entry) => nativeOf(entry) === "llm/retry" || /llm\/retry$/.test(entry.body);
-  const isNoise = (entry: Entry) => noise.test(nativeOf(entry)) || noise.test(entry.body);
+  const isRetry = (entry: Entry) => nativeOf(entry) === "llm/retry";
+  const isNoise = (entry: Entry) => noise.test(nativeOf(entry));
   const turnOf = (entry: Entry) => entry.projection && (entry.projection.turn_state === "open" || entry.projection.turn_state === "ended")
     ? entry.projection.turn_state
     : "";
@@ -122,7 +122,7 @@ export function renderSourceSession(
       continue;
     }
     if (entry.kind === "activity") {
-      if (run.replies.length && /user\/message/.test(entry.body)) begin();
+      if (run.replies.length && nativeOf(entry) === "user/message") begin();
       run.steps.push(entry);
       touch(entry);
       continue;
