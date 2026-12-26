@@ -5149,6 +5149,59 @@ describe("personal agent", () => {
     }
   });
 
+  it("shows the reply that follows an answered question under that question", async () => {
+    let clock = new Date("2026-12-18T03:00:00.000Z");
+    const { agent, kernel } = await openAgent(() => clock);
+    try {
+      await agent.postMessage("每天总结进展", "answered-follow-up");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.pushItem(runId, {
+        seq: 1,
+        kind: "source",
+        body: { thread_id: "sess-ask", output: "unresolved", claimed_status: "completed", request_id: "prompt-ask" },
+      });
+      kernel.pending(runId, "ask_user", { questions: [{ prompt: "每天几点汇报？", options: ["18:00"] }] });
+      await agent.poll();
+      const card = agent.snapshot().cards.find((item) => item.type === "question" && item.question_id?.startsWith("call-"));
+      assert.equal(card.status, "open");
+      kernel.pushThreadEvent("sess-ask", {
+        record_class: "utterance",
+        purpose: "message",
+        kind: "assistant",
+        direction: "inbound",
+        body_text: "请确认时间",
+        event: { id: "evt-before", ingested_at: "2026-12-18T03:01:00.000Z", occurred_at: "2026-12-18T03:01:00.000Z" },
+      });
+      await agent.poll();
+      clock = new Date("2026-12-18T03:05:00.000Z");
+      await agent.answer(card.id, [{ id: "q1", selected: ["18:00"] }]);
+      assert.equal(agent.snapshot().cards.find((item) => item.id === card.id).status, "done");
+      kernel.pushThreadEvent("sess-ask", {
+        record_class: "utterance",
+        purpose: "message",
+        kind: "assistant",
+        direction: "inbound",
+        body_text: "已创建每日 18:00 的定时任务",
+        event: { id: "evt-after", ingested_at: "2026-12-18T03:06:00.000Z", occurred_at: "2026-12-18T03:06:00.000Z" },
+      });
+      await agent.poll();
+      const snapshot = agent.snapshot();
+      const before = snapshot.bubbles.find((bubble) => bubble.id === "b-src-evt-before");
+      assert.equal(before.kind, "source");
+      assert.equal(before.projection.association, "unbound");
+      const after = snapshot.bubbles.find((bubble) => bubble.id === "b-src-evt-after");
+      assert.equal(after.kind, "text");
+      assert.equal(after.role, "agent");
+      assert.equal(after.projection.association, "bound");
+      assert.equal(after.projection.delivery, "shown");
+      assert.equal(after.created_at.startsWith(snapshot.bubbles.find((bubble) => bubble.id === card.bubble_id).created_at), true);
+      const order = snapshot.bubbles.map((bubble) => bubble.id);
+      assert.ok(order.indexOf(card.bubble_id) < order.indexOf("b-src-evt-after"));
+    } finally {
+      agent.close();
+    }
+  });
+
   it("closes a leftover question card after its call has already ended", async () => {
     const { agent, kernel } = await openAgent();
     try {

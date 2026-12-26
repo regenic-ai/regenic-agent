@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - An open question stays answerable when the same turn also calls stay_quiet. A card whose call has already ended closes instead of failing the next click. An unreadable client-call list does not close those cards.
+- A reply the Agent writes after you answer its question shows under that question. It used to be stored as an unbound source line and hidden from the chat.
 
 ## [0.2.9] - 2026-12-25
 

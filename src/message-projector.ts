@@ -411,7 +411,9 @@ export class MessageProjector {
     if (this.store.meta(`fact_text:${id}`) !== message.text) this.store.setMeta(`fact_text:${id}`, message.text);
     const existing = this.store.bubble(id);
     if (this.store.meta(`rendered:${id}`) === "1") return;
-    const associated = message.speaker === "assistant" && this.requestOwned(threadId, message.request_id);
+    const requested = message.speaker === "assistant" && this.requestOwned(threadId, message.request_id);
+    const answered = message.speaker === "assistant" && !requested ? this.answeredQuestion(threadId, message.occurred_at) : null;
+    const associated = requested || answered !== null;
     this.rememberFact(id, threadId, message.request_id, message.occurred_at, message.speaker);
     const visible = { body: message.text.replace(/\r\n/g, "\n").trim(), detail: null as string | null };
     if (this.store.meta(`fact_verified:${id}`) === "1") {
@@ -422,7 +424,7 @@ export class MessageProjector {
       return;
     }
     const at = this.factAt(
-      associated && message.request_id ? this.bubbleForRequest(message.request_id, threadId) : null,
+      requested && message.request_id ? this.bubbleForRequest(message.request_id, threadId) : answered,
       message.occurred_at,
       message.id,
     )
@@ -536,6 +538,28 @@ export class MessageProjector {
     return found;
   }
 
+  /**
+   * The answered question an untagged reply continues.
+   * The executor gets the answer as a new message, so its reply copies no request id.
+   * It belongs after the latest question of this turn answered before it,
+   * until another turn starts on this session.
+   * Cards answered before this was recorded use the run's last item time.
+   */
+  private answeredQuestion(threadId: string, occurredAt: string | undefined): BubbleRecord | null {
+    const run = this.windowRun(threadId, occurredAt);
+    if (!run || !occurredAt) return null;
+    const at = Date.parse(occurredAt);
+    let found: { bubble: BubbleRecord; answered: number } | null = null;
+    for (const card of this.store.cards()) {
+      if (card.run_id !== run.run_id || card.type !== "question" || card.status !== "done") continue;
+      const answered = Date.parse(this.store.meta(`answered_at:${card.id}`) ?? run.last_item_at ?? "");
+      if (!Number.isFinite(answered) || answered > at) continue;
+      const bubble = this.store.bubble(card.bubble_id);
+      if (bubble && (!found || answered >= found.answered)) found = { bubble, answered };
+    }
+    return found?.bubble ?? null;
+  }
+
   /** Remember which request a saved fact copied, so a later run item can attach it. */
   private rememberFact(
     id: string,
@@ -601,7 +625,9 @@ export class MessageProjector {
       const step = bubble.id.startsWith("b-act-") || bubble.id.startsWith("b-st-");
       const anchor = step
         ? this.factAnchor(thread, requestId, occurredAt)
-        : requestId && this.requestOwned(thread, requestId) ? this.bubbleForRequest(requestId, thread) : null;
+        : requestId && this.requestOwned(thread, requestId)
+          ? this.bubbleForRequest(requestId, thread)
+          : speaker === "assistant" ? this.answeredQuestion(thread, occurredAt) : null;
       const owned = anchor !== null;
       const when = occurredAt && Number.isFinite(Date.parse(occurredAt)) ? occurredAt : "";
       const at = anchor ? `${anchor.created_at}/${when}/${eventId}` : bubble.created_at;

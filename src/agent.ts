@@ -490,6 +490,7 @@ export class PersonalAgent {
             ?? (questionId.startsWith("call-") ? `call-${questionId}` : `ans-${card.id}-${this.createId()}`);
           const runId = card.run_id;
           this.store.updateCard(card.id, { status: "submitting", client_request_id: requestId });
+          if (!this.store.meta(`answered_at:${card.id}`)) this.store.setMeta(`answered_at:${card.id}`, this.now().toISOString());
           try {
             if (questionId.startsWith("call-")) {
               this.store.setMeta(`call:${questionId}`, JSON.stringify({ result: { answers: combined } }));
