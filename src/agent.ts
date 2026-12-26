@@ -61,7 +61,7 @@ import {
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 const RELEASED = new Set(["released", "left"]);
 const APPLY_WAIT_NOTE = "结果还没写完，正在重试";
-const START_WAIT_NOTE = "还没发出去，正在重试";
+const START_WAIT_NOTE = "正在确认是否已开始";
 const SEND_UNCONFIRMED_NOTE = "结果还没确认，先看原会话";
 const UNCONFIRMED_SEND = new Set(["send_uncertain", "send_recovery_unavailable"]);
 
@@ -2025,11 +2025,10 @@ export class PersonalAgent {
       if (continueRequest) this.reopenContinueCard(request, message);
       return;
     }
-    const detail = error instanceof Error && error.message ? error.message : "连接中断";
     const uncertain = error instanceof KernelRequestError && error.code === "execution_start_uncertain";
     const note = uncertain && error instanceof KernelRequestError
       ? startErrorMessage(error)
-      : `${START_WAIT_NOTE}：${detail}`;
+      : START_WAIT_NOTE;
     this.committer.reconcilingStart(current.id, note, true);
   }
 
@@ -2816,11 +2815,7 @@ export class PersonalAgent {
     const source = page.items.map(sourceThreadId).find((item) => item);
     const boundRequest = [...page.items].reverse().map(sourceRequestId).find((item) => item) ?? null;
     const observed = page.items.some(transcriptShowsWork);
-    const transcript = [...page.items].reverse().map(transcriptActivityState).find((item) => item);
-    const claim = [...page.items].reverse().map(sourceClaim).find((item) => item);
-    const activity = claim === "failed" && transcript !== "working" && transcript !== "awaiting_user"
-      ? "failed"
-      : transcript;
+    const activity = latestActivity(page.items);
     const stored = this.store.run(run.run_id) ?? run;
     const { summary, more } = collectResults(stored, page.items);
     const unresolved = page.items.some(sourceOutputUnresolved)
@@ -3777,6 +3772,18 @@ function latestItemTime(items: RunItemView[], stored: string | null): string | u
     if (!newest || Date.parse(item.created_at) > Date.parse(newest)) newest = item.created_at;
   }
   return newest && newest !== stored ? newest : undefined;
+}
+
+/** The newest turn face on a page. An executor's finish claim outranks an earlier working transcript. */
+function latestActivity(items: RunItemView[]): string | undefined {
+  for (const item of [...items].reverse()) {
+    const claim = sourceClaim(item);
+    if (claim === "failed") return "failed";
+    if (claim === "completed") return "ended";
+    const transcript = transcriptActivityState(item);
+    if (transcript) return transcript;
+  }
+  return undefined;
 }
 
 function frontActivity(run: RunRecord, waiting: boolean): "pending" | "working" | "waiting" | "unresolved" | "ended" | "failed" {

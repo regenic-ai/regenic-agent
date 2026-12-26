@@ -1930,6 +1930,25 @@ describe("personal agent", () => {
     agent.close();
   });
 
+  it("lets a later completion claim end an earlier working transcript", async () => {
+    const { agent, kernel } = await openAgent();
+    await agent.postMessage("做完了吗", "claim-after-work");
+    const runId = kernel.starts[0].returned.run_id;
+    kernel.pushItem(runId, { seq: 1, kind: "transcript", body: { activity: "working" } });
+    await agent.poll();
+    assert.equal(agent.snapshot().activities[0].state, "working");
+    kernel.pushItem(runId, {
+      seq: 2,
+      kind: "source",
+      body: { thread_id: "sess-after-work", output: "unresolved", claimed_status: "completed" },
+    });
+    await agent.poll();
+    assert.equal(agent.snapshot().activities[0].state, "unresolved");
+    assert.equal(agent.snapshot().cards.some((card) => card.type === "unresolved" && card.status === "open"), true);
+    assert.equal(kernel.starts.length, 1);
+    agent.close();
+  });
+
   it("waits for the first update before offering decisions on a newly bound source", async () => {
     let now = Date.parse("2026-12-16T07:00:00.000Z");
     const { agent, kernel } = await openAgent(() => new Date(now));
@@ -4944,6 +4963,17 @@ describe("personal agent", () => {
     }
   });
 
+  it("sends client tools with a front turn when Core and the executor support them", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("问我一个问题", "front-tools");
+      const names = (kernel.starts[0].clientTools ?? []).map((tool) => tool.name);
+      assert.equal(names.includes("ask_user"), true);
+    } finally {
+      agent.close();
+    }
+  });
+
   it("does not declare client tools when Core lacks the capability", async () => {
     const { agent, kernel } = await openAgent();
     kernel.clientTools = async () => false;
@@ -5880,7 +5910,7 @@ describe("personal agent", () => {
       const second = agent.snapshot().bubbles.find((bubble) => bubble.client_id === "c2");
       assert.equal(second.turn_state, "reconciling");
       assert.equal(second.waiting_reason, "reconciling");
-      assert.match(second.note, /还没发出去，正在重试/);
+      assert.equal(second.note, "正在确认是否已开始");
       const saved = kernel.starts[1].task;
       await writeFile(join(dataDir, "rules.md"), "临时改掉的规则\n");
       await agent.switchExecutor("inst-b");
