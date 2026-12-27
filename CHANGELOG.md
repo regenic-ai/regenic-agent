@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.12] - 2026-12-26
 
 ### Added
 
@@ -14,11 +14,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- An open question stays answerable when the same turn also calls stay_quiet. A card whose call has already ended closes instead of failing the next click. An unreadable client-call list does not close those cards.
 - A reply the Agent writes after you answer its question shows under that question. It used to be stored as an unbound source line and hidden from the chat.
 - Accepted follow-ups stay with their original turn. Earlier replies from matching executor turns can be expanded separately from the final answer.
 - Reading a conversation or an expanded execution log no longer jumps back to the start when older steps arrive or you return from another chat or Memory.
 - Tool steps that arrive after the answer stay with that turn's execution record, instead of appearing as a second record under the reply.
+
+## [0.2.11] - 2026-12-26
+
+### Fixed
+
+- An open question stays answerable when the same turn also calls stay_quiet. A card whose call has already ended closes instead of failing the next click. An unreadable client-call list does not close those cards.
+
+## [0.2.10] - 2026-12-26
+
+### Added
+
+- A live chat turn has a 停止 button. The turn ends when the kernel confirms the stop, and shows 正在停止 until then.
+- Each turn links to its execution session when one is available.
+- Failed turns offer an editable draft on the original Agent. Restoring the draft does not send it.
+
+### Changed
+
+- Unbound source records keep their native type and thread status. The chat no longer infers running or failed from age.
+- Turns stay on the Agent and conversation they started on, including delayed desktop delivery and journal replay.
+- Front turns send client tools. A later completion claim can end a turn that still looked busy.
+- Revised source steps stay on the turn where they first appeared. The chat fold counts tool steps only.
+- Progress uses observed states and timestamps.
+
+### Fixed
+
+- Decision cards wait until a bound request has its first update.
+- The executor selector waits until it is mounted before checking its value.
 
 ## [0.2.9] - 2026-12-25
 

@@ -5,7 +5,25 @@ const { mkdtemp, readFile, readdir, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { describe, it } = require("node:test");
-const { PersonalAgent } = require("../dist/agent");
+const { PersonalAgent, orderConversationResults } = require("../dist/agent");
+
+it("shows answered cards and their attached messages before the final reply without changing stored order", () => {
+  const rows = ["u", "final", "queued", "first", "interim", "second", "other"].map((id, i) => ({
+    id, conversation_id: "one", created_at: ["a", "a/result/1/0", "b", "c", "c/1", "d", "e"][i],
+    kind: id === "final" ? "text" : "card", role: "agent",
+  }));
+  const cards = ["first", "second", "other"].map(bubble_id => ({
+    type: "question", status: "done", run_id: bubble_id === "other" ? "other" : "r", bubble_id,
+  }));
+  const runs = [{ role: "front", status: "completed", run_id: "r", bubble_id: "u" }];
+  assert.deepEqual(orderConversationResults(rows, runs, cards).map(b => b.id),
+    ["u", "first", "interim", "second", "final", "queued", "other"]);
+  assert.equal(rows[1].id, "final");
+  runs[0].last_item_at = "2026-01-01T12:00:00Z";
+  rows.push({ id: "later", conversation_id: "one", created_at: "d/2026-01-01T10:01:00Z/id", role: "agent", kind: "text" });
+  assert.deepEqual(orderConversationResults(rows, runs, cards).map(b => b.id),
+    ["u", "first", "interim", "final", "second", "later", "queued", "other"]);
+});
 const { selectExecutor } = require("../dist/capabilities");
 const { createHttpKernel, KernelRequestError } = require("../dist/kernel");
 const { dropStoredOutgoing, readOutgoing, rememberOutgoing } = require("../dist/outbox");
@@ -33,6 +51,19 @@ describe("personal agent", () => {
     assert.match(renderRich("| A | B |\n| --- | --- |\n| 1 | 2 |\n\n**测试**", escape, escape),
       /<\/table><\/div>\n<strong>测试<\/strong>$/);
     assert.match(renderRich("```sh\npnpm test\n```", escape, escape), /data-act="copy-code"/);
+  });
+
+  it("keeps escaped pipes and inline code inside their table cells", () => {
+    const { renderRich } = require("../dist/rich-text");
+    const escape = text => String(text).replaceAll("<", "&lt;");
+    const html = renderRich([
+      "| A \\| B | C |", "| --- | --- |",
+      "| `x \\| y` | `a || b` |", "| | a \\| b |", "| `<tag> | x` | end |",
+    ].join("\n"), escape, escape);
+    assert.ok(html.includes("<th>A | B</th><th>C</th>"));
+    assert.ok(html.includes("<td><code>x | y</code></td><td><code>a || b</code></td>"));
+    assert.ok(html.includes("<td></td><td>a | b</td>"));
+    assert.ok(html.includes("<td><code>&lt;tag> | x</code></td><td>end</td>"));
   });
 
   it("sends a spoken daily request through a normal run when schedule tools are available", async () => {
@@ -2215,7 +2246,7 @@ describe("personal agent", () => {
         }
         assert.fail("chat did not settle: " + condition);
       };
-      await waitFor(`document.querySelector(".turn-time")?.textContent === "用时 18秒"`);
+      await waitFor(`document.querySelector(".activity-progress > summary .turn-time")?.textContent === "用时 18秒"`);
       assert.equal(await chrome.evaluate(`document.querySelectorAll(".activity-progress").length`), 1);
       assert.equal(await chrome.evaluate(`document.querySelector("#chat").innerText.indexOf("执行记录") < document.querySelector("#chat").innerText.indexOf("pnpm test")`), true);
       assert.equal(await chrome.evaluate(`document.querySelector('[data-message="u1"]')?.closest(".msg")?.querySelector('[data-act="edit-message"]') != null`), true);
@@ -2226,6 +2257,74 @@ describe("personal agent", () => {
     } finally {
       if (chrome) await chrome.close();
       await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it("limits waiting feedback to the run executor and chain", () => {
+    const { ConversationLoop } = require("../dist/conversation-loop");
+    const changes = [];
+    const store = {
+      blockedPending: () => [],
+      run: () => ({ executor_id: "e", chain_id: "a" }),
+      bubbles: () => [["e", "a"], ["e", "b"], ["f", "a"]].map(([executor, chain]) => ({
+        id: executor + chain, role: "user", turn_state: "pending",
+        target_executor_id: executor, target_chain_id: chain,
+      })),
+      updateBubble: (id) => changes.push(id),
+    };
+    new ConversationLoop({ store }).markWaiting("r", "unconfirmed");
+    assert.deepEqual(changes, ["ea"]);
+  });
+
+  browserIt("keeps executor, queue and title in place when archive gains focus", async () => {
+    const { createServer } = require("node:http");
+    const title = "同名的长对话".repeat(8);
+    const label = "测试执行器".repeat(8);
+    const state = {
+      active_conversation: "a", executor_id: "one",
+      conversations: [
+        { id: "a", title, executor_id: "one" },
+        { id: "b", title, executor_id: "two", running: true },
+      ],
+      executors: [{ id: "one", label: "One" }, { id: "two", label }],
+      bubbles: [{ id: "q", conversation_id: "b", role: "user", kind: "text", body: "下一条", turn_state: "pending" }],
+      activities: [], sessions: [], tasks: [], cards: [], memory: { about: "", rules: "", log: "" },
+    };
+    const server = createServer((req, res) => {
+      if (req.url === "/api/state") return res.end(JSON.stringify(state));
+      res.setHeader("content-type", "text/html; charset=utf-8");
+      res.end(agentPageHtml());
+    });
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    let chrome;
+    try {
+      chrome = await openChrome(`http://127.0.0.1:${server.address().port}/`);
+      await waitForComposer(chrome);
+      const rows = await chrome.evaluate(`[...document.querySelectorAll("#threads .side-item")].map(row => {
+        const button = row.querySelector('[data-nav="chat"]');
+        const archive = row.querySelector(".item-action");
+        const executor = button.querySelector(".item-executor");
+        const boxes = () => [...button.children].map(el => {
+          const { left, right } = el.getBoundingClientRect();
+          return [left, right];
+        });
+        const before = boxes();
+        archive.focus();
+        const after = boxes();
+        return {
+          label: executor.title, queue: button.querySelector(".queue-count")?.textContent || "",
+          stable: JSON.stringify(before) === JSON.stringify(after),
+          visible: document.activeElement === archive && getComputedStyle(archive).opacity === "1"
+            && after.every(([left, right]) => left < right && right <= archive.getBoundingClientRect().left),
+        };
+      })`);
+      assert.deepEqual(rows, [
+        { label: "One", queue: "", stable: true, visible: true },
+        { label, queue: "排队 1", stable: true, visible: true },
+      ]);
+    } finally {
+      if (chrome) await chrome.close();
+      await new Promise(resolve => server.close(resolve));
     }
   });
 
@@ -2290,6 +2389,10 @@ describe("personal agent", () => {
         assert.ok(Math.abs(top - initial[0]) <= 1, `trail moved from ${initial[0]} to ${top}`);
         assert.equal(logTop, initial[1]);
       };
+      state.bubbles.push({ id: "question", role: "agent", conversation_id: "a", kind: "card", body: "选择范围" });
+      state.cards.push({ id: "card", bubble_id: "question", type: "question", status: "open",
+        payload: { source: "run", items: [{ id: "scope", prompt: "范围", options: ["One", "Two"] }] } });
+      await evaluate(`await refresh(); $('[value="Two"]').click(); return true;`);
       state.bubbles.splice(2, 0, step(-1));
       state.bubbles[0].body += "补录\n".repeat(10);
       assertPosition(await evaluate("await refresh(); return position();"));
@@ -2301,7 +2404,15 @@ describe("personal agent", () => {
       state.activities = [];
       state.bubbles[1].turn_state = "done";
       state.sessions[0].status = "completed";
+      state.conversations.reverse();
+      assert.equal(await evaluate(`
+        const before = $('#threads [data-id="a"]');
+        await refresh();
+        return before === $('#threads button') && !!before.querySelector('.item-pending');
+      `), true);
       assertPosition(await evaluate(`await openChat("a", false); return position();`));
+      assert.equal(await evaluate(`return !!$('#threads [data-id="a"] .unread-reply');`), false);
+      assert.equal(await evaluate(`return $('[value="Two"]').checked && !$('[data-act="answer"]').disabled;`), true);
       assert.equal(await evaluate(`return $("#draft").value;`), "补充说明\n".repeat(4));
       assert.equal(await evaluate(`return $("#jump-latest").dataset.label;`), "有新回复");
       assertPosition(await evaluate(`
@@ -2321,6 +2432,32 @@ describe("personal agent", () => {
           clipped: $('[data-message="reply"]').getBoundingClientRect().bottom - panel.getBoundingClientRect().bottom };
       `);
       assert.ok(latest.hidden && latest.distance <= 1 && latest.clipped <= 0, JSON.stringify(latest));
+      state.bubbles.push({ ...message("other-reply", "后台完成"), conversation_id: "b" });
+      assert.equal(await evaluate(`await refresh(); return !!$('#threads [data-id="b"] .unread-reply');`), true);
+      assert.equal(await evaluate(`await openChat("b", false); return !!$('#threads .unread-reply');`), false);
+      // An unsent message only blocks subsequent submissions in its own chat.
+      assert.deepEqual(await evaluate(`
+        const original = window.fetch;
+        const sent = [];
+        window.fetch = async (path, opts) => {
+          if (path !== "/api/messages") return original(path, opts);
+          const batch = JSON.parse(opts.body);
+          sent.push([batch.conversation_id, ...batch.messages.map(m => m.text)]);
+          return { ok: batch.conversation_id === "b" };
+        };
+        try {
+          outgoing.push({ conversationId: "a", clientId: "a1", text: "A" });
+          await deliverQueue("a");
+          outgoing.push({ conversationId: "b", clientId: "b1", text: "B1" },
+            { conversationId: "a", clientId: "a2", text: "A2" },
+            { conversationId: "b", clientId: "b2", text: "B2" });
+          await deliverQueue("b");
+          return sent;
+        } finally {
+          window.fetch = original;
+          outgoing = [];
+        }
+      `), [["a", "A"], ["b", "B1", "B2"]]);
     } finally {
       if (chrome) await chrome.close();
       await new Promise((resolve) => server.close(resolve));
@@ -5334,6 +5471,43 @@ describe("personal agent", () => {
         "remember needs kind about, rule, or log and a line of text",
       ]);
       assert.equal(kernel.runs.get(runId).status, "running");
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("starts a queued turn clock at dispatch, preserving the original message time", async () => {
+    let now = new Date("2026-12-16T07:00:00Z");
+    const { agent, kernel } = await openAgent(() => now);
+    try {
+      await agent.postMessage("first", "timed1");
+      await agent.postMessage("second", "timed2");
+      assert.equal(kernel.starts.length, 1);
+      now = new Date("2026-12-16T07:01:00Z");
+      kernel.complete(kernel.starts[0].returned.run_id, "done");
+      await agent.poll();
+      const snapshot = agent.snapshot();
+      const second = snapshot.bubbles.find(item => item.client_id === "timed2");
+      assert.ok(second.created_at.startsWith("2026-12-16T07:00:00"));
+      assert.equal(snapshot.sessions.find(item => item.bubble_id === second.id)?.dispatched_at, now.toISOString());
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("queues free text behind a pending client question even on a steerable executor", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.switchExecutor("inst-b");
+      await agent.postMessage("choose", "first");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.pending(runId, "ask_user", { questions: [{ prompt: "which?", options: ["A", "B"] }] });
+      await agent.poll();
+      assert.ok(agent.snapshot().cards.some(card => card.type === "question" && card.status === "open"));
+      await agent.postMessage("more", "second");
+      await agent.poll();
+      assert.equal(kernel.inputs.length, 0);
+      assert.equal(agent.snapshot().bubbles.find(b => b.client_id === "second").waiting_reason, "next_turn");
     } finally {
       agent.close();
     }

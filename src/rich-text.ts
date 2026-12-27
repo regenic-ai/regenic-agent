@@ -42,7 +42,21 @@ export function renderRich(
   const out: string[] = [];
   let fence: string[] | null = null;
   const lines = text.split("\n");
-  const cells = (line: string) => line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => cell.trim());
+  const cells = (line: string) => {
+    const result: string[] = [];
+    let cell = "";
+    // Keep inline code intact and consume escapes before treating a pipe as a divider.
+    for (const [token] of line.trim().slice(1, -1).matchAll(/`[^`]+`|\\.|[^`\\|]+|./g)) {
+      if (token === "|") {
+        result.push(cell.trim());
+        cell = "";
+      } else {
+        cell += token.replace(/\\\|/g, "|");
+      }
+    }
+    result.push(cell.trim());
+    return result;
+  };
   const tableRule = (line: string) => /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(line);
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index]!;

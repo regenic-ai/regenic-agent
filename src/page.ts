@@ -218,7 +218,27 @@ ${AGENT_PAGE_CSS}  </style>
     let view = { kind: "chat", id: null, fresh: false, thread: "" };
     let lastState = null;
     let paintedView = "";
-    // Remember reading positions in this window only. Keep no chat content.
+    // Unsubmitted answers stay in this window and are scoped to a single view.
+    function cardDrafts() {
+      const values = new Map();
+      for (const field of chat.querySelectorAll("[data-question] input")) {
+        const key = fieldKey(field);
+        if (field.hasAttribute("data-custom")) values.set(key, field.value);
+        else if (field.checked) values.set(key, true);
+      }
+      return values;
+    }
+    function fieldKey(field) {
+      return JSON.stringify([field.closest("[data-card]").dataset.card, field.closest("[data-question]").dataset.question,
+        field.type, field.hasAttribute("data-custom") ? null : field.value]);
+    }
+    function restoreCards(values) {
+      for (const field of chat.querySelectorAll("[data-question] input")) {
+        const value = values.get(fieldKey(field));
+        if (field.hasAttribute("data-custom")) field.value = value ?? "";
+        else field.checked = value === true;
+      }
+    }
     const reading = new Map();
     let unread = false;
     function lastReply() {
@@ -241,7 +261,7 @@ ${AGENT_PAGE_CSS}  </style>
       const atEnd = atLatest();
       const open = new Set([...chat.querySelectorAll("details[open][data-progress]")].map((node) => node.dataset.progress));
       reading.delete(key);
-      reading.set(key, { open, anchor: !atEnd && readingAnchor(), unread, reply: lastReply(), top: atEnd ? null : conversation.scrollTop, logs: logPositions() });
+      reading.set(key, { open, cards: cardDrafts(), anchor: !atEnd && readingAnchor(), unread, reply: lastReply(), top: atEnd ? null : conversation.scrollTop, logs: logPositions() });
       if (reading.size > 40) reading.delete(reading.keys().next().value);
       paintedView = "";
     }
@@ -674,19 +694,19 @@ ${AGENT_PAGE_CSS}  </style>
       });
     }
     /** One request carries one conversation, in send order. */
-    function deliverableMessages() {
+    function deliverableMessages(conversationId) {
       const batch = [];
       for (const item of outgoing) {
-        if (item.acked) continue;
+        if (item.acked || item.conversationId !== conversationId) continue;
         if (item.failed) break;
-        if (batch.length && (item.conversationId !== batch[0].conversationId || item.executorId !== batch[0].executorId)) break;
+        if (batch.length && item.executorId !== batch[0].executorId) break;
         batch.push(item);
       }
       return batch;
     }
-    async function deliverQueue() {
+    async function deliverQueue(conversationId = view.id) {
       if (activating) await activating.catch(() => {});
-      const batch = deliverableMessages();
+      const batch = deliverableMessages(conversationId);
       if (!batch.length) return;
       for (const item of batch) item.inflight = true;
       renderOutgoing();
@@ -721,7 +741,7 @@ ${AGENT_PAGE_CSS}  </style>
           item.saved = true;
         }
         await refresh();
-        if (deliverableMessages().length) void deliverQueue();
+        if (deliverableMessages(conversationId).length) void deliverQueue(conversationId);
       } catch {
         for (const item of batch) {
           if (item.acked) continue;
@@ -791,7 +811,7 @@ ${AGENT_PAGE_CSS}  </style>
         } else {
           const note = document.createElement("span");
           note.className = "note";
-          const earlierFailed = outgoing.slice(0, outgoing.indexOf(item)).some((earlier) => !earlier.acked && earlier.failed);
+          const earlierFailed = outgoing.slice(0, outgoing.indexOf(item)).some((earlier) => earlier.conversationId === item.conversationId && !earlier.acked && earlier.failed);
           note.textContent = earlierFailed ? "排队中" : (item.saved ? "已发送" : "发送中");
           node.appendChild(note);
         }
@@ -1078,7 +1098,9 @@ ${AGENT_PAGE_CSS}  </style>
       if (switched) leaveView();
       const interactive = state.executors.filter((item) => item.interactive);
       missingExecutor.hidden = !memory.hidden || interactive.length > 0 || view.kind !== "chat";
-      const current = interactive.find((item) => item.id === state.executor_id);
+      const selected = state.active_conversation && view.id !== state.active_conversation
+        ? state.conversations?.find(item => item.id === view.id)?.executor_id : state.executor_id;
+      const current = interactive.find((item) => item.id === (selected || state.executor_id));
       chatOnlyExecutor.hidden = !memory.hidden || view.kind !== "chat" || !current || current.client_tools === true;
       executor.hidden = interactive.length === 0;
       const options = interactive.map((item) =>
@@ -1126,6 +1148,20 @@ ${AGENT_PAGE_CSS}  </style>
       const anchor = switched ? saved?.anchor : changed && !nearBottom && readingAnchor();
       const previous = switched ? saved?.reply : lastReply();
       retainCardChoices(chat, html);
+      if (changed) {
+        // Keep duration visible when there is no log, otherwise use a single disclosure.
+        for (const trail of chat.querySelectorAll(":scope > .turn-time + .source-trail.is-plain")) {
+          const summary = trail.querySelector(":scope > .activity-progress > summary");
+          if (!summary) continue;
+          const duration = trail.previousElementSibling;
+          duration.classList.add("step-preview");
+          summary.append(duration);
+        }
+      }
+      if (switched) {
+        restoreCards(saved?.cards ?? new Map());
+        reading.delete(key);
+      }
       if (saved) {
         for (const node of chat.querySelectorAll("details[data-progress]")) node.open = saved.open.has(node.dataset.progress);
       }
@@ -1185,6 +1221,35 @@ ${AGENT_PAGE_CSS}  </style>
       }
       return pending;
     }
+    // Background activity must not replace a button under the pointer or move
+    // a conversation between pointerdown and click. Only new prompts promote it.
+    let priorThreads = new Map();
+    function syncThreads(items, markup) {
+      const nodes = new Map([...threadList.children].map(row => [row.firstElementChild.dataset.id, row]));
+      for (let i = 0; i < items.length; i++) {
+        const id = items[i].id;
+        let row = nodes.get(id);
+        nodes.delete(id);
+        if (row?.dataset.markup !== markup[i]) {
+          const template = document.createElement("template");
+          template.innerHTML = markup[i];
+          const next = template.content.firstElementChild;
+          if (!row) row = next;
+          else {
+            row.className = next.className;
+            const button = row.firstElementChild;
+            if (next.firstElementChild.hasAttribute("aria-current")) button.setAttribute("aria-current", "page");
+            else button.removeAttribute("aria-current");
+            button.replaceChildren(...next.firstElementChild.childNodes);
+            if (!row.children[1] && next.children[1]) row.append(next.children[1]);
+            else if (!next.children[1]) row.children[1]?.remove();
+          }
+          row.dataset.markup = markup[i];
+        }
+        if (threadList.children[i] !== row) threadList.insertBefore(row, threadList.children[i] || null);
+      }
+      for (const row of nodes.values()) row.remove();
+    }
     function renderSidebar(state, sources, continuations) {
       const items = (state.conversations || []).slice();
       if (view.kind === "chat" && view.id && !items.some((item) => item.id === view.id)) {
@@ -1195,22 +1260,52 @@ ${AGENT_PAGE_CSS}  </style>
       ).map((card) => card.bubble_id));
       const pendingChats = new Set(state.bubbles.filter((bubble) => pendingIds.has(bubble.id))
         .map((bubble) => bubble.conversation_id || state.active_conversation));
-      const threads = items.map((item) => {
+      const prompts = new Map(), replies = new Map(), queued = new Map(), stopping = new Set();
+      const stoppingIds = new Set((state.activities || []).filter(a => a.stopping).map(a => a.bubble_id));
+      for (const b of state.bubbles) {
+        const id = b.conversation_id || state.active_conversation;
+        if (stoppingIds.has(b.id)) stopping.add(id);
+        if (b.role === "user") {
+          prompts.set(id, b.id);
+          if (b.turn_state === "pending" && !b.start_request) queued.set(id, (queued.get(id) || 0) + 1);
+        }
+        if (b.role === "agent" && b.kind === "text" && !isLoose(b)) replies.set(id, b.id);
+      }
+      const rank = item => {
+        const prior = priorThreads.get(item.id);
+        return prior && prompts.get(item.id) === prior.prompt ? prior.index : -1;
+      };
+      items.sort((a,b) => rank(a) - rank(b));
+      const titles = new Set(), repeated = new Set();
+      for (const item of items) {
+        if (titles.has(item.title)) repeated.add(item.title);
+        titles.add(item.title);
+      }
+      const nextThreads = new Map();
+      const threads = items.map((item, index) => {
         const current = view.kind === "chat" && item.id === view.id;
+        const prior = priorThreads.get(item.id);
+        const reply = replies.get(item.id);
+        const freshReply = (!current || !memory.hidden) && prior && (prior.freshReply || (reply && prior.reply !== reply));
+        nextThreads.set(item.id, { index, prompt: prompts.get(item.id), reply, freshReply });
+        const running = item.running || continuations.get(item.id)?.waiting;
+        const executorLabel = (running || repeated.has(item.title)) && state.executors.find(e => e.id === item.executor_id)?.label;
+        const count = queued.get(item.id) || 0;
         return '<div class="side-item' + (current ? " is-current" : "") + '">'
           + '<button data-nav="chat" data-id="' + escapeAttr(item.id) + '" type="button"' + (current ? ' aria-current="page"' : "") + ">"
           + '<span class="item-title" title="' + escapeAttr(item.title) + '">' + escapeText(item.title) + "</span>"
-          + (pendingChats.has(item.id) ? '<span class="item-pending">待处理</span>'
-            : item.running || continuations.get(item.id)?.waiting ? '<span class="live-dot" aria-label="进行中"></span>'
-            : item.updated_at && Number.isFinite(Date.parse(item.updated_at)) ? '<span class="item-time">' + shortDate(item.updated_at) + '</span>' : "")
+          + (executorLabel ? '<span class="item-executor" title="' + escapeAttr(executorLabel) + '">' + escapeText(executorLabel) + '</span>' : "")
+          + (stopping.has(item.id) ? '<span class="item-pending">正在停止</span>'
+            : pendingChats.has(item.id) ? '<span class="item-pending">待处理</span>'
+            : running ? (count ? '<span class="queue-count">排队 ' + count + '</span>' : "") + '<span class="live-dot" aria-label="进行中"></span>'
+            : freshReply ? '<span class="unread-reply">新回复</span>'
+            : !executorLabel && item.updated_at && Number.isFinite(Date.parse(item.updated_at)) ? '<span class="item-time">' + shortDate(item.updated_at) + '</span>' : "")
           + "</button>"
           + (item.fresh ? "" : '<button class="item-action" data-nav="archive" data-id="' + escapeAttr(item.id) + '" type="button" aria-label="归档" title="归档"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12v3H2zM3 6v7h10V6M6 9h4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>')
           + "</div>";
-      }).join("");
-      if (threadList.getAttribute("data-markup") !== threads) {
-        threadList.innerHTML = threads;
-        threadList.setAttribute("data-markup", threads);
-      }
+      });
+      syncThreads(items, threads);
+      priorThreads = nextThreads;
       const records = sources.map((group) => {
         const current = view.kind === "source" && group.threadId === view.thread;
         return '<div class="side-item' + (current ? " is-current" : "") + '">'
@@ -1385,9 +1480,14 @@ ${AGENT_PAGE_CSS}  </style>
         }
         const extra = additions.get(bubble.id) || [];
         const appended = extra.map(item => renderBubble({ ...item, note: item.note || "已追加" }, cards, activities)).join("");
-        html += renderBubble(bubble, cards, activities, appended, isBoundProgress(bubbles[index + 1] || {}));
+        // An open turn may only be a heartbeat. It provides no evidence of a tool step.
+        let progress = false;
+        for (let i = index + 1; i < bubbles.length && isBoundProgress(bubbles[i]); i++) {
+          if (bubbles[i].projection.entry_kind !== "status") { progress = true; break; }
+        }
+        html += renderBubble(bubble, cards, activities, appended, progress);
         if (bubble.role === "user" && bubble.turn_state === "done") {
-          const spent = turnDuration(bubble, extra, bubbles);
+          const spent = turnDuration(bubble, extra, bubbles, byBubble.get(bubble.id)?.[0]?.dispatched_at);
           if (spent) html += '<div class="turn-time">用时 ' + spent + "</div>";
         }
         if (extra.length && byBubble.get(bubble.id)?.length === 1) {
@@ -1426,8 +1526,8 @@ ${AGENT_PAGE_CSS}  </style>
     function isTurnAnswer(bubble, cards) {
       return bubble.role === "agent" && bubble.kind === "text" && !cards.some((card) => card.bubble_id === bubble.id);
     }
-    function turnDuration(root, extras, bubbles) {
-      const start = Date.parse(String(root.created_at || "").split("#")[0]);
+    function turnDuration(root, extras, bubbles, dispatched) {
+      const start = Date.parse(String(dispatched || root.created_at || "").split("#")[0]);
       if (!Number.isFinite(start)) return "";
       const attached = new Set(extras.map((item) => item.id));
       let end = start;
@@ -1482,6 +1582,7 @@ ${AGENT_PAGE_CSS}  </style>
       const native = nativeOf(item);
       if (stepKind(native) !== "step" || /^tool[/_]?result$/i.test(native)) return "";
       const name = stepLabel(item).split(" · ")[1]?.split("__").pop() || "";
+      if (name === "stay_quiet") return "";
       if (/^tool[/_]?call$/i.test(native)) return actionLabels.get(name.toLowerCase()) || (name ? "调用 " + name.slice(0, 48) : "调用工具");
       return native === "plan" ? "更新计划" : "其他操作";
     }
@@ -1621,12 +1722,16 @@ ${AGENT_PAGE_CSS}  </style>
             ? '<span class="activity-meta">正在停止</span>'
             : '<button class="quiet activity-stop" data-act="stop-turn" data-bubble="' + escapeAttr(bubble.id) + '" type="button">停止</button>';
         const answer = session && cards.findLast((entry) => entry.run_id === session.run_id && entry.answered_at);
-        const start = Date.parse(answer?.answered_at || (bubble.created_at || "").split("#")[0]);
+        const start = Date.parse(answer?.answered_at || session?.dispatched_at || (bubble.created_at || "").split("#")[0]);
         const timer = Number.isFinite(start) && (state === "working" || state === "pending")
           ? '<span class="elapsed" data-start="' + start + '" aria-hidden="true"></span>' : "";
+        const waitingForOutput = !starting && !hasProgress && !answer && !activity?.stopping
+          && (state === "working" || state === "pending");
+        const caption = waitingForOutput
+          ? '<span data-first-output="' + escapeAttr(label) + '">' + label + '</span>'
+          : state === "pending" && answer ? "已提交回答，等待后续消息" : label;
         const indicator = showActivity
-          ? '<div class="bubble agent"><div class="activity ' + state + '" role="status"><span class="activity-dot" aria-hidden="true"></span>' + (state === "pending" && answer
-              ? "已提交回答，等待后续消息" : label) + timer
+          ? '<div class="bubble agent"><div class="activity ' + state + '" role="status"><span class="activity-dot" aria-hidden="true"></span>' + caption + timer
             + (meta ? '<span class="activity-meta">' + escapeText(meta) + "</span>" : "") + stop + '</div></div>'
           : "";
         const actions = Array.isArray(bubble.allowed_actions) ? bubble.allowed_actions : [];
@@ -1931,11 +2036,17 @@ ${AGENT_PAGE_CSS}  </style>
         const seconds = Math.max(0, Math.floor((Date.now() - Number(node.dataset.start)) / 1000));
         const text = seconds < 60 ? seconds + " 秒" : Math.floor(seconds / 60) + " 分 " + seconds % 60 + " 秒";
         if (node.textContent !== text) node.textContent = text;
+        const caption = node.previousElementSibling;
+        if (caption?.hasAttribute("data-first-output")) {
+          const label = seconds >= 15 ? "等待执行器响应" : caption.dataset.firstOutput;
+          if (caption.textContent !== label) caption.textContent = label;
+        }
       }
     }
     async function poll() {
       await update();
-      const running = chat.querySelector(".activity.working, .activity.pending");
+      const running = chat.querySelector(".activity.working, .activity.pending") ||
+        lastState?.conversations?.some(item => item.running);
       window.setTimeout(poll, running && !document.hidden ? 600 : 1000);
     }
     poll();

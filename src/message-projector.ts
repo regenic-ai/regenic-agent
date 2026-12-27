@@ -517,6 +517,24 @@ export class MessageProjector {
     return run?.bubble_id ? this.store.bubble(run.bubble_id) : null;
   }
 
+  /** Never use the enqueue time as the start of a later turn on the same thread. */
+  dispatchedAt(run: RunRecord): string | undefined {
+    if (!run.bubble_id) return undefined;
+    const sent = this.store.meta("dispatched_at:" + run.bubble_id);
+    if (sent) return sent;
+    // Older queues have no dispatch timestamp. A blocking question provides
+    // a lower bound, but only for the exact predecessor on the same session.
+    const queued = this.store.bubble(run.bubble_id);
+    const prior = queued?.steer_run_id;
+    if (!prior || prior === run.run_id || !run.source_thread_id ||
+      this.store.run(prior)?.source_thread_id !== run.source_thread_id) return undefined;
+    return this.store.cardsForRun(prior)
+      .filter(card => card.type === "question" && card.status === "done")
+      .map(card => this.store.meta("answered_at:" + card.id))
+      .filter((time): time is string => !!time && time > queued!.created_at)
+      .sort().pop();
+  }
+
   private windowRun(threadId: string, occurredAt: string | undefined): RunRecord | null {
     if (!threadId || !occurredAt || !Number.isFinite(Date.parse(occurredAt))) return null;
     const at = Date.parse(occurredAt);
@@ -526,7 +544,7 @@ export class MessageProjector {
         const bubble = run.bubble_id ? this.store.bubble(run.bubble_id) : null;
         const stamp = bubble?.created_at ?? "";
         const [iso, seq] = stamp.split("#");
-        return { run, start: Date.parse(iso ?? ""), seq: Number(seq ?? 0) };
+        return { run, start: Date.parse(this.dispatchedAt(run) ?? iso ?? ""), seq: Number(seq ?? 0) };
       })
       .filter((item) => Number.isFinite(item.start))
       .sort((left, right) => left.start - right.start || left.seq - right.seq);
