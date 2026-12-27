@@ -100,22 +100,38 @@ export const AGENT_PAGE_CSS = `
     .side-item > button svg { width: 16px; height: 16px; flex: none; }
     .side-item .item-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .side-item .item-time { flex: none; color: var(--subtle); font-size: 11.5px; font-variant-numeric: tabular-nums; }
-    .side-item .live-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--live); animation: pulse 1.4s ease-in-out infinite; }
-    .side-item .item-action {
+    .side-item .item-executor {
       flex: none;
-      display: none;
+      max-width: 36%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--muted);
+      font-size: 11.5px;
+    }
+    .side-item .live-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--live); animation: pulse 1.4s ease-in-out infinite; }
+    /* Only a timestamp can share the archive slot. Keep status and hit targets still. */
+    .side-item:has(.item-action) > button[data-nav="chat"]:not(:has(.item-time)) { padding-right: 36px; }
+    .side-item .item-action {
+      position: absolute;
+      right: 4px;
+      display: grid;
+      opacity: 0;
+      pointer-events: none;
       place-items: center;
       width: 26px;
       height: 26px;
-      margin-right: 4px;
       padding: 0;
       border: 0;
       border-radius: 6px;
       background: transparent;
       color: var(--subtle);
     }
-    .side-item:is(:hover, :focus-within) .item-action { display: grid; }
-    .side-item:is(:hover, :focus-within) .item-time { display: none; }
+    .side-item:is(:hover, :focus-within) .item-action { opacity: 1; pointer-events: auto; }
+    .side-item:has(.item-action):is(:hover, :focus-within) .item-time { visibility: hidden; }
+    .queue-count, .unread-reply { flex: none; white-space: nowrap; font-size: 11.5px; }
+    .queue-count { color: var(--muted); }
+    .unread-reply { color: var(--live); font-weight: 500; }
     .item-pending { flex: none; color: var(--warn); font-size: 12px; }
     .side-item.is-current .item-title { font-weight: 550; }
     .side-item .item-action:hover { background: var(--wash-strong); color: var(--ink); }
@@ -203,6 +219,9 @@ export const AGENT_PAGE_CSS = `
     .msg.is-user .msg-actions { right: 0; }
     .msg:hover .msg-actions, .msg:focus-within .msg-actions { opacity: 1; }
     .msg-actions .quiet { padding: 0 6px; font-size: 12px; }
+    #chat > .source-trail.is-plain:empty { display: none; }
+    #chat > .turn-time + .msg:not(.is-user),
+    #chat > .source-trail.is-plain + .msg:not(.is-user) { margin-top: -10px; }
     .turn-time { color: var(--muted); font-size: 12px; }
     .bubble { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 15px; line-height: 1.7; }
     .bubble.user {
@@ -224,7 +243,7 @@ export const AGENT_PAGE_CSS = `
     .md-code code { padding: 0; background: none; font: inherit; }
     .md-heading { display: inline-block; font-weight: 600; }
     .md-table { display: block; overflow-x: auto; max-width: 100%; white-space: normal; border-collapse: collapse; margin: 6px 0; font-size: 13.5px; }
-    .md-table th, .md-table td { padding: 4px 10px; text-align: left; box-shadow: inset 0 -1px 0 var(--line); }
+    .md-table th, .md-table td { min-width: 4em; padding: 4px 10px; text-align: left; box-shadow: inset 0 -1px 0 var(--line); }
     .md-table th { font-weight: 600; }
     .md-quote { display: inline-block; padding-left: 10px; box-shadow: inset 2px 0 0 var(--line); color: var(--muted); }
     .md-rule { display: block; height: 1px; margin: 6px 0; background: var(--line); }

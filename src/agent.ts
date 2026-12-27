@@ -93,7 +93,7 @@ export interface AgentSnapshot {
     updated_at?: string;
   }>;
   /** Source session the kernel attached to a front message. Not inferred from time. */
-  sessions: Array<{ bubble_id: string; thread_id: string; status?: string; executor_id?: string; run_id?: string }>;
+  sessions: Array<{ bubble_id: string; thread_id: string; status?: string; executor_id?: string; run_id?: string; dispatched_at?: string }>;
   tasks: TaskRecord[];
   /** Saved schedule triggers. A row can exist without a visible reminder. */
   deliveries: DeliveryRecord[];
@@ -102,7 +102,7 @@ export interface AgentSnapshot {
   /** Conversation the page is showing. Bubbles carry their own `conversation_id`. */
   active_conversation: string;
   /** Listed conversations, newest first. Archived ones and ones with no user message are left out. */
-  conversations: Array<{ id: string; title: string; updated_at: string; running: boolean }>;
+  conversations: Array<{ id: string; executor_id?: string; title: string; updated_at: string; running: boolean }>;
 }
 
 /**
@@ -821,7 +821,8 @@ export class PersonalAgent {
     const sessions: AgentSnapshot["sessions"] = this.store.runs().flatMap((run) => {
       const threadId = run.source_thread_id?.trim();
       if (run.role !== "front" || !run.bubble_id) return [];
-      return [{ bubble_id: run.bubble_id, thread_id: threadId || "", status: run.status, executor_id: run.executor_id, run_id: run.run_id }];
+      const dispatched = this.messages.dispatchedAt(run);
+      return [{ bubble_id: run.bubble_id, ...(dispatched ? { dispatched_at: dispatched } : {}), thread_id: threadId || "", status: run.status, executor_id: run.executor_id, run_id: run.run_id }];
     });
     for (const bubble of this.store.bubbles()) {
       if (sessions.some((item) => item.bubble_id === bubble.id)) continue;
@@ -834,7 +835,7 @@ export class PersonalAgent {
         ...item,
         client_tools: this.toolsReady(item),
       })),
-      bubbles: orderBubbles(this.store.bubbles()).filter((bubble) => !hidden.has(bubble.id)).map((bubble) => {
+      bubbles: orderConversationResults(orderBubbles(this.store.bubbles()), this.store.runs(), cards).filter((bubble) => !hidden.has(bubble.id)).map((bubble) => {
         const projection = this.messages.entryProjection(bubble);
         const command = this.store.commandByBubble(bubble.id);
         const actions = allowedActions({
@@ -905,6 +906,7 @@ export class PersonalAgent {
       const line = first.replace(/\s+/g, " ").trim();
       return [{
         id: row.id,
+        ...(row.executor_id ? { executor_id: row.executor_id } : {}),
         title: row.title || (line.length > 40 ? `${line.slice(0, 40)}…` : line),
         updated_at: row.updated_at,
         running: running.has(row.id),
@@ -3860,6 +3862,69 @@ export class PersonalAgent {
       }
     }
   }
+}
+
+// Stored result keys group replies with the prompt, while question cards have
+// their own timestamps. Present the completed turn together, even if the next
+// prompt was queued before the question appeared. Do not alter replay order.
+export function orderConversationResults(rows: BubbleRecord[], runs: RunRecord[], cards: CardRecord[]): BubbleRecord[] {
+  const answered = new Map(cards.filter(c => c.type === "question" && c.status === "done" && c.run_id)
+    .map(c => [c.bubble_id, c.run_id!]));
+  if (!answered.size) return rows;
+  const byId = new Map(rows.map(row => [row.id, row]));
+  const results = new Map<string, BubbleRecord>();
+  for (const row of rows) {
+    if (row.role !== "agent" || row.kind !== "text") continue;
+    const split = row.created_at.indexOf("/result/1/");
+    if (split < 0) continue;
+    const prefix = row.created_at.slice(0, split);
+    if (!results.has(prefix)) results.set(prefix, row);
+  }
+  const targets = new Map<string, BubbleRecord>();
+  for (const run of runs) {
+    if (run.role !== "front" || run.status !== "completed" || !run.bubble_id) continue;
+    const root = byId.get(run.bubble_id);
+    const result = root && results.get(root.created_at);
+    if (result && result.conversation_id === root?.conversation_id) targets.set(run.run_id, result);
+  }
+  // A question and the continuation anchored to it form a unit. A separate
+  // answer under the last question follows the parent result, regardless of
+  // later polling or evidence scans. Earlier exchanges remain in order.
+  const groups = new Map<string, BubbleRecord[][]>();
+  const children = new Map<string, BubbleRecord[]>();
+  const ordered: BubbleRecord[] = [];
+  for (const row of rows) {
+    const runId = answered.get(row.id);
+    const result = runId && targets.get(runId);
+    if (result && result.conversation_id === row.conversation_id && result.created_at < row.created_at) {
+      const group = [row];
+      const turns = groups.get(result.id) ?? [];
+      turns.push(group);
+      groups.set(result.id, turns);
+      children.set(row.created_at, group);
+      continue;
+    }
+    const parent = children.get(row.created_at.split("/", 1)[0]!);
+    if (parent && parent[0]?.conversation_id === row.conversation_id) parent.push(row);
+    else ordered.push(row);
+  }
+  if (!groups.size) return rows;
+  const output: BubbleRecord[] = [];
+  for (const row of ordered) {
+    const turns = groups.get(row.id);
+    if (!turns) {
+      output.push(row);
+      continue;
+    }
+    const last = turns[turns.length - 1]!;
+    const continued = last.some(item => item.role === "agent" && item.kind === "text");
+    for (const turn of turns) {
+      if (turn === last && continued) output.push(row);
+      output.push(...turn);
+    }
+    if (!continued) output.push(row);
+  }
+  return output;
 }
 
 /** Keep the user's send order when a later message is stored first. */

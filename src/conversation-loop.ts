@@ -89,6 +89,8 @@ export class ConversationLoop {
       if (!this.host.continueStillBound(next, request)) break;
       const attempt = claimStart(this.host.store, next.id, request);
       if (!attempt) break;
+      // A queued prompt can predate the previous turn's tools and questions.
+      this.host.store.setMeta("dispatched_at:" + next.id, this.host.now().toISOString());
       this.launchStart(next, request, attempt);
     }
   }
@@ -262,6 +264,14 @@ export class ConversationLoop {
         this.markWaiting(current.run_id, "unconfirmed");
         return;
       }
+      // A client-tool answer owns the continuation. Free text submitted while
+      // that interaction is open belongs to the next turn, even on steerable runs.
+      const waitingForAnswer = this.host.store.cardsForRun(current.run_id).some(card =>
+        card.type === "question" && ["open", "submitting", "checking", "continuing"].includes(card.status));
+      if (waitingForAnswer || current.status === "waiting_human") {
+        this.markWaiting(current.run_id, "next_turn");
+        return;
+      }
       const next = planSteerMessage(
         this.host.store.runnablePending(),
         (bubble) => this.canSteerInto(bubble, current) && !(bubble.steer_run_id === current.run_id && bubble.note === NEXT_TURN_NOTE),
@@ -321,16 +331,19 @@ export class ConversationLoop {
   private markWaiting(runId: string, hold: "next_turn" | "unconfirmed"): void {
     const blocked = new Set(this.host.store.blockedPending().map((item) => item.id));
     const active = this.host.store.run(runId);
+    if (!active) return;
     for (const bubble of this.host.store.bubbles()) {
       if (bubble.role !== "user" || bubble.turn_state !== "pending" || blocked.has(bubble.id)) continue;
       if (bubble.waiting_reason === "executor_offline") continue;
+      // Waiting is local to the command route, even when another chat is active.
+      if (!routeMatchesRun(bubbleRoute(bubble) ?? this.host.currentRoute(), active)) continue;
       if (hold === "unconfirmed") {
         if (bubble.note !== SCHEDULE_APPLY_WAIT_NOTE || bubble.waiting_reason !== "apply_wait") {
           this.host.store.updateBubble(bubble.id, { note: SCHEDULE_APPLY_WAIT_NOTE, waiting_reason: "apply_wait" });
         }
         continue;
       }
-      if (active && !this.canSteerInto(bubble, active) && bubbleRoute(bubble)) {
+      if (!this.canSteerInto(bubble, active) && bubbleRoute(bubble)) {
         if (bubble.note !== NEXT_TURN_NOTE || bubble.waiting_reason !== "next_turn") {
           this.host.store.updateBubble(bubble.id, { note: NEXT_TURN_NOTE, waiting_reason: "next_turn" });
         }
