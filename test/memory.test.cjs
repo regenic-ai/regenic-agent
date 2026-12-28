@@ -190,3 +190,38 @@ it("distinguishes a recollection from an explicit request", t => {
   assert.equal(send("Please remember my office is in Shanghai"), "saved");
   assert.equal(send("麻烦帮我记住我在北京工作"), "saved");
 });
+
+it("uses receipt wording for short confirmations, preserving other content and code", () => {
+  const { reconcileMemoryReply: reply, memoryLabel } = require("../dist/memory-feedback");
+  const denied = memoryLabel("ignored", false);
+  assert.equal(reply("正在核验，请稍等。", denied), "本次未保存记忆。");
+  assert.equal(reply("正在核验订单，请稍等。", denied), "正在核验订单，请稍等。");
+  assert.equal(reply("正在核验，请稍等。", ""), "正在核验，请稍等。");
+  assert.equal(reply("我已调用记忆工具，正在等待这次调用的回执。", denied), "本次未保存记忆。");
+  assert.equal(reply("已提交记忆测试，等工具返回记忆写入结果。", denied), "本次未保存记忆。");
+  assert.equal(reply("正在保存你的新工作笔记本型号。", memoryLabel("saved", false)), "已保存记忆。");
+  assert.equal(reply("已记下：设备是白榆。", memoryLabel("saved", false)), "已记下：设备是白榆。");
+  assert.equal(reply("已记住，答案是 42。", denied), "本次未保存记忆。答案是 42。");
+  assert.equal(reply("I've saved it. The answer is 42.", denied), "本次未保存记忆。 The answer is 42.");
+  assert.equal(reply("正在更新记忆。", memoryLabel("saved", false)), "已保存记忆。");
+  assert.equal(reply("记下了。", memoryLabel("saved", true)), "已写入今日记录。");
+  assert.equal(reply("已记住。", memoryLabel("candidate", false)), "仅列为候选，尚未生效。");
+  for (const text of ["已保存文件。", "已更新工作计划。", "你记住了吗？", "“已记住”是一个例子。",
+    "Saved the file.", "讨论记忆机制。", "```txt\n已保存。\n```"]) assert.equal(reply(text, denied), text);
+});
+
+it("does not turn advice, questions or financial savings into memory acknowledgements", () => {
+  const { reconcileMemoryReply: reply } = require("../dist/memory-feedback");
+  for (const text of ["Saved 20% on the invoice. Total: $80.", "I saved $50 on this trip.",
+    "Remember that this is an estimate.", "记住勾股定理很容易。", "记住了吗，还是没记住？",
+    "已保存你的订单。", "记住这个公式，下一步要用它。"]) {
+    assert.equal(reply(text, "本次未保存记忆"), text);
+  }
+});
+
+it("corrects confirmations about a specific memory field in both directions", () => {
+  const { reconcileMemoryReply: reply } = require("../dist/memory-feedback");
+  assert.equal(reply("已保存你的设备型号。", "本次未保存记忆"), "本次未保存记忆。");
+  assert.equal(reply("我没有保存你的设备型号。", "已保存记忆"), "已保存记忆。");
+  assert.equal(reply("I saved your preference.", "本次未保存记忆"), "本次未保存记忆。");
+});

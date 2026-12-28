@@ -1862,6 +1862,8 @@ ${AGENT_PAGE_CSS}  </style>
               : actions.indexOf("retry") >= 0
                 ? '<div class="card-actions"><button data-act="retry-queued" data-bubble="' + escapeAttr(bubble.id) + '" type="button">重试</button></div>'
                 : "";
+        const memoryReceipt = bubble.role === "user" && bubble.memory_result
+          ? '<div class="turn-time memory-result" role="status">本轮记忆 · ' + escapeText(bubble.memory_result) + '</div>' : "";
         const id = escapeAttr(bubble.id);
         const reply = bubble.role === "agent" && bubble.kind === "text" ? ' data-reply="' + id + '"' : "";
         const canCopy = bubble.kind === "text" && (bubble.role === "user" || bubble.role === "agent");
@@ -1870,7 +1872,7 @@ ${AGENT_PAGE_CSS}  </style>
             + (bubble.role === "user" ? '<button class="quiet" data-act="edit-message" data-bubble="' + id + '" type="button">编辑</button>' : "")
             + "</div>"
           : "";
-        return '<div class="msg' + (bubble.role === "user" ? " is-user" : "") + '"><div data-message="' + id + '"' + reply + ' class="bubble ' + klass + '"' + client + ">" + text + note + waitActions + "</div>" + messageActions + "</div>" + appended + indicator;
+        return '<div class="msg' + (bubble.role === "user" ? " is-user" : "") + '"><div data-message="' + id + '"' + reply + ' class="bubble ' + klass + '"' + client + ">" + text + note + waitActions + "</div>" + messageActions + "</div>" + appended + memoryReceipt + indicator;
       }
       const thread = card.payload && card.payload.thread_id
         ? ' data-thread="' + escapeAttr(card.payload.thread_id) + '"'

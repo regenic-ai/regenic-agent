@@ -2547,6 +2547,7 @@ describe("personal agent", () => {
           }
           throw new Error(document.querySelector("#learned").innerText);
         }
+        await wait(() => document.querySelector("#chat .memory-result")?.textContent.includes("已保存记忆"));
         document.querySelector("#memory-toggle").click();
         await wait(() => find("来源"));
         find("来源").click();
@@ -5783,6 +5784,68 @@ describe("personal agent", () => {
     }
   });
 
+  it("corrects a false confirmation from the durable receipt without losing other answers", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    let current = agent;
+    try {
+      await agent.postMessage("我记住了我在星洲的办公地址。顺便算一下 6 × 7。", "recall");
+      const run = kernel.starts[0].returned.run_id;
+      kernel.pending(run, "remember", { kind: "about", text: "work.location|我记住了我在星洲的办公地址。" });
+      await agent.poll();
+      assert.deepEqual(kernel.answers.at(-1).input.result, { status: "ignored", message: "本次未保存记忆" });
+      kernel.complete(run, "已将星洲的办公地址记入地点记忆。6 × 7 = 42。");
+      await agent.poll();
+      function check() {
+        const s = current.snapshot();
+        assert.deepEqual(s.memory.facts, []);
+        assert.deepEqual(s.bubbles.filter(b => b.memory_result).map(b => b.memory_result), ["本次未保存记忆"]);
+        assert.deepEqual(s.bubbles.filter(b => b.role === "agent" && b.kind === "text").map(b => b.body),
+          ["本次未保存记忆。6 × 7 = 42。"]);
+      }
+      check();
+      agent.close();
+      current = new PersonalAgent({ dataDir, kernel });
+      await current.start();
+      check();
+      await current.postMessage("讨论文案", "other");
+      kernel.complete(kernel.starts.at(-1).returned.run_id, "已记住。");
+      await current.poll();
+      assert.ok(current.snapshot().bubbles.some(b => b.body === "已记住。"));
+    } finally { current.close(); }
+  });
+
+  it("reports separate outcomes in one run and keeps blocked writes out of memory", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.manageMemory({ action: "mode", mode: "auto" });
+      await agent.postMessage("我在上海工作。简短点。", "multi");
+      const run = kernel.starts[0].returned.run_id;
+      for (const proposal of [
+        { kind: "about", key: "work.location", text: "我在上海工作" },
+        { kind: "preference", key: "response.length", text: "简短点", operation: "observe" },
+        { kind: "about", key: "user.name", text: "我叫阿年" },
+      ]) {
+        kernel.pending(run, "v1_remember", { ...proposal, evidence: proposal.text });
+        await agent.poll();
+      }
+      kernel.complete(run, "都办好了。");
+      await agent.poll();
+      const s = agent.snapshot();
+      assert.match(s.bubbles.find(b => b.client_id === "multi").memory_result, /已保存记忆.*仅列为候选.*未保存记忆/);
+      assert.equal(s.memory.facts.length, 2);
+      const fact = s.memory.facts.find(f => f.key === "work.location");
+      await agent.manageMemory({ action: "pin", id: fact.id, revision: fact.revision });
+      await agent.postMessage("我在杭州工作", "conflict");
+      const next = kernel.starts.at(-1).returned.run_id;
+      kernel.pending(next, "remember", { kind: "about", text: "work.location|我在杭州工作" });
+      await agent.poll();
+      kernel.complete(next, "已更新记忆。");
+      await agent.poll();
+      assert.ok(agent.snapshot().bubbles.some(b => b.body === "存在冲突，未覆盖原记忆。"));
+      assert.equal(agent.snapshot().memory.facts.find(f => f.id === fact.id).text, "我在上海工作");
+    } finally { agent.close(); }
+  });
+
   it("binds accepted steer evidence, retries a lost receipt without resurrecting a deletion", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     let current = agent;
@@ -5808,6 +5871,7 @@ describe("personal agent", () => {
         await current.poll();
       }
       assert.ok(kernel.answers.filter(a => a.input.callId === call.call_id && a.input.result.status === "saved").length >= 2);
+      assert.deepEqual(current.snapshot().bubbles.filter(b => b.memory_result).map(b => b.memory_result), ["已保存记忆"]);
       kernel.pending(id, "remember", args);
       await current.poll();
       assert.deepEqual(current.snapshot().memory.facts, []);
@@ -6896,7 +6960,7 @@ describe("personal agent", () => {
       kernel.pending(invoice.returned.run_id, "start_task", {"title": "归档", "instruction": "保存"});
       kernel.failNextStart = true;
       await agent.poll();
-      assert.equal(kernel.starts.some((item) => item.task.includes("保存")), false);
+      assert.equal(kernel.starts.some((item) => item.task.includes("后台任务「归档」：\n保存")), false);
       await agent.postMessage("另外问一句", "aside");
       assert.equal(kernel.starts.some((item) => item.task.includes("另外问一句")), true);
       kernel.pending(room.returned.run_id, "ask_user", {"questions": [{"prompt": "选房型？", "options": ["大床"]}]});

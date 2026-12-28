@@ -1,3 +1,4 @@
+import { memoryLabel, memoryResult, recordMemoryResult } from "./memory-feedback";
 import { MemoryService, snapshotKey, type MemoryMode } from "./memory-service";
 import { CommandCommitter } from "./command-commit";
 import { IndependentLoop } from "./assistant-loops";
@@ -84,7 +85,7 @@ export class AgentError extends Error {
 export interface AgentSnapshot {
   executor_id: string | null;
   executors: ExecutorChoice[];
-  bubbles: Array<BubbleRecord & { projection?: EntryProjection; allowed_actions?: string[]; accepted_steer?: string }>;
+  bubbles: Array<BubbleRecord & { projection?: EntryProjection; allowed_actions?: string[]; memory_result?: string; accepted_steer?: string }>;
   activities: Array<{
     bubble_id: string;
     state: "pending" | "working" | "waiting" | "unresolved" | "ended" | "failed";
@@ -835,9 +836,13 @@ export class PersonalAgent {
         ...(this.store.meta(`turn_stop:${run.run_id}`) ? { stopping: true } : {}),
       }];
     });
+    const memoryResults = new Map<string, string>();
+    const receipts = this.store.memoryResults();
     const sessions: AgentSnapshot["sessions"] = this.store.runs().flatMap((run) => {
       const threadId = run.source_thread_id?.trim();
       if (run.role !== "front" || !run.bubble_id) return [];
+      const receipt = receipts.get(run.run_id);
+      if (receipt) memoryResults.set(run.bubble_id, memoryResult(receipt));
       const dispatched = this.messages.dispatchedAt(run);
       return [{ bubble_id: run.bubble_id, ...(dispatched ? { dispatched_at: dispatched } : {}), thread_id: threadId || "", status: run.status, executor_id: run.executor_id, run_id: run.run_id }];
     });
@@ -867,6 +872,7 @@ export class PersonalAgent {
           ...bubble,
           ...(bubble.turn_state === "done" && bubble.note === "上次没有完成，正在重试" ? { note: null } : {}),
           allowed_actions: actions,
+          ...(memoryResults.has(bubble.id) ? { memory_result: memoryResults.get(bubble.id) } : {}),
           ...(command?.operation === "steer" && command.state === "accepted" && command.run_id
             ? { accepted_steer: command.run_id } : {}),
           ...(projection ? { projection } : {}),
@@ -2619,13 +2625,14 @@ export class PersonalAgent {
     if (call.name === MEMORY_TOOL || call.name === "remember") {
       const kind = call.arguments.kind;
       const text = typeof call.arguments.text === "string" ? call.arguments.text.trim() : "";
-      if ((kind !== "about" && kind !== "preference" && kind !== "rule" && kind !== "log") || !text) {
-        await this.finishPending(place, call, undefined, "remember needs kind about, preference, rule, or log and a line of text");
-        return;
-      }
-      const receipt = { result: { status: "ignored" } };
+      let receipt: { result?: unknown; error?: string } = {};
       this.store.transaction(() => {
-        receipt.result = this.learned.learn(call);
+        const valid = (kind === "about" || kind === "preference" || kind === "rule" || kind === "log") && text;
+        const outcome = valid ? this.learned.learn(call) : null;
+        receipt = outcome
+          ? { result: { ...outcome, message: memoryLabel(outcome.status, kind === "log") } }
+          : { error: "remember needs kind about, preference, rule, or log and a line of text" };
+        recordMemoryResult(this.store, place.run_id, outcome?.status ?? "invalid", kind === "log");
         this.store.setMeta(`call:${call.call_id}`, JSON.stringify(receipt));
       });
       await this.submitCall(place.run_id, call.call_id, receipt);

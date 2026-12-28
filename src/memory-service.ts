@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { AgentStore, BubbleRecord } from "./store";
 import type { MemoryFiles } from "./memory";
+import type { MemoryStatus } from "./memory-feedback";
 import type { PendingCall } from "./client-tools";
 
 export type MemoryMode = "explicit" | "auto" | "paused";
@@ -117,7 +118,7 @@ function memoryArguments(call: PendingCall): Record<string, unknown> {
   return { ...args, kind, key, text, evidence: text };
 }
 
-const ignored = { status: "ignored" };
+const ignored = { status: "ignored" } as const;
 export class MemoryService {
   constructor(private readonly store: AgentStore, private readonly files: MemoryFiles, private readonly now: () => Date) {}
 
@@ -183,7 +184,7 @@ export class MemoryService {
   }
 
   /** Called inside the same transaction as the durable tool receipt. */
-  learn(call: PendingCall): { status: string } {
+  learn(call: PendingCall): { status: MemoryStatus } {
     const args = memoryArguments(call);
     const kind = args.kind;
     const text = typeof args.text === "string" ? args.text.trim() : "";
