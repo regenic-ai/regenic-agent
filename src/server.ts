@@ -124,6 +124,11 @@ async function handle(
       send(response, 200, agent.snapshot());
       return;
     }
+    if (request.method === "POST" && url.pathname === "/api/memory/manage") {
+      await agent.manageMemory(body);
+      send(response, 200, agent.snapshot());
+      return;
+    }
     if (request.method === "POST" && url.pathname === "/api/memory/preview") {
       send(response, 200, { preview: agent.promptPreview(memoryDraft(body)) });
       return;

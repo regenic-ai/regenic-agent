@@ -41,10 +41,15 @@ describe("kernel start replay through HTTP", { skip: harness ? false : "set REGE
       });
       assert.equal(installed.status, 201, JSON.stringify(installed.body));
       const executorId = installed.body.id;
+      const context = {
+        type: "assistant_context",
+        memory: { revision: 7, facts: [{ key: "work.location", text: "我在杭州工作" }], preferences: [], rules: [] },
+      };
       const first = await kernel.startRun({
         chainId: "front-http",
         executorId,
         task: "Say hello",
+        context,
         clientRequestId: "req-http-1",
       });
       const removed = await fetch(`${origin}/v1/me/executors/${executorId}`, { method: "DELETE" });
@@ -53,15 +58,25 @@ describe("kernel start replay through HTTP", { skip: harness ? false : "set REGE
         chainId: "front-http",
         executorId,
         task: "Say hello",
+        context,
         clientRequestId: "req-http-1",
       });
       assert.equal(replay.run_id, first.run_id);
       assert.equal(started.length, 1);
+      assert.match(JSON.stringify(started[0]), /我在杭州工作/);
+      await assert.rejects(
+        () => kernel.startRun({
+          chainId: "front-http", executorId, task: "Say hello", clientRequestId: "req-http-1",
+          context: { ...context, memory: { ...context.memory, facts: [] } },
+        }),
+        error => error instanceof KernelRequestError && error.code === "request_conflict",
+      );
       await assert.rejects(
         () => kernel.startRun({
           chainId: "front-http",
           executorId,
           task: "Say something else",
+          context,
           clientRequestId: "req-http-1",
         }),
         (error) => error instanceof KernelRequestError && error.code === "request_conflict",
