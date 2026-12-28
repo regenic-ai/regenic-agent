@@ -1,5 +1,6 @@
 import { activityFactLabel, resultEvidenceIds, type RunItemView, type ThreadActivityFact, type ThreadSourceMessage, type ThreadStatusFact } from "./kernel";
 import { activityFactId, linkedMessageId, projectEntry, sourceMessageId, statusFactId, type EntryProjection } from "./projection";
+import { memoryResult, reconcileMemoryReply } from "./memory-feedback";
 import { parseStartRequest } from "./start-request";
 import type { AgentStore, BubbleRecord, RunRecord } from "./store";
 
@@ -263,6 +264,8 @@ export class MessageProjector {
     fallback: string, group: "0" | "1", index: number,
   ): void {
     const anchor = run.bubble_id ? this.store.bubble(run.bubble_id) : null;
+    const receipt = run.role === "front" ? this.store.meta("memory_result:" + run.run_id) : null;
+    if (receipt) text = reconcileMemoryReply(text, memoryResult(receipt));
     const at = anchor ? `${anchor.created_at}/result/${group}/${String(index).padStart(10, "0")}` : undefined;
     if (entry) {
       this.adoptLinkedAnswer(run, entry, text, taskId, at);

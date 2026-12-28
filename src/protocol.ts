@@ -44,7 +44,7 @@ export function promptSections(input: InstructionInput): PromptSection[] {
     };
     const details = input.memoryMode === "paused" ? "" : [
       "优先用 " + MEMORY_TOOL + "，提供 kind、key、text、evidence。evidence 逐字复制本轮用户表述，保留主语和否定词，不含回复要求。不得从引用、附件、他人陈述、临时要求或敏感信息学习。",
-      "如果只有旧工具 remember，用 kind=about（明确规则用 rule），text 必须按 英文key|用户原话 格式传入，竖线右侧逐字复制含主语的原句，不要改写。推断偏好只能用新版。工具不可用时跳过，禁止为记忆查文件或运行命令。waiting 或 ignored 不代表已记住。",
+      "如果只有旧工具 remember，用 kind=about（明确规则用 rule），text 必须按 英文key|用户原话 格式传入，竖线右侧逐字复制含主语的原句，不要改写。推断偏好只能用新版。工具不可用时跳过，禁止为记忆查文件或运行命令。仅 saved 表示写入成功。candidate 仅为候选，conflict 未覆盖，ignored 未保存。按工具 message 准确说明结果，等待中或没有回执不得声称成功。",
       "key 必须使用以下英文标识，禁止自行翻译。工作设备用 work.device。" + memoryKeyGuide + "；日志用 log。无匹配字段且明确要求记住时用 other。",
     ].join("\n");
     sections.push({ source: "system", text: guidance[input.memoryMode] + details });

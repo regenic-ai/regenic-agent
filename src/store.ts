@@ -435,6 +435,11 @@ export class AgentStore {
     `).run(key, value);
   }
 
+  memoryResults(): Map<string, string> {
+    const rows = this.db.prepare("SELECT key, value FROM meta WHERE key GLOB 'memory_result:*'").all();
+    return new Map(rows.map(row => [String(row.key).slice("memory_result:".length), String(row.value)]));
+  }
+
   memoryFact(scope: string, key: string): Fact | undefined {
     const row = this.one<{ value: string }>("SELECT value FROM memory_facts WHERE scope = ? AND key = ?", scope, key);
     return row ? JSON.parse(row.value) as Fact : undefined;
