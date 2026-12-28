@@ -2517,6 +2517,72 @@ describe("personal agent", () => {
     }
   });
 
+  browserIt("manages local facts through the memory page and preserves edits during polling", async () => {
+    const { createServer, request } = require("node:http");
+    const { agent, kernel } = await openAgent();
+    await agent.postMessage("记住我在杭州工作", "fact");
+    kernel.pending(kernel.starts[0].returned.run_id, "remember", { kind: "about", key: "work.location", text: "我在杭州工作" });
+    await agent.poll();
+    const server = await startAgentServer({ agent, pageSecret: "test-secret", port: 0, pollMs: 60000 });
+    const host = createServer((req, res) => {
+      const upstream = request(server.url + req.url, {
+        method: req.method, headers: { ...req.headers, "x-regenic-page-secret": "test-secret" },
+      }, reply => {
+        res.writeHead(reply.statusCode, reply.headers);
+        reply.pipe(res);
+      });
+      req.pipe(upstream);
+    });
+    await new Promise(resolve => host.listen(0, "127.0.0.1", resolve));
+    let chrome;
+    try {
+      chrome = await openChrome(`http://127.0.0.1:${host.address().port}/`);
+      await waitForComposer(chrome);
+      const result = await chrome.evaluate(`(async () => {
+        const find = label => [...document.querySelectorAll("#learned button")].find(b => b.textContent === label);
+        async function wait(check) {
+          for (let n = 0; n < 100; n++) {
+            if (check()) return;
+            await new Promise(resolve => setTimeout(resolve, 40));
+          }
+          throw new Error(document.querySelector("#learned").innerText);
+        }
+        document.querySelector("#memory-toggle").click();
+        await wait(() => find("来源"));
+        find("来源").click();
+        await wait(() => document.querySelector("#learned").innerText.includes("记住我在杭州工作"));
+        find("编辑").click();
+        document.querySelector("#learned input").value = "工作地是杭州";
+        document.querySelector("#learned input").dispatchEvent(new Event("input", { bubbles: true }));
+        if (!document.querySelector("#memory-save").disabled) throw new Error("Handwritten fields marked dirty");
+        await new Promise(resolve => setTimeout(resolve, 2100));
+        find("保存记忆").click();
+        await wait(() => find("撤销更新"));
+        const edited = document.querySelector("#learned").innerText.includes("工作地是杭州");
+        find("撤销更新").click();
+        await wait(() => !find("撤销更新"));
+        find("固定").click();
+        await wait(() => find("取消固定"));
+        find("删除").click();
+        find("确认删除").click();
+        await wait(() => !document.querySelector("#learned .learned-row"));
+        const select = document.querySelector("#memory-mode");
+        select.value = "auto";
+        select.dispatchEvent(new Event("change"));
+        await wait(() => !select.disabled);
+        return edited;
+      })()`);
+      assert.equal(result, true);
+      assert.equal(agent.snapshot().memory.mode, "auto");
+      assert.deepEqual(agent.snapshot().memory.facts, []);
+    } finally {
+      if (chrome) await chrome.close();
+      await new Promise(resolve => host.close(resolve));
+      await server.close();
+      agent.close();
+    }
+  });
+
   browserIt("lets the user edit memory without a poll wiping the draft", async () => {
     const { createServer } = require("node:http");
     const state = {
@@ -3087,7 +3153,7 @@ describe("personal agent", () => {
     const { agent, kernel, dataDir } = await openAgent();
     let current = agent;
     try {
-      await current.postMessage("确认", "keep-actions");
+      await current.postMessage("确认，记住我周五不在", "keep-actions");
       const id = kernel.starts[0].returned.run_id;
       kernel.pushItem(id, { seq: 1, kind: "result", body: { summary: "可见回答", evidence_event_ids: ["m1"] } });
       kernel.pending(id, "ask_user", { questions: [{ prompt: "继续吗？", options: ["继续"] }] });
@@ -3103,7 +3169,7 @@ describe("personal agent", () => {
       assert.equal(current.snapshot().bubbles.find((bubble) => bubble.id === question.bubble_id).body, "继续吗？");
       assert.equal(send.payload.text, "草稿");
       assert.equal(current.snapshot().bubbles.find((bubble) => bubble.id === send.bubble_id).kind, "card");
-      assert.match(current.snapshot().memory.rules, /周五不在/);
+      assert.equal(current.snapshot().memory.facts[0].text, "周五不在");
       assert.deepEqual(agentAnswers(current), ["可见回答"]);
       assert.equal(kernel.starts.length, 1);
       current.close();
@@ -3112,7 +3178,7 @@ describe("personal agent", () => {
       assert.equal(current.snapshot().cards.find((card) => card.id === question.id).status, "open");
       assert.equal(current.snapshot().bubbles.find((bubble) => bubble.id === question.bubble_id).body, "继续吗？");
       assert.equal(current.snapshot().cards.find((card) => card.id === send.id).payload.text, "草稿");
-      assert.match(current.snapshot().memory.rules, /周五不在/);
+      assert.equal(current.snapshot().memory.facts[0].text, "周五不在");
       assert.deepEqual(agentAnswers(current), ["可见回答"]);
       assert.equal(kernel.starts.length, 1);
     } finally {
@@ -5468,7 +5534,7 @@ describe("personal agent", () => {
       assert.deepEqual(kernel.answers.map((item) => item.input.error), [
         "ask_user needs at least one question",
         "send_message needs thread_id and text",
-        "remember needs kind about, rule, or log and a line of text",
+        "remember needs kind about, preference, rule, or log and a line of text",
       ]);
       assert.equal(kernel.runs.get(runId).status, "running");
     } finally {
@@ -5717,6 +5783,116 @@ describe("personal agent", () => {
     }
   });
 
+  it("binds accepted steer evidence, retries a lost receipt without resurrecting a deletion", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    let current = agent;
+    try {
+      await agent.switchExecutor("inst-b");
+      await agent.postMessage("开始", "first");
+      await agent.postMessage("记住我住在杭州", "follow");
+      assert.equal(kernel.starts.length, 1);
+      const id = kernel.starts[0].returned.run_id;
+      const args = { kind: "about", key: "user.residence", text: "我住在杭州" };
+      const call = kernel.pending(id, "remember", args);
+      kernel.answerError = new Error("lost receipt");
+      await agent.poll();
+      const [fact] = agent.snapshot().memory.facts;
+      assert.equal(fact.source.text, "记住我住在杭州");
+      await agent.manageMemory({ action: "delete", id: fact.id, revision: fact.revision });
+      agent.close();
+      current = new PersonalAgent({ dataDir, kernel });
+      await current.start();
+      for (let i = 0; i < 2; i++) {
+        kernel.runs.get(id).pending_calls = [call];
+        kernel.statusMoves.add(id);
+        await current.poll();
+      }
+      assert.ok(kernel.answers.filter(a => a.input.callId === call.call_id && a.input.result.status === "saved").length >= 2);
+      kernel.pending(id, "remember", args);
+      await current.poll();
+      assert.deepEqual(current.snapshot().memory.facts, []);
+    } finally { current.close(); }
+  });
+
+  it("shares global facts across executors and keeps conversation facts out of other chats and tasks", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.manageMemory({ action: "mode", mode: "auto" });
+      await agent.acceptMessages([{ text: "我在上海工作。我用中文。", clientId: "scope1" }], "c-alpha", "inst-a");
+      await agent.poll();
+      const first = kernel.starts[0].returned.run_id;
+      kernel.pending(first, "remember", { kind: "about", key: "work.location", text: "我在上海工作" });
+      kernel.pending(first, "remember", { kind: "preference", key: "response.language", text: "我用中文", scope: "conversation" });
+      kernel.pending(first, "start_task", { title: "周报", instruction: "整理" });
+      await agent.poll();
+      assert.equal(kernel.starts[1].context?.memory, undefined);
+      kernel.pending(kernel.starts[1].returned.run_id, "remember", { kind: "about", key: "user.name", text: "我叫小白" });
+      await agent.poll();
+      assert.equal(agent.snapshot().memory.facts.length, 2);
+      kernel.complete(first, "好的");
+      await agent.poll();
+      await agent.acceptMessages([{ text: "试试", clientId: "scope2" }], "c-beta", "inst-b");
+      await agent.poll();
+      const beta = kernel.starts.at(-1);
+      assert.equal(beta.executorId, "inst-b");
+      assert.equal(beta.context.memory.facts[0].text, "我在上海工作");
+      assert.deepEqual(beta.context.memory.preferences, []);
+      kernel.complete(beta.returned.run_id, "好的");
+      await agent.poll();
+      await agent.acceptMessages([{ text: "看看", clientId: "scope3" }], "c-alpha", "inst-a");
+      await agent.poll();
+      const alpha = kernel.starts.at(-1);
+      assert.equal(alpha.context.memory.preferences[0].text, "我用中文");
+      assert.equal(JSON.stringify(alpha.context.memory).includes("bubble"), false);
+    } finally { agent.close(); }
+  });
+
+  it("learns only with direct evidence, sends changed facts once, then clears the chain", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.switchExecutor("inst-b");
+      const input = { kind: "about", key: "work.location", text: "我在上海工作" };
+      const turn = async (message, args) => {
+        await agent.postMessage(message, "memory-" + kernel.starts.length);
+        const start = kernel.starts.at(-1);
+        const id = start.returned.run_id;
+        if (args) {
+          assert.ok(start.clientTools.some(tool => tool.name === "v1_remember"));
+          kernel.pending(id, "v1_remember", args);
+          await agent.poll();
+        }
+        kernel.complete(id, "好的");
+        await agent.poll();
+        return start;
+      };
+      assert.equal(agent.snapshot().memory.mode, "explicit");
+      await turn(input.text, input);
+      await turn("记住我的名字", input);
+      assert.deepEqual(agent.snapshot().memory.facts, []);
+      await agent.manageMemory({ action: "mode", mode: "auto" });
+      await turn(input.text, input);
+      const [first] = agent.snapshot().memory.facts;
+      assert.equal(first.source.text, input.text);
+      assert.equal(agent.snapshot().memory.about.includes("上海工作"), false);
+      const next = await turn("继续");
+      assert.deepEqual(next.context.memory.facts, [{ key: input.key, text: input.text }]);
+      assert.equal((await turn("不变")).context, undefined);
+      await turn("我在杭州工作", { ...input, text: "我在杭州工作" });
+      const updated = agent.snapshot().memory.facts[0];
+      assert.equal(updated.id, first.id);
+      assert.equal(updated.text, "我在杭州工作");
+      assert.equal((await turn("看看")).context.memory.facts[0].text, updated.text);
+      await agent.manageMemory({ action: "mode", mode: "paused" });
+      assert.deepEqual((await turn("记住我在上海工作", input)).context.memory.facts, []);
+      assert.equal(agent.snapshot().memory.facts[0].text, updated.text);
+      await agent.manageMemory({ action: "mode", mode: "auto" });
+      assert.equal((await turn("再看")).context.memory.facts[0].text, updated.text);
+      await agent.manageMemory({ action: "delete", id: updated.id, revision: updated.revision });
+      assert.deepEqual((await turn("清空")).context.memory.facts, []);
+      assert.equal((await turn("不重复清空")).context, undefined);
+    } finally { agent.close(); }
+  });
+
   it("records a remembered line from the protocol", async () => {
     const { agent, kernel } = await openAgent();
     try {
@@ -5725,9 +5901,11 @@ describe("personal agent", () => {
       kernel.pending(kernel.starts[0].returned.run_id, "remember", {"kind": "rule", "text": "我周五不在"});
       await agent.poll();
       const snapshot = agent.snapshot();
-      assert.match(snapshot.memory.rules, /我周五不在/);
-      assert.deepEqual(snapshot.memory.recent.map((entry) => [entry.kind, entry.line]), [["rule", "我周五不在"]]);
-      await agent.forgetMemory(snapshot.memory.recent[0].id);
+      assert.equal(snapshot.memory.rules, "");
+      assert.deepEqual(snapshot.memory.facts.map(f => [f.kind, f.text]), [["rule", "我周五不在"]]);
+      const { id, revision } = snapshot.memory.facts[0];
+      await agent.manageMemory({ action: "delete", id, revision });
+      assert.deepEqual(agent.snapshot().memory.facts, []);
       assert.equal(agent.snapshot().memory.rules, "");
       assert.deepEqual(agent.snapshot().memory.recent, []);
     } finally {
@@ -6496,7 +6674,7 @@ describe("personal agent", () => {
 
   it("finishes a summary after a restart when the first attempt stopped halfway", async () => {
     const { agent, kernel, dataDir } = await openAgent();
-    await agent.postMessage("汇总一下", "work");
+    await agent.postMessage("汇总一下，记住我周五不在", "work");
     const frontId = kernel.starts[0].returned.run_id;
     kernel.pending(frontId, "start_task", { title: "报销", instruction: "汇总发票" });
     kernel.pending(frontId, "remember", { kind: "rule", text: "我周五不在" });
@@ -6513,7 +6691,7 @@ describe("personal agent", () => {
       now: () => new Date("2026-12-16T07:00:00.000Z"),
     });
     await restarted.start();
-    assert.equal((restarted.snapshot().memory.rules.match(/我周五不在/g) ?? []).length, 1);
+    assert.deepEqual(restarted.snapshot().memory.facts.map(f => f.text), ["我周五不在"]);
     assert.equal(kernel.starts.length, 2);
     assert.equal(kernel.starts[1].chainId.startsWith("task-"), true);
     assert.match(kernel.starts[1].task, /汇总发票/);
@@ -6521,14 +6699,14 @@ describe("personal agent", () => {
     assert.equal(restarted.snapshot().bubbles.find((bubble) => bubble.client_id === "work").turn_state, "running");
     await restarted.poll();
     assert.equal(kernel.starts.length, 2);
-    assert.equal((restarted.snapshot().memory.rules.match(/我周五不在/g) ?? []).length, 1);
+    assert.deepEqual(restarted.snapshot().memory.facts.map(f => f.text), ["我周五不在"]);
     restarted.close();
   });
 
   it("holds the next message until a failed result has been applied", async () => {
     const { agent, kernel } = await openAgent();
     try {
-      await agent.postMessage("汇总一下", "work");
+      await agent.postMessage("汇总一下，记住我周五不在", "work");
       await agent.postMessage("接着问", "next");
       const frontId = kernel.starts[0].returned.run_id;
       kernel.pending(frontId, "start_task", { title: "报销", instruction: "汇总发票" });
@@ -6548,7 +6726,7 @@ describe("personal agent", () => {
       assert.equal(kernel.starts.length, 3);
       assert.equal(kernel.starts[1].chainId.startsWith("task-"), true);
       assert.match(kernel.starts[2].task, /接着问/);
-      assert.match(kernel.starts[2].task, /# 规则\n一直遵守：\n我周五不在/);
+      assert.equal(kernel.starts[2].context.memory.rules[0].text, "我周五不在");
       assert.equal(agent.snapshot().bubbles.find((bubble) => bubble.client_id === "next").turn_state, "running");
     } finally {
       agent.close();
@@ -6584,7 +6762,7 @@ describe("personal agent", () => {
   it("waits to continue a protocol question until the result that asked is applied", async () => {
     const { agent, kernel } = await openAgent();
     try {
-      await agent.postMessage("汇总一下", "work");
+      await agent.postMessage("汇总一下，记住我周五不在", "work");
       const front = kernel.starts[0];
       kernel.pending(front.returned.run_id, "ask_user", { questions: [{ prompt: "要记住吗", options: ["要", "不要"] }] });
       kernel.pending(front.returned.run_id, "start_task", { title: "报销", instruction: "汇总发票" });
@@ -6596,7 +6774,7 @@ describe("personal agent", () => {
       assert.equal(kernel.starts.length, 1);
       await agent.poll();
       assert.equal(kernel.starts.length, 2);
-      assert.match(agent.snapshot().memory.rules, /我周五不在/);
+      assert.equal(agent.snapshot().memory.facts[0].text, "我周五不在");
       assert.equal(agent.snapshot().cards.find((item) => item.id === card.id).status, "done");
     } finally {
       agent.close();

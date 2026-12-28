@@ -1,10 +1,16 @@
 /** Tools the assistant declares on a run. Core forwards them and does not interpret them. */
 
+import { memoryKeys } from "./memory-service";
+
 export interface ClientToolDefinition {
   name: string;
   description: string;
   input_schema: Record<string, unknown>;
 }
+
+// Shared MCP catalogs omit names with conflicting declarations. A pre-upgrade
+// run may still be awaiting a user answer with the old "remember" schema.
+export const MEMORY_TOOL = "v1_remember";
 
 export const CLIENT_TOOLS: ClientToolDefinition[] = [
   {
@@ -53,6 +59,8 @@ export const CLIENT_TOOLS: ClientToolDefinition[] = [
       required: ["title", "instruction"],
     },
   },
+  // Keep this declaration byte-for-byte compatible with 0.2.13. Some MCP
+  // clients dispatch the short name even when the model selects v1_remember.
   {
     name: "remember",
     description: "记下用户说出的一行长期内容。kind 为 about、rule 或 log。只有结果是 saved 才算记住。",
@@ -64,6 +72,23 @@ export const CLIENT_TOOLS: ClientToolDefinition[] = [
         text: { type: "string" },
       },
       required: ["kind", "text"],
+    },
+  },
+  {
+    name: MEMORY_TOOL,
+    description: "仅从本人直接输入提取长期事实 about、偏好 preference 或明确规则 rule。log 仅用于明确要求的今日记录。提供匹配的 key、逐字 evidence 和原文中的简短 text。推断偏好用 observe。只有 saved 才算记住。",
+    input_schema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        kind: { type: "string", enum: ["about", "rule", "log", "preference"] },
+        key: { type: "string", enum: [...memoryKeys, "log", "other"], description: "稳定字段，例如 work.device 表示常用设备。今日记录用 log，用户明确要求记录且没有合适字段才用 other。" },
+        operation: { type: "string", enum: ["set", "observe"] },
+        scope: { type: "string", enum: ["global", "conversation"] },
+        evidence: { type: "string", maxLength: 240, description: "逐字复制本轮用户原话中的完整事实，保留主语和否定词，不含其他任务或回复要求。" },
+        text: { type: "string" },
+      },
+      required: ["kind", "key", "text", "evidence"],
     },
   },
   {

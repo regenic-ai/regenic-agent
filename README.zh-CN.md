@@ -12,6 +12,12 @@ Regenic Agent 在应用数据目录中保存对话、任务、问题卡和记忆
 
 [架构与消息流转](docs/ARCHITECTURE.zh-CN.md) · [English](docs/ARCHITECTURE.md)
 
+## 对话记忆
+
+在助手的「记忆」页选择「自动学习」即可根据对话更新事实和偏好。默认仅在明确要求时保存。暂停读写不会影响手写设定或今日记录。可以查看来源、编辑、固定、撤销上次更新或删除。通过对话保存需要执行器支持客户端工具。
+
+事实保存在应用本机的 `agent.db`。选入上下文的内容会经过 Core 和当前执行器，可能到达远程模型。删除记忆不会清除历史请求。若要避免旧对话继续影响回答，请删除相关记忆后新建对话。
+
 ## 开始使用
 
 需要 Node.js 22.14 或更高版本，以及可用的 Regenic 环境。宿主安装请参阅 [Regenic 安装文档](https://github.com/regenic-ai/regenic/blob/main/docs/zh/SETUP_AND_CLI.md)。

@@ -155,15 +155,20 @@ ${AGENT_PAGE_CSS}  </style>
     <div class="conversation" id="conversation">
       <div class="content">
         <section id="memory" hidden>
-          <p class="memory-lead">你写的三段会写进提示词。今天的记录和这一轮之前的对话放在后面的 CONTEXT 里，有变化才附上。对话里让助手记住的话也会写到这里。</p>
+          <p class="memory-lead">记忆保存在本机。选入提示的内容会交给当前执行器，可能发送到远程模型。删除记忆不会删除已发送的对话。</p>
+          <label class="memory-head"><span class="memory-name">对话记忆</span>
+            <select id="memory-mode" aria-label="对话记忆"><option value="explicit">仅明确要求时记住</option><option value="auto">自动学习</option><option value="paused">暂停读写</option></select>
+          </label>
+          <p class="memory-hint" id="memory-explain">暂停不影响手写设定和今日记录。</p>
           <h2 class="memory-layer">你写的</h2>
           <div class="memory-field"><span class="memory-head"><span class="memory-name">助手设定</span><span class="memory-tools"><button class="memory-link" id="memory-role-reset" type="button">恢复默认</button><span class="memory-count" data-count="role"></span></span></span><span class="memory-hint">角色和说话方式，可以恢复默认</span><textarea data-memory="role" data-limit="${MEMORY_LIMITS.role}" rows="3" aria-label="助手设定"></textarea></div>
           <label class="memory-field"><span class="memory-head"><span class="memory-name">关于你</span><span class="memory-count" data-count="about"></span></span><span class="memory-hint">称呼、时区、工作背景</span><textarea data-memory="about" data-limit="${MEMORY_LIMITS.about}" rows="4" placeholder="例如：叫我阿年；时区 Asia/Shanghai" aria-label="关于你"></textarea></label>
           <label class="memory-field"><span class="memory-head"><span class="memory-name">规则</span><span class="memory-count" data-count="rules"></span></span><span class="memory-hint">一行一条，执行器一直遵守</span><textarea data-memory="rules" data-limit="${MEMORY_LIMITS.rules}" rows="6" placeholder="例如：先给结论；对外发消息前先给我确认" aria-label="规则"></textarea></label>
+          <section class="memory-recent" id="learned"><h2 class="memory-layer">助手了解到的</h2><div id="learned-list"></div></section>
           <h2 class="memory-layer">每轮变化</h2>
           <label class="memory-field"><span class="memory-head"><span class="memory-name">今天</span><span class="memory-count" data-count="log"></span></span><span class="memory-hint">今天做过的事，明天换一页，放进 CONTEXT 的 today</span><textarea data-memory="log" data-limit="${MEMORY_LIMITS.log}" rows="4" placeholder="例如：- 汇总了本周发票" aria-label="今天"></textarea></label>
           <div class="memory-recent" id="memory-recent" hidden><span class="memory-name">助手最近记下</span><ul></ul></div>
-          <details class="memory-preview"><summary>查看执行器收到的提示</summary><div id="memory-prompt"></div></details>
+          <details class="memory-preview"><summary>预览新会话的提示</summary><div id="memory-prompt"></div></details>
           <div class="memory-actions">
             <span id="memory-status" class="note" role="status"></span>
             <button class="quiet" id="memory-cancel" type="button" disabled>还原</button>
@@ -354,6 +359,117 @@ ${AGENT_PAGE_CSS}  </style>
         return item;
       }));
     }
+    const modeSelect = document.querySelector("#memory-mode");
+    const learnedList = document.querySelector("#learned-list");
+    let learnedVersion = "";
+    let editingFact = false;
+    let managing = false;
+    async function manageFact(body) {
+      if (managing) return;
+      if (editingFact && !["edit", "delete"].includes(body.action)) {
+        modeSelect.value = lastState.memory.mode || "explicit";
+        memoryStatus("请先保存或取消正在编辑的记忆");
+        return;
+      }
+      managing = true;
+      modeSelect.disabled = true;
+      try {
+        const response = await fetch("/api/memory/manage", {
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error?.message || "保存失败");
+        lastState = result;
+        modeSelect.value = result.memory.mode;
+        editingFact = false;
+        learnedVersion = "";
+        renderLearned(result);
+        if (memoryDirty) void previewDraft();
+        else renderPreview(result.memory.preview);
+        memoryStatus("已更新，下次请求生效");
+      } catch (error) {
+        modeSelect.value = lastState.memory.mode || "explicit";
+        memoryStatus(error.message || "记忆更新失败，请重试");
+      } finally {
+        managing = false;
+        modeSelect.disabled = false;
+      }
+    }
+    modeSelect.onchange = () => { void manageFact({ action: "mode", mode: modeSelect.value }); };
+    function renderLearned(state) {
+      const facts = state.memory.facts || [];
+      const selected = (state.executors || []).find(e => e.id === state.executor_id);
+      if (!managing) modeSelect.value = state.memory.mode || "explicit";
+      document.querySelector("#memory-explain").textContent =
+        "暂停不影响手写设定和今日记录。" + (selected && !selected.client_tools ? "当前执行器无法通过对话保存记忆。" : "");
+      const version = JSON.stringify(facts);
+      if (editingFact || version === learnedVersion) return;
+      learnedVersion = version;
+      learnedList.replaceChildren();
+      if (!facts.length) {
+        learnedList.textContent = "暂无记忆。可以在对话中说「记住我喜欢先看结论」。";
+        return;
+      }
+      for (const [kind, label] of [["about", "关于你"], ["preference", "回答偏好"], ["rule", "明确规则"]]) {
+        const group = facts.filter(f => f.kind === kind);
+        if (!group.length) continue;
+        const heading = document.createElement("h3");
+        heading.textContent = label;
+        learnedList.append(heading);
+        for (const f of group) {
+          const row = document.createElement("div");
+          row.className = "learned-row";
+          const line = document.createElement("span");
+          line.textContent = (f.pinned ? "已固定 · " : "") + (f.scope === "*" ? "" : "仅原会话 · ")
+            + (f.status === "candidate" ? "待确认，不参与回答 · " : "") + f.text;
+          const actions = document.createElement("div");
+          actions.className = "memory-tools";
+          const apply = (action, text) => manageFact({ action, id: f.id, revision: f.revision, text });
+          const button = (name, click) => {
+            const b = document.createElement("button");
+            b.type = "button";
+            b.className = "memory-link";
+            b.textContent = name;
+            b.onclick = click;
+            actions.append(b);
+          };
+          const source = document.createElement("div");
+          source.hidden = true;
+          source.className = "memory-hint";
+          source.textContent = f.source ? f.source.at.slice(0, 10) + " · " + f.source.text : "原消息已不可用";
+          button("来源", () => { source.hidden = !source.hidden; });
+          const cancel = () => {
+            editingFact = false;
+            learnedVersion = "";
+            renderLearned(lastState);
+          };
+          button(f.status === "candidate" ? "确认或编辑" : "编辑", () => {
+            if (editingFact) return;
+            editingFact = true;
+            const input = document.createElement("input");
+            input.setAttribute("aria-label", "编辑记忆");
+            input.maxLength = 240;
+            input.value = f.text;
+            line.replaceWith(input);
+            actions.replaceChildren();
+            button("保存记忆", () => apply("edit", input.value));
+            button("取消", cancel);
+            input.focus();
+          });
+          if (f.status === "active") button(f.pinned ? "取消固定" : "固定", () => apply("pin"));
+          if (f.canUndo) button("撤销更新", () => apply("undo"));
+          button("删除", () => {
+            if (editingFact) return;
+            editingFact = true;
+            actions.replaceChildren();
+            button("确认删除", () => apply("delete"));
+            button("取消", cancel);
+          });
+          row.append(line, actions, source);
+          learnedList.append(row);
+        }
+      }
+    }
     function fillMemory(state) {
       if (!state || !state.memory) return;
       for (const field of memoryFields()) {
@@ -363,6 +479,7 @@ ${AGENT_PAGE_CSS}  </style>
       previewSeq += 1;
       renderPreview(state.memory.preview);
       memoryDirty = false;
+      renderLearned(state);
       renderRecent(state.memory.recent);
       syncMemorySave();
     }
@@ -441,7 +558,8 @@ ${AGENT_PAGE_CSS}  </style>
       }
     }
     memoryToggle.onclick = () => setMemoryOpen(memory.hidden);
-    memory.addEventListener("input", () => {
+    memory.addEventListener("input", (event) => {
+      if (!event.target.matches("[data-memory]")) return;
       memoryDirty = true;
       syncMemorySave();
       renderRecent(lastState && lastState.memory ? lastState.memory.recent : []);

@@ -1,3 +1,4 @@
+import type { Fact } from "./memory-service";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -165,6 +166,13 @@ export class AgentStore {
     mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS memory_facts (
+        id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        key TEXT NOT NULL,
+        value TEXT NOT NULL,
+        UNIQUE(scope, key)
+      );
       CREATE TABLE IF NOT EXISTS meta (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
@@ -212,6 +220,7 @@ export class AgentStore {
         ON commands (client_request_id);
       CREATE UNIQUE INDEX IF NOT EXISTS commands_source
         ON commands (source_message_id);
+      CREATE INDEX IF NOT EXISTS commands_memory_run ON commands (run_id, state);
       CREATE INDEX IF NOT EXISTS commands_ready
         ON commands (state, executor_id, chain_id, seq);
       CREATE TABLE IF NOT EXISTS attempts (
@@ -424,6 +433,39 @@ export class AgentStore {
       INSERT INTO meta (key, value) VALUES (?, ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value
     `).run(key, value);
+  }
+
+  memoryFact(scope: string, key: string): Fact | undefined {
+    const row = this.one<{ value: string }>("SELECT value FROM memory_facts WHERE scope = ? AND key = ?", scope, key);
+    return row ? JSON.parse(row.value) as Fact : undefined;
+  }
+
+  memoryFacts(conversation?: string): Fact[] {
+    const rows = conversation
+      ? this.db.prepare("SELECT value FROM memory_facts WHERE scope IN ('*', ?)").all(conversation)
+      : this.db.prepare("SELECT value FROM memory_facts ORDER BY rowid DESC").all();
+    return rows.map(row => JSON.parse(String(row.value)) as Fact);
+  }
+
+  putMemoryFact(item: Fact): void {
+    this.db.prepare(`
+      INSERT INTO memory_facts (id, scope, key, value) VALUES (?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET value = excluded.value
+    `).run(item.id, item.scope, item.key, JSON.stringify(item));
+  }
+
+  deleteMemoryFact(id: string): void {
+    this.db.prepare("DELETE FROM memory_facts WHERE id = ?").run(id);
+  }
+
+  memoryInputs(runId: string): BubbleRecord[] {
+    const run = this.run(runId);
+    if (!run || run.role !== "front" || !run.bubble_id) return [];
+    return this.db.prepare(`
+      SELECT b.* FROM bubbles b JOIN commands c ON c.source_message_id = b.id
+      WHERE c.state = 'accepted' AND c.run_id = ?
+        AND ((c.operation IN ('start', 'continue') AND b.id = ?) OR c.operation = 'steer')
+    `).all(runId, run.bubble_id) as unknown as BubbleRecord[];
   }
 
   bubbleByClient(clientId: string): BubbleRecord | null {

@@ -12,6 +12,12 @@ The app is installed as `@regenic-ai/regenic-agent`. Its legacy extension ID, `r
 
 [Architecture and message flow](docs/ARCHITECTURE.md) · [简体中文](docs/ARCHITECTURE.zh-CN.md)
 
+## Conversation memory
+
+Open Memory and choose automatic learning to update facts and preferences during chats. By default the assistant saves a fact only on explicit request. Pausing leaves handwritten settings and daily notes in effect. You can inspect sources, edit, pin, undo the last update, or delete entries. Saving from chat requires an executor with client tool support.
+
+Facts live in the app's local `agent.db`. Selected context passes through Core and the current executor and may reach a remote model. Deleting a fact leaves past requests intact. Start a new conversation after deleting a fact to avoid carrying over earlier chat history.
+
 ## Getting started
 
 Requirements: Node.js 22.14 or later and a working Regenic installation. See [Regenic setup](https://github.com/regenic-ai/regenic/blob/main/docs/en/SETUP_AND_CLI.md) for the host.

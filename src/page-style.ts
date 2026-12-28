@@ -434,6 +434,13 @@ export const AGENT_PAGE_CSS = `
 
     /* Memory */
     #memory { display: flex; flex-direction: column; gap: 14px; margin: 0 0 20px; }
+    #memory-mode, .learned-row input { font: inherit; font-size: 13px; color: var(--ink); background: var(--wash); border: 1px solid var(--line); padding: 6px 8px; border-radius: 7px; }
+    #learned-list { color: var(--muted); font-size: 13px; }
+    #learned-list h3 { font-size: 12px; margin: 12px 0 4px; }
+    .learned-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 9px 0; overflow-wrap: anywhere; color: var(--ink); }
+    .learned-row > span, .learned-row input { flex: 1 1 200px; min-width: 0; }
+    .learned-row .memory-tools { flex-wrap: wrap; }
+    .learned-row .memory-hint { flex-basis: 100%; }
     .memory-lead { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.6; }
     .memory-layer { margin: 4px 0 0; color: var(--subtle); font-size: 12px; font-weight: 600; letter-spacing: 0.04em; }
     .memory-field { display: flex; flex-direction: column; gap: 4px; }

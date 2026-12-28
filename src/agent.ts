@@ -1,3 +1,4 @@
+import { MemoryService, snapshotKey, type MemoryMode } from "./memory-service";
 import { CommandCommitter } from "./command-commit";
 import { IndependentLoop } from "./assistant-loops";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -32,7 +33,7 @@ import {
   type RememberedLine,
 } from "./memory";
 import { dropStoredOutgoing, readOutgoing, rememberOutgoing, type OutgoingMessage } from "./outbox";
-import { CLIENT_TOOLS, type PendingCall } from "./client-tools";
+import { CLIENT_TOOLS, MEMORY_TOOL, type PendingCall } from "./client-tools";
 import {
   assistantContext,
   chatEnvelope,
@@ -98,7 +99,13 @@ export interface AgentSnapshot {
   /** Saved schedule triggers. A row can exist without a visible reminder. */
   deliveries: DeliveryRecord[];
   cards: Array<Omit<CardRecord, "payload"> & { payload: unknown; answered_at?: string }>;
-  memory: MemoryPage & { default_role: string; preview: PromptSection[]; recent: RememberedLine[] };
+  memory: MemoryPage & {
+    default_role: string;
+    preview: PromptSection[];
+    recent: RememberedLine[];
+    mode: MemoryMode;
+    facts: ReturnType<MemoryService["list"]>;
+  };
   /** Conversation the page is showing. Bubbles carry their own `conversation_id`. */
   active_conversation: string;
   /** Listed conversations, newest first. Archived ones and ones with no user message are left out. */
@@ -112,6 +119,7 @@ export class PersonalAgent {
   private readonly dataDir: string;
   private readonly store: AgentStore;
   private readonly memory: MemoryFiles;
+  private readonly learned: MemoryService;
   private readonly kernel: KernelPort;
   private gate: Promise<void> = Promise.resolve();
   private releaseCurrent: (() => void) | null = null;
@@ -193,6 +201,7 @@ export class PersonalAgent {
       (body, id) => this.system("text", body, null, id),
       (row) => this.showDeliveredSchedule(row));
     this.memory = new MemoryFiles(options.dataDir, this.timeZone);
+    this.learned = new MemoryService(this.store, this.memory, this.now);
     this.receipts = new ReceiptReconciler({
       store: this.store,
       kernel: this.kernel,
@@ -556,6 +565,14 @@ export class PersonalAgent {
     });
   }
 
+  async manageMemory(input: Record<string, unknown>): Promise<void> {
+    await this.enqueue(async () => {
+      this.store.transaction(() => {
+        if (!this.learned.manage(input)) throw new AgentError("记忆已变化或输入无效，请检查后重试");
+      });
+    });
+  }
+
   async forgetMemory(id: string): Promise<void> {
     await this.enqueue(async () => {
       this.memory.forget(id, this.now());
@@ -868,6 +885,8 @@ export class PersonalAgent {
       memory: {
         ...this.memory.page(this.now()),
         default_role: DEFAULT_ROLE,
+        mode: this.learned.mode(),
+        facts: this.learned.list(),
         preview: this.promptPreview(),
         recent: this.memory.recent(this.now()),
       },
@@ -876,20 +895,39 @@ export class PersonalAgent {
     };
   }
 
+  private memoryFor(scope: string | null, page: MemoryPage, sent: SentMemory | null = null) {
+    const snapshot = this.learned.snapshot(scope);
+    const memoryDigest = snapshotKey(snapshot);
+    const mode: MemoryMode = scope ? this.learned.mode() : "paused";
+    const profile = memoryProfile(page);
+    const today = memoryToday(page);
+    return {
+      saved: { profile, today, memoryDigest, mode },
+      memoryMode: sent?.mode === mode ? undefined : mode,
+      profile: sent && JSON.stringify(sent.profile) === JSON.stringify(profile) ? undefined : profile,
+      context: {
+        memory: (sent?.memoryDigest ?? "") === memoryDigest ? undefined : snapshot,
+        today: sent?.today === today ? undefined : today,
+      },
+    };
+  }
+
   /** What a new session would receive, built from a draft of the memory page. */
   promptPreview(draft: Partial<MemoryPage> = {}): PromptSection[] {
     const page = { ...this.memory.page(this.now()), ...draft };
-    const context = assistantContext({ today: memoryToday(page) });
+    const memory = this.memoryFor(this.store.activeConversation(), page);
+    const context = assistantContext(memory.context);
     const executor = selectExecutor(this.executors, this.store.meta("executor_id") ?? undefined);
     const sections = promptSections({
       envelope: chatEnvelope(this.now(), "（你的消息）", this.timeZone),
       intro: true,
       tools: this.toolsReady(executor),
-      profile: memoryProfile(page),
+      memoryMode: memory.memoryMode,
+      profile: memory.profile,
       context,
     });
     const appended = contextText(context);
-    return appended ? [...sections, { source: "turn", field: "log", text: appended }] : sections;
+    return appended ? [...sections, { source: "turn", text: appended }] : sections;
   }
 
   private listConversations(): AgentSnapshot["conversations"] {
@@ -1227,15 +1265,11 @@ export class PersonalAgent {
       : recentConversationContext(orderBubbles(this.store.bubbles().filter((item) =>
         (item.conversation_id ?? null) === (bubble.conversation_id ?? null))), bubble.id);
     const page = this.memory.page(this.now());
-    const profile = memoryProfile(page);
-    const today = memoryToday(page);
     const memoryKey = `chain_memory:${turn.chainId}`;
-    const memoryText = JSON.stringify({ profile, today });
     const sent = turn.resume ? parseSentMemory(this.store.meta(memoryKey)) : null;
-    const context = assistantContext({
-      ...(sent?.today === today ? {} : { today }),
-      conversation,
-    });
+    const memory = this.memoryFor(bubble.schedule_ref ? null : bubble.conversation_id ?? null, page, sent);
+    const memoryText = JSON.stringify(memory.saved);
+    const context = assistantContext({ ...memory.context, conversation });
     const request: StartRunInput = {
       chainId: turn.chainId,
       executorId: executor.id,
@@ -1243,7 +1277,8 @@ export class PersonalAgent {
         envelope,
         intro: !turn.resume,
         tools: this.toolsReady(executor),
-        ...(sent && JSON.stringify(sent.profile) === JSON.stringify(profile) ? {} : { profile }),
+        memoryMode: memory.memoryMode,
+        profile: memory.profile,
         context,
       }),
       clientRequestId: bubble.client_request_id ?? startRequestId(bubble.id, bubble.client_id),
@@ -2581,15 +2616,19 @@ export class PersonalAgent {
       await this.finishPending(place, call, undefined, "this turn is already quiet");
       return;
     }
-    if (call.name === "remember") {
+    if (call.name === MEMORY_TOOL || call.name === "remember") {
       const kind = call.arguments.kind;
       const text = typeof call.arguments.text === "string" ? call.arguments.text.trim() : "";
-      if ((kind !== "about" && kind !== "rule" && kind !== "log") || !text) {
-        await this.finishPending(place, call, undefined, "remember needs kind about, rule, or log and a line of text");
+      if ((kind !== "about" && kind !== "preference" && kind !== "rule" && kind !== "log") || !text) {
+        await this.finishPending(place, call, undefined, "remember needs kind about, preference, rule, or log and a line of text");
         return;
       }
-      this.rememberOnce(kind, text, this.now());
-      await this.finishPending(place, call, { status: "saved" });
+      const receipt = { result: { status: "ignored" } };
+      this.store.transaction(() => {
+        receipt.result = this.learned.learn(call);
+        this.store.setMeta(`call:${call.call_id}`, JSON.stringify(receipt));
+      });
+      await this.submitCall(place.run_id, call.call_id, receipt);
       return;
     }
     if (call.name === "stay_quiet") {
@@ -2833,8 +2872,8 @@ export class PersonalAgent {
     if (stored) return stored;
     const executor = selectExecutor(this.executors, this.store.meta("executor_id") ?? undefined);
     if (!executor) return null;
-    const page = this.memory.page(this.now());
-    const context = assistantContext({ today: memoryToday(page) });
+    const memory = this.memoryFor(null, this.memory.page(this.now()));
+    const context = assistantContext(memory.context);
     const request: StartRunInput = {
       chainId,
       executorId: executor.id,
@@ -2842,7 +2881,8 @@ export class PersonalAgent {
         envelope: `后台任务「${title}」：\n${instruction}\n完成后直接汇报结果。`,
         intro: true,
         tools: this.toolsReady(executor),
-        profile: memoryProfile(page),
+        memoryMode: memory.memoryMode,
+        profile: memory.profile,
         context,
       }),
       clientRequestId: `task-${taskId}`,
@@ -2874,15 +2914,6 @@ export class PersonalAgent {
     return request;
   }
 
-
-  private rememberOnce(kind: "about" | "rule" | "log", text: string, now: Date): void {
-    const page = this.memory.page(now);
-    const current = kind === "about" ? page.about : kind === "rule" ? page.rules : page.log;
-    const line = kind === "log" ? `- ${text.trim()}` : text.trim();
-    const last = current.split("\n").filter((item) => item.length > 0).at(-1);
-    if (last === line) return;
-    this.memory.remember(kind, text, now);
-  }
 
   private rememberRun(snapshot: RunSnapshot, role: "front" | "task", bubbleId: string | null, taskId: string | null): void {
     this.store.insertRun({
@@ -3950,10 +3981,17 @@ function orderBubbles(rows: BubbleRecord[]): BubbleRecord[] {
 }
 
 /** Memory a chain's session already received. */
-function parseSentMemory(value: string | null): { profile: MemoryProfile; today: string } | null {
+interface SentMemory {
+  profile: MemoryProfile;
+  today: string;
+  memoryDigest?: string;
+  mode?: MemoryMode;
+}
+
+function parseSentMemory(value: string | null): SentMemory | null {
   if (!value) return null;
   try {
-    return JSON.parse(value) as { profile: MemoryProfile; today: string };
+    return JSON.parse(value) as SentMemory;
   } catch {
     return null;
   }

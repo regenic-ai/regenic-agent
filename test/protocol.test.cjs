@@ -59,3 +59,22 @@ describe("assistant instruction", () => {
     assert.equal(assistantContext({ today: "" }), undefined);
   });
 });
+
+it("preserves memory-only and empty replacement contexts across frozen requests", () => {
+  const { parseStartRequest, serializeStartRequest } = require("../dist/start-request");
+  for (const facts of [[], [{ key: "work.role", text: "产品" }]]) {
+    const memory = { revision: 4, facts, preferences: [], rules: [] };
+    const context = assistantContext({ memory });
+    assert.deepEqual(context.memory, memory);
+    const request = { chainId: "c", executorId: "e", task: "test", clientRequestId: "t", context };
+    assert.deepEqual(parseStartRequest(serializeStartRequest(request)), request);
+    const crowded = assistantContext({
+      memory, today: "\u0001".repeat(2000),
+      conversation: { type: "recent_conversation", messages: [{ role: "user", text: "x".repeat(3000) }] },
+    });
+    assert.ok(JSON.stringify(crowded).length <= 8000);
+    assert.deepEqual(crowded.memory, memory);
+    assert.deepEqual(parseRecentConversationContext(crowded), crowded);
+  }
+  assert.equal(parseRecentConversationContext({ type: "assistant_context", memory: {} }), null);
+});
