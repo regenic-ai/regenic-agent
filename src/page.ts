@@ -1011,11 +1011,15 @@ ${centerCss}
           return;
         }
         if(group.review && ["retry_summary","partial"].includes(data.op) && !confirm("部分结果没有原始证据。确认仅依据执行器陈述继续汇总？"))return;
+        if(["exclude","stop_step"].includes(data.op)){
+          const target=group.steps.find(s=>s.key===data.key);
+          if(!target || !confirm("仅排除这一步？"+target.instruction.slice(0,120)+"。其他步骤继续。运行中会请求停止，不支持取消时等待远端结束。部分汇总需另行确认。"))return;
+        }
         if (data.op === "edit") return openGroupForm(group);
         if (data.op === "stop" && !confirm("停止以下未完成步骤？已完成的材料将保留，远端可能仍在运行。"+group.steps.filter(s=>!["ready","failed","stopped"].includes(s.state)).map(s=>s.instruction.slice(0,50)).join("、"))) return;
         const step = group.steps.find(s=>s.key === data.key);
         await submitAction(button,"/api/task-groups/"+data.id+"/actions",JSON.stringify({
-          action:data.op, expected_version:group.version, step_key:data.key, expected_task_id:step?.task_id,
+          action:data.op, expected_version:group.version, step_key:data.key, expected_task_id:step?.task_id, expected_run_id:step?.run_id,
           client_request_id:crypto.randomUUID()
         }));
         return;

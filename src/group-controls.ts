@@ -18,7 +18,7 @@ type Control = {
   step_key: string;
   task_id: string;
   run_id: string | null;
-  kind: "steer" | "reroute" | "revision";
+  kind: "steer" | "reroute" | "revision" | "exclude";
   state: string;
   instruction: string;
   executor_id: string;
@@ -49,7 +49,7 @@ export class GroupControls {
       s.task_id !== body.expected_task_id ||
       s.step_key === "__summary" ||
       !["running", "needs_decision"].includes(g.phase) ||
-      g.generation > 0
+      (g.generation > 0 && this.store.meta("replan:"+g.id)!==String(g.generation))
     )
       throw new GroupError("当前步骤已变化或进入汇总", 409);
     const task = this.store.task(s.task_id)!;
@@ -61,6 +61,18 @@ export class GroupControls {
       throw new GroupError("执行回执尚未确认或目标已变化", 409);
     const state = this.service.result(s).state;
     const current = catalog.find((e) => e.id === s.executor_id);
+    if (body.action === "exclude" || body.action === "stop_step") {
+      if (s.excluded_reason || !["queued","ready","running","syncing","waiting"].includes(state))
+        throw new GroupError("步骤状态已变化",409);
+      const active = !!task.run_id && (state==="running" || state==="waiting");
+      const reason = body.action==="stop_step" ? "用户停止" : "用户排除";
+      const id="gc-"+randomUUID();
+      this.db.write(`INSERT INTO group_controls(id,group_id,step_key,task_id,run_id,kind,state,instruction,executor_id,created_at)
+        VALUES(?,?,?,?,?,'exclude',?,?,?,?)`,id,g.id,s.step_key,s.task_id,task.run_id,
+        active ? (current?.cancel ? "pending" : "draining") : "delivered",reason,s.executor_id,this.service.stamp());
+      if (!active) this.exclude(this.control(id));
+      return;
+    }
     const steer = body.action === "steer";
     // DSH can accept a new prompt after the first turn has already closed.
     // Never use the earlier answer as proof that this extra instruction ran.
@@ -127,6 +139,13 @@ export class GroupControls {
       c.group_id,
     );
   }
+  private exclude(c: Control) {
+    this.db.write("UPDATE group_steps SET excluded_reason=? WHERE group_id=? AND step_key=?",c.instruction,c.group_id,c.step_key);
+    this.db.write("UPDATE group_attempts SET dispatch='cancelled' WHERE task_id=? AND dispatch='queued'",c.task_id);
+    if (!c.run_id) this.store.updateTask(c.task_id,{status:"stopped",status_line:c.instruction});
+    this.settle(c,"delivered");
+  }
+
   private replace(g: Group, s: Step, c: Control) {
     const spec = JSON.parse(s.spec_json);
     spec.executor_id = c.executor_id;
@@ -174,6 +193,10 @@ export class GroupControls {
       if (this.busy.has(c.id)) continue;
       const run = this.store.run(c.run_id);
       const ended = run && ["completed", "failed", "cancelled"].includes(run.status);
+      if(c.kind==="exclude" && ended){
+        this.store.transaction(()=>this.exclude(c));
+        continue;
+      }
       if (c.kind === "revision" && ended && ["ready", "failed"].includes(this.service.result(s).state)) {
         this.store.transaction(() => this.replace(g, s, c));
         continue;
@@ -208,7 +231,7 @@ export class GroupControls {
       } else {
         const receipt = await this.host.cancel(c.run_id!);
         if (receipt.run_id !== c.run_id) throw new Error("wrong run");
-        state = receipt.remote_stop === "unsupported" ? "rejected" : "draining";
+        state = receipt.remote_stop === "unsupported" && c.kind!=="exclude" ? "rejected" : "draining";
       }
     } catch (error) {
       const status = (error as { httpStatus?: number }).httpStatus;

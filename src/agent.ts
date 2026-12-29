@@ -842,6 +842,15 @@ export class PersonalAgent {
       : !!run.bubble_id && recent(this.store.bubble(run.bubble_id)?.created_at);
   }
 
+  groupDetail(id:string, request?:unknown) {
+    const group=this.groups.views(this.executors).find(g=>g.id===id);
+    if(!group)throw new GroupError("找不到任务",404);
+    const op=typeof request==="string" ? this.store.groups.all<{operation_id:string}>(
+      "SELECT operation_id FROM group_actions WHERE group_id=? AND client_request_id=?",id,request)[0] : undefined;
+    const steps=group.steps.filter(s=>s.key!=="__summary");
+    return {group,ready:steps.filter(s=>s.state==="ready").length,total:steps.length,...op};
+  }
+
   diagnostics() { return groupDiagnostics(this.store.groups); }
 
   private planners(primary: string) {
@@ -862,7 +871,7 @@ export class PersonalAgent {
     if (typeof body.client_request_id === "string" && this.store.groups.all(
       "SELECT 1 FROM group_actions WHERE group_id=? AND client_request_id=?", id, body.client_request_id,
     ).length) return this.groupAction(id, body);
-    if (body.action === "revise_goal" || body.action === "steer" || body.action === "reroute" || (body.action === "approve" && this.store.groups.all(
+    if (body.action === "exclude" || body.action === "stop_step" || body.action === "revise_goal" || body.action === "steer" || body.action === "reroute" || (body.action === "approve" && this.store.groups.all(
       "SELECT 1 FROM task_groups WHERE id=? AND phase='awaiting_approval'", id,
     ).length)) {
       const current = await this.runtime.invoke("approve:catalog", () => this.kernel.listExecutors(), "read");

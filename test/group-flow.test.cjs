@@ -562,3 +562,44 @@ it("holds an offline summary before dispatch and reroutes it once",async t=>{
   f.finish(2,"final");await f.poll();
   assert.equal(f.group().phase,"delivered");
 });
+
+it("stops a queued step once and requires explicit partial delivery", async t => {
+  const f=await fixture(t);
+  const id=f.agent.createGroup({...plan,steps:plan.steps.map(s=>({...s,executor_id:"a"}))});
+  await flush();
+  assert.equal(f.starts.length,1);
+  const op=control(f,1,"stop_step");
+  await f.agent.submitGroupAction(id,op);
+  await f.agent.submitGroupAction(id,op);
+  assert.ok(f.agent.groupDetail(id,op.client_request_id).operation_id);
+  f.finish(0,"有效结果");
+  await f.poll();
+  await f.poll();
+  assert.equal(f.group().phase,"needs_decision");
+  assert.equal(f.starts.length,1);
+  f.action("partial");
+  await flush();
+  f.finish(1,"汇总");
+  await f.poll();
+  assert.equal(f.group().phase,"partial");
+  assert.ok(f.agent.snapshot().bubbles.some(b=>b.body.includes("仅依据 1/2 项")));
+});
+
+it("keeps a late completion out of the summary after exclusion", async t => {
+  const f=await fixture(t);
+  const id=f.agent.createGroup(plan);
+  await flush();
+  f.kernel.stopRun=async run=>({...await f.kernel.getRun(run),remote_stop:"requested"});
+  await f.agent.submitGroupAction(id,control(f,1,"exclude"));
+  await flush();
+  f.finish(0,"有效结果");
+  f.finish(1,"LATE-DISCARD");
+  await f.poll();
+  await f.poll();
+  assert.equal(f.group().phase,"needs_decision");
+  assert.equal(f.agent.groupDetail(id).ready,1);
+  f.action("partial");
+  await flush();
+  assert.equal(f.starts.length,3);
+  assert.doesNotMatch(JSON.stringify(f.starts[2]),/LATE-DISCARD/);
+});

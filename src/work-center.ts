@@ -174,11 +174,13 @@ export const centerScript = `
     if(s.key==="__summary")return ((g.phase==="needs_decision" && s.state==="failed") || (g.phase==="synthesizing" && s.offline)) &&
       lastState.executors.some(e=>e.interactive && e.id!==s.executor_id)?action("reroute","改投汇总",s.key):"";
     const c=s.control;
-    const note=c?'<small class="control-note">'+(c.kind==="revision"?"追加修订":c.kind==="steer"?"追加要求":"改投至 "+label(c.executor_id))+" · "+({pending:"等待提交",checking:"核对中",draining:"等待旧任务结束",delivered:"已受理",revised:"已安排修订",rejected:"未受理",discarded:"已取消"})[c.state]+'</small>':"";
-    if(s.pending || g.generation || !["running","needs_decision"].includes(g.phase) || !s.task_id)return note;
+    const note=c?'<small class="control-note">'+(c.kind==="exclude"?"停止并排除":c.kind==="revision"?"追加修订":c.kind==="steer"?"追加要求":"改投至 "+label(c.executor_id))+" · "+({pending:"等待提交",checking:"核对中",draining:"等待旧任务结束",delivered:"已受理",revised:"已安排修订",rejected:"未受理",discarded:"已取消"})[c.state]+'</small>':"";
+    if(s.pending || (g.generation&&!g.revising) || !["running","needs_decision"].includes(g.phase) || !s.task_id)return note;
     const executor=lastState.executors.find(e=>e.id===s.executor_id);
     const steer=s.state==="running" && executor?.steer && s.run_id ? action("steer","追加要求",s.key):"";
     const reroute=["queued","running","failed","ready","syncing"].includes(s.state)?action("reroute","改投 / 返工",s.key):"";
-    return note+steer+reroute;
+    const exclude=["running","queued","waiting","ready","syncing"].includes(s.state)
+      ? action(s.state==="ready"?"exclude":"stop_step",s.state==="ready"?"排除此项":"停止此步",s.key):"";
+    return note+steer+reroute+exclude;
   }
 `;

@@ -67,13 +67,28 @@ async function handle(
     }
     const body = request.method === "POST" ? await readJson(request) : {};
     if (request.method === "POST" && url.pathname === "/api/task-groups") {
-      send(response, 201, {group_id:agent.createGroup(body)});
+      const group_id=agent.createGroup(body);
+      send(response, 201, {group_id,...agent.groupDetail(group_id)});
       return;
     }
-    const group = url.pathname.match(/^\/api\/task-groups\/([a-f0-9-]+)\/actions$/);
+    const detail=url.pathname.match(/^\/api\/task-groups\/([a-f0-9-]+)$/);
+    if(request.method==="GET" && detail){
+      send(response,200,agent.groupDetail(detail[1]));
+      return;
+    }
+    const group = url.pathname.match(/^\/api\/task-groups\/([a-f0-9-]+)(?:\/steps\/(step[1-4]|__summary))?\/actions$/);
     if (request.method === "POST" && group) {
-      await agent.submitGroupAction(group[1], body);
-      send(response,202,{accepted:true});
+      const step=group[2];
+      if(step && (!["retry","reroute","steer","exclude","stop"].includes(String(body.action)) ||
+        (body.step_key!==undefined && body.step_key!==step)))throw new GroupError("步骤与操作不匹配");
+      const action=step && body.action==="stop"?"stop_step":body.action;
+      try {
+        await agent.submitGroupAction(group[1],step?{...body,step_key:step,action}:body);
+        send(response,202,{accepted:true,...agent.groupDetail(group[1],body.client_request_id)});
+      } catch(error) {
+        if(!(error instanceof GroupError) || error.status!==409)throw error;
+        send(response,409,{error:{code:"group_error",message:error.message},...agent.groupDetail(group[1])});
+      }
       return;
     }
     const card = url.pathname.match(/^\/api\/cards\/([^/]+)\/(answer|confirm|cancel|dismiss|continue|release|leave)$/);

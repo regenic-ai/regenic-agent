@@ -187,7 +187,7 @@ export const groupScript = `
       const budget=8-g.steps.reduce((n,s)=>n+s.attempt,0);
       const issues=g.steps.filter(s=>s.offline||s.state==="failed"||s.state==="waiting");
       const hint=g.stale?"来源有更新，请重新核对":g.review?"缺少原始证据，请复核后决定是否汇总":
-        issues.map(s=>label(s.executor_id)+(s.offline?" 离线":s.state==="waiting"?" 等你回答":" 未完成")).join(" · ");
+        issues.map(s=>label(s.executor_id)+(s.offline?" 离线":s.state==="waiting"?" 等你回答":s.excluded?" 已排除":" 未完成")).join(" · ");
       const sources=work.map((s,i)=>s.state==="ready"?action("source","[S"+(i+1)+"] "+label(s.executor_id),s.key):"").join("");
       const history=(g.editions||[]).filter(v=>v.generation!==g.generation).map(v=>'<details data-progress="version-'+g.id+'-'+v.generation+'"><summary>历史交付 · 第 '+v.generation+' 版</summary>'+escapeText(v.text||"来源已变化，旧内容不可用")+'</details>').join("");
       return '<section class="group-card" data-group-id="'+g.id+'"><b>协作任务 · '+phases[g.phase]+' · '+work.filter(s=>s.state==="ready").length+'/'+work.length+'</b>'+
@@ -199,7 +199,7 @@ export const groupScript = `
         (done?'<div>第 '+g.generation+' 版 · 查看依据 '+sources+'</div>':'')+history+
         (done&&budget>=2?action("revise_goal","调整目标并重做"):"")+
         '<div class="group-rows" '+(folded?' hidden':'')+'>'+
-        g.steps.map((s,i) => '<div>'+(i<work.length?(i+1)+'. ':'')+escapeText(s.instruction)+'<small> · '+label(s.executor_id)+' · '+(!s.task_id && g.phase==="stopped" ? "已取消" : states[s.state])+'</small>' +
+        g.steps.map((s,i) => '<div>'+(i<work.length?(i+1)+'. ':'')+escapeText(s.instruction)+'<small> · '+label(s.executor_id)+' · '+(!s.task_id && g.phase==="stopped" ? "已取消" : (s.excluded||states[s.state]))+'</small>' +
           (s.offline?'<small> · 等待重新连接，尚未派发</small>':'')+
           (s.state==="stopped"&&s.status_line?'<small> · '+escapeText(s.status_line)+'</small>':'')+
           (s.last_activity&&s.state==="running"&&Date.now()-Date.parse(s.last_activity.split("#")[0])>900000?'<small> · 已超过 15 分钟无进展，请核对执行器</small>':'')+

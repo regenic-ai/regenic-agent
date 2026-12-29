@@ -1,6 +1,6 @@
 {
   "name": "@regenic-ai/regenic-agent",
-  "version": "0.3.0-alpha.7",
+  "version": "0.3.0-alpha.8",
   "description": "A personal agent app for Regenic, powered by installed executors.",
   "keywords": [
     "regenic-plugin",

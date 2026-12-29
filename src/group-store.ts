@@ -89,6 +89,7 @@ export interface Group {
 export interface Step {
   step_key: string;
   current_no: number;
+  excluded_reason?: string | null;
   executor_id: string;
   spec_json: string;
   task_id: string | null;

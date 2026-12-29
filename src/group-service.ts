@@ -161,6 +161,7 @@ export class GroupService {
   }
 
   result(step: Step): Result {
+    if(step.excluded_reason)return {state:"failed"};
     if (!step.task_id) return { state: "queued" };
     const task = this.store.task(step.task_id);
     if (!task || task.status === "failed") return { state: "failed" };
@@ -209,6 +210,7 @@ export class GroupService {
       editions: this.editions(g),
       require_sources: JSON.parse(g.plan_json).require_sources === true,
       stale: !!g.generation && this.db.all("SELECT 1 FROM group_summaries WHERE group_id=? AND generation=? AND state='invalidated'",g.id,g.generation).length>0,
+      revising: this.store.meta("replan:"+g.id)===String(g.generation),
       review: !!this.store.meta("group_review:"+g.id),
       unread: !!this.store.meta("group_unread:"+g.id),
       goal: JSON.parse(g.plan_json).goal as string,
@@ -220,6 +222,7 @@ export class GroupService {
         instruction: JSON.parse(s.spec_json).instruction as string,
         executor_id: s.executor_id,
         attempt: s.current_no,
+        excluded: s.excluded_reason,
         offline: s.dispatch==="queued" && !catalog.some(e=>e.interactive && e.id===s.executor_id),
         status_line: s.task_id ? this.store.task(s.task_id)?.status_line : null,
         last_activity: s.task_id ? this.store.run(this.store.task(s.task_id)?.run_id || "")?.last_item_at : null,
