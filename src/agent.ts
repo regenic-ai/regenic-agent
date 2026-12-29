@@ -1,3 +1,4 @@
+import { GroupLoop } from "./group-loop";
 import { GroupService } from "./group-service";
 import { memoryLabel, memoryResult, recordMemoryResult } from "./memory-feedback";
 import { MemoryService, snapshotKey, type MemoryMode } from "./memory-service";
@@ -120,6 +121,7 @@ export interface AgentSnapshot {
  */
 export class PersonalAgent {
   private readonly dataDir: string;
+  private readonly groupLoop: GroupLoop;
   private readonly groups: GroupService;
   private readonly store: AgentStore;
   private readonly memory: MemoryFiles;
@@ -195,6 +197,13 @@ export class PersonalAgent {
     this.createId = options.createId ?? randomUUID;
     this.store = new AgentStore(join(options.dataDir, "agent.db"));
     this.groups = new GroupService(this.store, () => this.stamp());
+    this.groupLoop = new GroupLoop(this.groups, {
+      start: req => this.runtime.invoke("group:"+req.clientRequestId, () => this.kernel.startRun(req), "background", req.executorId),
+      attach: (run,id) => this.rememberRun(run,"task",null,id),
+      stop: id => this.stopTask(id,true),
+      closed: () => this.closed,
+      now: () => this.now().getTime(),
+    });
     this.committer = new CommandCommitter(this.store, () => this.now());
     this.dispatchLoop = new IndependentLoop(() => this.runDispatchLoop());
     this.observeLoop = new IndependentLoop(() => this.runObserveLoop());
@@ -460,6 +469,7 @@ export class PersonalAgent {
     await this.waitLoop(this.reconcileLoop);
     this.dispatchLoop.kick();
     await this.waitLoop(this.dispatchLoop);
+    this.groupLoop.tick();
   }
 
   async answer(cardId: string, answers: QuestionAnswer[]): Promise<void> {
@@ -717,7 +727,8 @@ export class PersonalAgent {
     return bubble;
   }
 
-  async stopTask(taskId: string): Promise<void> {
+  async stopTask(taskId: string, grouped = false): Promise<void> {
+    if (!grouped && this.store.groups.owns(taskId)) throw new AgentError("请从协作任务卡操作");
     await this.enqueue(async () => {
       const task = this.store.tasks().find((item) => item.id === taskId);
       if (!task || task.status === "stopped" || task.status === "done" || task.status === "failed" || task.status === "stopping") return;
@@ -823,7 +834,13 @@ export class PersonalAgent {
   }
 
   createGroup(body: Record<string, unknown>): string {
-    return this.groups.create(body, this.executors, this.userBubble("", "", null));
+    const id = this.groups.create(body, this.executors, this.userBubble("", "", null));
+    this.groupLoop.tick();
+    return id;
+  }
+
+  groupAction(id: string, body: Record<string, unknown>): void {
+    this.groupLoop.action(id,body);
   }
 
   snapshot(): AgentSnapshot {
@@ -2621,6 +2638,10 @@ export class PersonalAgent {
   }
 
   private async applyPendingCall(place: CallPlace, call: PendingCall): Promise<void> {
+    if (this.store.groups.owns(place.task_id)) {
+      await this.finishPending(place,call,undefined,"group tasks have no client tools");
+      return;
+    }
     const saved = this.store.meta(`call:${call.call_id}`);
     if (saved) {
       const accepted = await this.submitCall(place.run_id, call.call_id, JSON.parse(saved) as { result?: unknown; error?: string; quiet?: boolean });

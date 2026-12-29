@@ -962,6 +962,18 @@ ${AGENT_PAGE_CSS}
     chat.onclick = async (event) => {
       const button = event.target.closest("button[data-act]");
       if (!button) return;
+      if (button.dataset.act === "group") {
+        const data = button.dataset;
+        const group = lastState.task_groups.find(g => g.id === data.id);
+        if (!group || group.version !== Number(data.version)) return update();
+        if (data.op === "stop" && !confirm("停止所有剩余步骤？已完成的材料将保留。")) return;
+        const step = group.steps.find(s=>s.key === data.key);
+        await submitAction(button,"/api/task-groups/"+data.id+"/actions",JSON.stringify({
+          action:data.op, expected_version:group.version, step_key:data.key, expected_task_id:step?.task_id,
+          client_request_id:crypto.randomUUID()
+        }));
+        return;
+      }
       if (button.dataset.act === "restore-draft") {
         const original = known.find((entry) => entry.id === button.dataset.bubble);
         if (!original || !inConversation(lastState, original)) return;

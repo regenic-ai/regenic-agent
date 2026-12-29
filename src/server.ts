@@ -66,6 +66,12 @@ async function handle(
       send(response, 201, {group_id:agent.createGroup(body)});
       return;
     }
+    const group = url.pathname.match(/^\/api\/task-groups\/([a-f0-9-]+)\/actions$/);
+    if (request.method === "POST" && group) {
+      agent.groupAction(group[1],body);
+      send(response,202,{accepted:true});
+      return;
+    }
     const card = url.pathname.match(/^\/api\/cards\/([^/]+)\/(answer|confirm|cancel|dismiss|continue|release|leave)$/);
     if (request.method === "POST" && url.pathname === "/api/messages") {
       await agent.acceptMessages(messageList(body), stringField(body.conversation_id) || undefined, stringField(body.executor_id) || undefined);
