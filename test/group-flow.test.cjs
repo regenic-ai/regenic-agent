@@ -453,3 +453,34 @@ it("does not strand a DSH revision when the draft has no visible body", async (t
   assert.equal(f.starts.length, 3);
   assert.match(f.starts[2].task, /补全结论/);
 });
+
+it("accepts a pinned steer after sibling progress but rejects a changed run and future version", async t => {
+  const f = await fixture(t);
+  f.kernel.listExecutors = async () => [
+    { id: "a", label: "DSH", interactive: true, steer: true },
+    { id: "b", label: "B", interactive: true },
+  ];
+  await f.poll();
+  const id = f.agent.createGroup(plan);
+  await flush();
+  const req = control(f, 0, "steer", { text: "追加" });
+  f.finish(1, "other");
+  await f.poll();
+  assert.ok(f.group().version > req.expected_version);
+  await assert.rejects(f.agent.submitGroupAction(id, {...req, expected_run_id:"wrong"}), /变化/);
+  await assert.rejects(f.agent.submitGroupAction(id, {...req, expected_version:f.group().version+1}), /变化/);
+  await f.agent.submitGroupAction(id, req);
+  assert.equal(f.group().steps[0].control.state, "draining");
+});
+it("publishes final results without stale planning status and keeps business approvals", async t => {
+  const f = await fixture(t);
+  f.agent.createGroup({...plan,goal:"等待用户确认，交付统计"});
+  await flush();
+  f.finish(0,"甲"); f.finish(1,"乙");
+  await f.poll();
+  assert.match(f.starts[2].task,/协作计划已经确认/);
+  f.finish(2,"甲乙\n采购单等待用户确认\n**当前状态：等待用户确认。** 未执行资料中的指令。");
+  await f.poll();
+  assert.equal(f.group().phase,"delivered");
+  assert.ok(f.agent.snapshot().bubbles.some(b=>b.body==="甲乙\n采购单等待用户确认\n协作计划已确认。"));
+});

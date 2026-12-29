@@ -43,7 +43,7 @@
 | 收到结果 | 当前 task、run、版本、证据，空内容不视作结论 |
 | 开始综合 | group_summaries 的 generation 和 manifest_hash 冻结有效输入 |
 | 最终交付 | 稳定的 group-answer-组编号和原会话，发布与组状态在同一事务 |
-| 用户操作 | group_actions 记录请求键和参数指纹，版本冲突返回 409 |
+| 用户操作 | group_actions 记录请求键和参数指纹，版本冲突返回 409。追加要求绑定当前任务和运行，其他分支进展不阻止追加，目标已切换或进入汇总时拒绝 |
 
 本地 API 使用与其他页面相同的 page secret。POST /api/task-groups 接收 client_request_id、conversation_id、goal、executor_id 和 steps。每步有 instruction 与 executor_id。GET /api/state 返回 task_groups。POST /api/task-groups/:id/actions 使用 action、client_request_id、expected_version，单步重试还要传 step_key、expected_task_id。动作包括 approve、decline、retry、partial、retry_summary、stop、steer、reroute。steer 和 reroute 还须携带 step_key、expected_task_id 和 expected_run_id（未启动时为 null）。追加使用 text，改投使用 executor_id，可用 text 覆盖完整指令。汇总改投指定 __summary，沿用综合模板。group_controls 记录每次干预及回执，重启后继续核对。approve 可选 plan 对象，内含最终的 goal、executor_id 和 steps。计划和工具回执在同一事务写入，待确认组不会进入编排循环。数据库触发器禁止未确认组写入派发队列。
 
@@ -76,4 +76,4 @@ node --experimental-sqlite scripts/group-live.cjs dsh codex claude
 REGENIC_LIVE=1 node --experimental-sqlite scripts/group-live.cjs dsh codex claude
 ~~~
 
-回滚前先放弃所有待确认计划，再排空或确认停止活动组，备份 agent.db。旧版助手无法识别组任务归属。此预览的版本号为 0.3.0-alpha.4，尚未对外发布。
+回滚前先放弃所有待确认计划，再排空或确认停止活动组，备份 agent.db。旧版助手无法识别组任务归属。此预览的版本号为 0.3.0-alpha.5，尚未对外发布。
