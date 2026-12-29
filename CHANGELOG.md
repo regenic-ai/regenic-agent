@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0-alpha.7] - 2026-12-30
+
+- Reuse unaffected results across goal revisions and retain pinned version history.
+- Add source navigation, explicit evidence review, partial coverage and unread delivery hints.
+- Hold offline starts, reroute queued summaries, guard active conversations and reject unsupported strict read-only requests.
+
 ## [0.3.0-alpha.6] - 2026-12-30
 
 - Add a single-task option, shared acceptance requirements and an approval budget preview.

@@ -201,6 +201,7 @@ export class PersonalAgent {
     this.store = new AgentStore(join(options.dataDir, "agent.db"));
     this.groups = new GroupService(this.store, () => this.stamp(), this.now);
     this.groupLoop = new GroupLoop(this.groups, {
+      available: id => this.executors.some(e => e.id === id && e.interactive),
       start: req => this.runtime.invoke("group:"+req.clientRequestId, () => this.kernel.startRun(req), "background", req.executorId),
       attach: (run,id) => this.rememberRun(run,"task",null,id),
       stop: id => this.stopTask(id,true),
@@ -380,6 +381,8 @@ export class PersonalAgent {
   async archiveConversation(conversationId: string): Promise<void> {
     await this.enqueue(async () => {
       if (!this.store.conversation(conversationId)) throw new AgentError("对话不存在");
+      if(this.store.groups.all("SELECT 1 FROM task_groups WHERE conversation_id=? AND phase NOT IN ('delivered','partial','stopped')",conversationId).length)
+        throw new AgentError("请先处理或停止协作任务，再归档");
       this.store.updateConversation(conversationId, { archived: 1 });
     });
   }
@@ -859,7 +862,7 @@ export class PersonalAgent {
     if (typeof body.client_request_id === "string" && this.store.groups.all(
       "SELECT 1 FROM group_actions WHERE group_id=? AND client_request_id=?", id, body.client_request_id,
     ).length) return this.groupAction(id, body);
-    if (body.action === "steer" || body.action === "reroute" || (body.action === "approve" && this.store.groups.all(
+    if (body.action === "revise_goal" || body.action === "steer" || body.action === "reroute" || (body.action === "approve" && this.store.groups.all(
       "SELECT 1 FROM task_groups WHERE id=? AND phase='awaiting_approval'", id,
     ).length)) {
       const current = await this.runtime.invoke("approve:catalog", () => this.kernel.listExecutors(), "read");
@@ -937,7 +940,7 @@ export class PersonalAgent {
       sessions,
       group_policy: { ...groupRelease(this.executors),
         planners: this.executors.filter(e => this.toolsReady(e) && this.planners(e.id).length).map(e => e.id) },
-      task_groups: this.groups.views(),
+      task_groups: this.groups.views(this.executors),
       tasks: this.store.tasks().filter(t => !this.store.groups.owns(t.id)),
       deliveries: this.store.deliveries(),
       cards: cards.filter((card) => !hidden.has(card.bubble_id)).map((card) => ({

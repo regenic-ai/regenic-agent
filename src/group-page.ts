@@ -10,6 +10,8 @@ export const groupDialog = `
       <label>允许使用的资料与时间范围<input name="sources" maxlength="360" placeholder="例如 12 月 1–7 日的合成数据，东八区"></label>
       <label>交付格式与验收要求<input name="acceptance" maxlength="360" placeholder="例如 3 条建议，每条附来源"></label>
       <small>这些要求会加入所有步骤和汇总的目标。执行器原生权限不变。</small>
+      <label><input type="checkbox" name="evidence"> 无原始证据时，先由我复核</label>
+      <label><input type="checkbox" name="strict"> 必须系统级只读（当前执行器未验证，勾选将阻止启动）</label>
     </details>
     <label>汇总执行器<select name="summary"></select></label>
     <p>每位执行器将收到目标和自己的指令。汇总执行器会收到所有入选结果。请仅选择可信执行器，原生工具沿用其现有权限。</p>
@@ -17,7 +19,14 @@ export const groupDialog = `
     <button type="button" id="group-close">取消</button>
     <button type="submit">确认并开始</button>
   </form>
-</dialog>`;
+</dialog>
+<dialog id="goal-dialog"><form id="goal-form">
+<h3>调整目标与分工</h3>
+<label>新的交付目标<textarea name="goal" rows="3" maxlength="2000" required></textarea></label>
+<p>选择需要重做的步骤，可修改对应指令。未选步骤沿用现有结果，新目标将发给所选执行器和汇总方。</p>
+<div id="impact"></div><p id="cost"></p><p role="alert"></p>
+<button type="button" id="goal-close">取消</button><button type="submit">确认重做并汇总</button>
+</form></dialog>`;
 
 export const groupScript = `
     const dialog = document.querySelector("#group-dialog");
@@ -53,6 +62,8 @@ export const groupScript = `
       }).join("");
       groupRequest = crypto.randomUUID();
       groupForm.elements.goal.value = plan ? plan.goal : draft.value;
+      groupForm.elements.evidence.checked=!!plan?.require_sources;
+      groupForm.elements.strict.checked=false;
       groupForm.elements.sources.value = "";
       groupForm.elements.acceptance.value = "";
       document.querySelector("#shared-requirements").open=false;
@@ -85,7 +96,7 @@ export const groupScript = `
         groupForm.querySelector("[role=alert]").textContent="请填写目标，目标和共享要求合计不超过 2000 字";
         submit.disabled=false;return;
       }
-      const body = {goal,conversation_id:groupConversation,client_request_id:groupRequest,
+      const body = {goal,require_sources:groupForm.elements.evidence.checked,strict_readonly:groupForm.elements.strict.checked,conversation_id:groupConversation,client_request_id:groupRequest,
         executor_id:groupForm.elements.summary.value, steps:Array.from(workers.children,row => ({
           instruction:row.querySelector("textarea").value, executor_id:row.querySelector("select").value
         }))};
@@ -93,7 +104,7 @@ export const groupScript = `
         if (editingPlan) {
           await post("/api/task-groups/"+editingPlan.id+"/actions", JSON.stringify({
             action:"approve", expected_version:editingPlan.version, client_request_id:groupRequest,
-            plan:{goal,executor_id:body.executor_id,steps:body.steps}
+            plan:{goal,executor_id:body.executor_id,steps:body.steps,require_sources:body.require_sources,strict_readonly:body.strict_readonly}
           }));
         } else await post("/api/task-groups", JSON.stringify(body));
         dialog.close();
@@ -105,13 +116,47 @@ export const groupScript = `
       } catch (error) { groupForm.querySelector("[role=alert]").textContent = error.message; }
       finally { submit.disabled = false; }
     };
-    const foldedGroups = new Set();
+    const goalDialog=document.querySelector("#goal-dialog"), goalForm=document.querySelector("#goal-form");
+    const impact=document.querySelector("#impact");
+    document.querySelector("#goal-close").onclick=()=>goalDialog.close();
+    function openGoal(g) {
+      const steps=g.steps.filter(s=>s.key!=="__summary");
+      const free=8-g.steps.reduce((n,s)=>n+s.attempt,0);
+      goalForm.elements.goal.value=g.goal;
+      goalForm.querySelector("[role=alert]").textContent="";
+      impact.innerHTML=steps.map((s,i)=>'<div><label><input type="checkbox" value="'+escapeAttr(s.key)+'" '+(s.state==="ready"?"":"checked disabled")+'> '+(i+1)+'. '+escapeText(lastState.executors.find(e=>e.id===s.executor_id)?.label||s.executor_id)+'</label><textarea rows="2" maxlength="2000" aria-label="步骤 '+(i+1)+'">'+escapeText(s.instruction)+'</textarea></div>').join("");
+      const boxes=Array.from(impact.querySelectorAll("input"));
+      const submit=goalForm.querySelector("[type=submit]");
+      function preview(){
+        const count=boxes.filter(b=>b.checked).length;
+        boxes.forEach(b=>b.closest("div").querySelector("textarea").disabled=!b.checked);
+        document.querySelector("#cost").textContent="重做 "+count+" 步，保留 "+(steps.length-count)+" 步。另需 1 次汇总，剩余 "+free+" 次调用。";
+        submit.disabled=!count||count+1>free;
+      }
+      impact.onchange=preview;preview();
+      const request=crypto.randomUUID();
+      goalForm.onsubmit=async event=>{
+        event.preventDefault();if(submit.disabled)return;
+        const selected=boxes.filter(b=>b.checked);
+        submit.disabled=true;
+        try{
+          await post("/api/task-groups/"+g.id+"/actions",JSON.stringify({
+            action:"revise_goal",expected_version:g.version,client_request_id:request,goal:goalForm.elements.goal.value,
+            affected:selected.map(b=>b.value),instructions:Object.fromEntries(selected.map(b=>[b.value,b.closest("div").querySelector("textarea").value]))
+          }));
+          goalDialog.close();await update();
+        }catch(e){goalForm.querySelector("[role=alert]").textContent=e.message;preview();}
+      };
+      goalDialog.showModal();
+    }
+    const foldedGroups = new Set(), expandedGroups=new Set();
     document.addEventListener("click", event => {
       const b = event.target.closest("[data-fold]");
       if(!b)return;
       const key=b.dataset.fold, rows=b.closest(".group-card").querySelector(".group-rows");
       rows.hidden=!rows.hidden;
-      if(rows.hidden)foldedGroups.add(key);else foldedGroups.delete(key);
+      if(rows.hidden){foldedGroups.add(key);expandedGroups.delete(key);}
+      else {foldedGroups.delete(key);expandedGroups.add(key);}
       b.setAttribute("aria-expanded",String(!rows.hidden));
       b.textContent=rows.hidden?"展开步骤":"收起步骤";
     });
@@ -130,28 +175,42 @@ export const groupScript = `
         const count = new Set(work.map(s=>s.executor_id)).size;
         return '<section class="group-card plan" data-group-id="'+g.id+'"><b>协作计划 · 等你确认</b><p>'+escapeText(g.goal)+'</p>'+
           work.map((s,i)=>'<div><b>'+(i+1)+'. '+label(s.executor_id)+'</b><br>'+escapeText(s.instruction)+'</div>').join("")+
-          '<div>汇总交付 · '+label(summary.executor_id)+'</div>'+
+          '<div>汇总交付 · '+label(summary.executor_id)+(g.require_sources?' · 缺少原始证据时需复核':'')+'</div>'+
           '<p>各执行器接收目标和各自的步骤，汇总执行器接收各步结果。原生工具沿用各自权限。</p>'+
           '<small>预计 '+(work.length+1)+' 次调用，含重试最多 8 次 · '+(available ? (count>1 ? '最多同时执行两步' : '同一执行器将按顺序执行') : '有执行器不可用，请调整分工')+'</small><br>'+
           (available ? action("approve","确认并开始") : "")+action("edit","调整计划")+action("decline","放弃")+'</section>';
       }
       if (g.automatic && g.phase==="stopped" && !work.some(s=>s.task_id)) return '<section class="group-card" data-group-id="'+g.id+'">已放弃协作计划 · 未执行</section>';
       const busy = summary.task_id && ["running","checking","waiting"].includes(summary.state);
-      const folded = foldedGroups.has(g.id);
+      const done=["delivered","partial"].includes(g.phase);
+      const folded = foldedGroups.has(g.id) || (done && !expandedGroups.has(g.id));
+      const budget=8-g.steps.reduce((n,s)=>n+s.attempt,0);
+      const issues=g.steps.filter(s=>s.offline||s.state==="failed"||s.state==="waiting");
+      const hint=g.stale?"来源有更新，请重新核对":g.review?"缺少原始证据，请复核后决定是否汇总":
+        issues.map(s=>label(s.executor_id)+(s.offline?" 离线":s.state==="waiting"?" 等你回答":" 未完成")).join(" · ");
+      const sources=work.map((s,i)=>s.state==="ready"?action("source","[S"+(i+1)+"] "+label(s.executor_id),s.key):"").join("");
+      const history=(g.editions||[]).filter(v=>v.generation!==g.generation).map(v=>'<details data-progress="version-'+g.id+'-'+v.generation+'"><summary>历史交付 · 第 '+v.generation+' 版</summary>'+escapeText(v.text||"来源已变化，旧内容不可用")+'</details>').join("");
       return '<section class="group-card" data-group-id="'+g.id+'"><b>协作任务 · '+phases[g.phase]+' · '+work.filter(s=>s.state==="ready").length+'/'+work.length+'</b>'+
         '<progress aria-label="可用结果" value="'+work.filter(s=>s.state==="ready").length+'" max="'+work.length+'"></progress>' +
         '<button class="quiet" type="button" data-fold="'+g.id+'" aria-expanded="'+!folded+'">'+(folded?'展开步骤':'收起步骤')+'</button>'+
         '<small>更新于 '+escapeText((g.updated_at||"").split("#")[0].replace("T"," ").slice(0,19))+' UTC</small>'+
-        '<div class="group-rows"'+(folded?' hidden':'')+'>'+
+        (budget===0&&g.phase==="needs_decision"?'<p class="group-warning">调用预算已用完，请保留已有结果并停止本组。</p>':'')+
+        (hint?'<p class="group-warning">'+escapeText(hint)+'</p>':'')+
+        (done?'<div>第 '+g.generation+' 版 · 查看依据 '+sources+'</div>':'')+history+
+        (done&&budget>=2?action("revise_goal","调整目标并重做"):"")+
+        '<div class="group-rows" '+(folded?' hidden':'')+'>'+
         g.steps.map((s,i) => '<div>'+(i<work.length?(i+1)+'. ':'')+escapeText(s.instruction)+'<small> · '+label(s.executor_id)+' · '+(!s.task_id && g.phase==="stopped" ? "已取消" : states[s.state])+'</small>' +
-          (s.text && s.key!=="__summary" ? '<details data-progress="group-'+g.id+'-'+s.key+'"><summary>查看结果</summary>'+escapeText(s.text)+'<br><small>运行 '+escapeText(s.run_id || "")+' · 第 '+s.attempt+' 次'+
+          (s.offline?'<small> · 等待重新连接，尚未派发</small>':'')+
+          (s.state==="stopped"&&s.status_line?'<small> · '+escapeText(s.status_line)+'</small>':'')+
+          (s.last_activity&&s.state==="running"&&Date.now()-Date.parse(s.last_activity.split("#")[0])>900000?'<small> · 已超过 15 分钟无进展，请核对执行器</small>':'')+
+          (s.text && s.key!=="__summary" ? '<details data-progress="group-'+g.id+'-'+s.key+'"><summary>查看结果 · '+((s.evidence||[]).some(e=>e.entry)?"有来源记录":"执行器陈述")+'</summary>'+escapeText(s.text)+'<br><small>运行 '+escapeText(s.run_id || "")+' · 第 '+s.attempt+' 次'+
             (s.evidence || []).filter(e=>e.entry).map(e=>' · '+escapeText(e.entry)+' v'+(e.revision || 0)).join("")+'</small></details>'  : '')+
           (s.history?.length?'<details data-progress="attempts-'+g.id+'-'+s.key+'"><summary>尝试记录 · '+s.history.length+'</summary>'+
             s.history.map(h=>'<small>第 '+h.attempt_no+' 次 · '+label(h.executor_id)+' · '+escapeText(({running:"运行中",done:"完成",failed:"失败",stopped:"已停止",queued:"排队中"})[h.status]||h.status)+' · '+escapeText(h.created_at.split("#")[0])+' · '+escapeText(h.run_id||"未派发")+'</small>').join("<br>")+'</details>':'')+
           stepControls(g,s,action,label)+
-          (s.key!=="__summary" && s.state==="failed" && g.phase==="needs_decision" ? action("retry","重试",s.key) : '')+'</div>').join("")+'</div>'+
-        (!busy && g.phase==="needs_decision" && work.every(s=>s.state==="ready") ? action("retry_summary","重新汇总"):"")+
-        (!busy && g.phase==="needs_decision" && work.some(s=>s.state==="failed") && work.some(s=>s.state==="ready") && work.every(s=>["ready","failed"].includes(s.state)) ? action("partial","用已有结果汇总"):"")+
+          (budget>1 && s.key!=="__summary" && s.state==="failed" && g.phase==="needs_decision" ? action("retry","重试",s.key) : '')+'</div>').join("")+'</div>'+
+        (budget>0 && !busy && g.phase==="needs_decision" && work.every(s=>s.state==="ready") ? action("retry_summary",g.review?"已复核，继续汇总":"重新汇总"):"")+
+        (budget>0 && !busy && g.phase==="needs_decision" && work.some(s=>s.state==="failed") && work.some(s=>s.state==="ready") && work.every(s=>["ready","failed"].includes(s.state)) ? action("partial","用已有结果汇总"):"")+
         (["running","needs_decision","synthesizing"].includes(g.phase) ? action("stop","停止整组"):"")+'</section>';
     }
 `;

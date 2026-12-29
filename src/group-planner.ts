@@ -11,6 +11,8 @@ export const PLAN_TOOL: ClientToolDefinition = {
     type: "object",
     additionalProperties: false,
     properties: {
+      require_sources: { type: "boolean", description: "用户要求可追溯原始证据时设为 true" },
+      strict_readonly: { type: "boolean", description: "用户明确要求系统强制只读隔离时设为 true，未验证则拒绝执行" },
       goal: { type: "string", minLength: 1, maxLength: 2000 },
       executor_id: { type: "string", description: "汇总执行器 ID，默认主助手" },
       steps: {
@@ -57,7 +59,7 @@ export function plannerGuide(choices: ReturnType<typeof plannerCatalog>) {
 // The model can propose work, never its destination conversation, authorization or action.
 export function routePlan(args: Input, ids: string[], primary: string) {
   if (
-    Object.keys(args).some((k) => !["goal", "executor_id", "steps"].includes(k)) ||
+    Object.keys(args).some((k) => !["goal", "executor_id", "steps", "require_sources", "strict_readonly"].includes(k)) ||
     !Array.isArray(args.steps) ||
     args.steps.length < 2 ||
     args.steps.length > 4 ||
@@ -91,5 +93,6 @@ export function routePlan(args: Input, ids: string[], primary: string) {
     step.executor_id = id;
     counts.set(id, counts.get(id)! + 1);
   }
-  return { goal: args.goal, executor_id: selected(args.executor_id ?? primary), steps };
+  return { goal: args.goal, ...(args.require_sources ? {require_sources:true}:{}),
+    ...(args.strict_readonly ? {strict_readonly:true}:{}), executor_id: selected(args.executor_id ?? primary), steps };
 }

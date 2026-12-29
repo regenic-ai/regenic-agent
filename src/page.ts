@@ -131,6 +131,14 @@ export function agentPageHtml(): string {
   <style>
 ${AGENT_PAGE_CSS}
 ${centerCss}
+    .group-warning,#goal-form [role=alert] {color:var(--warn)}
+    #goal-dialog {background:var(--elevated);color:var(--ink);border:1px solid var(--line);border-radius:16px;padding:20px;width:min(460px,85vw);max-height:83vh;overflow:auto}
+    #goal-dialog::backdrop {background:#10182055}
+    #goal-form textarea {box-sizing:border-box;display:block;width:100%;font:inherit;color:var(--ink);background:var(--bg);padding:8px;border:1px solid var(--line);border-radius:8px;margin:6px 0 12px}
+    #goal-form textarea:disabled {opacity:.6}
+    #goal-form button {padding:8px 12px;background:var(--wash);color:var(--ink);border-radius:10px}
+    #goal-form button[type=submit] {float:right;color:var(--bg);background:var(--ink)}
+    #goal-form button:disabled {opacity:.45}
     #group-dialog,.group-card {padding:16px;border:1px solid #8885;border-radius:14px;color:var(--ink);background:var(--elevated);overflow-wrap:anywhere}
     #group-dialog {width:min(440px,90vw);max-height:85vh;overflow:auto;box-shadow:var(--shadow-pop)}
     #group-form button {padding:7px 12px;border-radius:9px;color:var(--ink);background:var(--wash)}
@@ -152,7 +160,7 @@ ${centerCss}
     #group-dialog::backdrop {background:#10182055}
     #shared-requirements {margin:14px 0}
     #shared-requirements summary {color:var(--live);cursor:pointer}
-    #shared-requirements input {box-sizing:border-box;width:100%;padding:8px;margin-top:5px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+    #shared-requirements input:not([type=checkbox]) {box-sizing:border-box;width:100%;padding:8px;margin-top:5px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
     #group-form textarea,#group-form select {display:block;width:100%;box-sizing:border-box;font:inherit;margin:6px 0;padding:6px}
     #group-form label,.group-card>div {display:block;margin:10px 0}
     #group-form p,.group-card small {font-size:13px;opacity:.8}
@@ -761,6 +769,7 @@ ${centerCss}
       }
       if (nav === "archive") {
         const id = button.dataset.id || "";
+        if((lastState.task_groups||[]).some(g=>g.conversation_id===id&&!["stopped","delivered","partial"].includes(g.phase)))return report("请先处理或停止会话中的协作任务，再归档。");
         button.disabled = true;
         await fetch("/api/conversations/" + encodeURIComponent(id) + "/archive", { method: "POST" });
         if (view.kind === "chat" && view.id === id) openChat("c-" + crypto.randomUUID(), true);
@@ -992,8 +1001,18 @@ ${centerCss}
         const group = lastState.task_groups.find(g => g.id === data.id);
         if (!group || group.version !== Number(data.version)) return update();
         if (data.op === "steer" || data.op === "reroute") return openControl(group,group.steps.find(s=>s.key===data.key),data.op);
+        if(data.op==="revise_goal")return openGoal(group);
+        if(data.op==="source"){
+          const card=button.closest(".group-card");
+          const rows=card.querySelector(".group-rows");
+          if(rows.hidden)card.querySelector("[data-fold]").click();
+          const source=card.querySelector('details[data-progress="group-'+group.id+'-'+data.key+'"]');
+          if(source){source.open=true;source.scrollIntoView({block:"center"});}
+          return;
+        }
+        if(group.review && ["retry_summary","partial"].includes(data.op) && !confirm("部分结果没有原始证据。确认仅依据执行器陈述继续汇总？"))return;
         if (data.op === "edit") return openGroupForm(group);
-        if (data.op === "stop" && !confirm("停止所有剩余步骤？已完成的材料将保留。")) return;
+        if (data.op === "stop" && !confirm("停止以下未完成步骤？已完成的材料将保留，远端可能仍在运行。"+group.steps.filter(s=>!["ready","failed","stopped"].includes(s.state)).map(s=>s.instruction.slice(0,50)).join("、"))) return;
         const step = group.steps.find(s=>s.key === data.key);
         await submitAction(button,"/api/task-groups/"+data.id+"/actions",JSON.stringify({
           action:data.op, expected_version:group.version, step_key:data.key, expected_task_id:step?.task_id,
@@ -1944,7 +1963,10 @@ ${centerCss}
       const source = card.type === "unresolved" && open
         ? " unresolved"
         : card.type === "session" || (!open && card.type !== "schedule") ? " settled" : "";
-      const kicker = open ? cardKicker(card) : "";
+      const owner=card.run_id && (lastState.task_groups||[]).find(g=>g.steps.some(s=>s.run_id===card.run_id));
+      const step=owner?.steps?.find(s=>s.run_id===card.run_id);
+      const attribution=step ? escapeText(owner.goal.slice(0,50)+" · "+(step.key==="__summary"?"汇总":"步骤 "+(owner.steps.indexOf(step)+1))+" · "+(lastState.executors.find(e=>e.id===step.executor_id)?.label||step.executor_id))+" · " : "";
+      const kicker = open ? attribution+cardKicker(card) : "";
       const answeredGroup = card.status === "done" && Array.isArray(card.payload?.answer)
         && card.payload.answer.filter((entry) => entry.selected?.length || entry.custom).length > 1;
       const lead = card.type === "schedule" || ((open || answeredGroup) && card.type === "question" && repeatsPrompt(card, body))

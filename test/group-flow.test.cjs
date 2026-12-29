@@ -504,3 +504,61 @@ it("blocks new groups while allowing replay and recovery of admitted work", asyn
   assert.equal(f.group().steps[0].history[0].run_id,"r0");
   assert.doesNotMatch(JSON.stringify(stats), /secret|报告|核查/);
 });
+
+it("revises one step across restart, preserves the sibling, and publishes one versioned answer", async t=>{
+  const f=await fixture(t), id=f.agent.createGroup(plan);
+  await flush();f.finish(0,"alpha");f.finish(1,"beta");await f.poll();
+  f.finish(2,"edition A");await f.poll();
+  const op={action:"revise_goal",affected:["step1"],instructions:{step1:"重算甲"},goal:"新目标",expected_version:f.group().version,client_request_id:"goal"};
+  await assert.rejects(f.agent.submitGroupAction(id,{...op,affected:["bad"]}),/选中/);
+  await f.agent.submitGroupAction(id,op);await flush();
+  assert.equal(f.starts.length,4);
+  assert.match(f.starts[3].task,/新目标.*重算甲/s);
+  await f.restart();await f.agent.submitGroupAction(id,op);
+  f.finish(3,"updated");await f.poll();await f.poll();
+  assert.equal(f.starts.length,5);
+  assert.match(f.starts[4].task,/updated.*beta/s);
+  assert.doesNotMatch(f.starts[4].task,/alpha/);
+  f.finish(4,"edition B [S1] [S7]");await f.poll();
+  assert.equal(f.group().phase,"delivered");
+  assert.equal(f.group().generation,2);
+  assert.equal(f.group().editions[1].text,"edition A");
+  const answers=f.agent.snapshot().bubbles.filter(b=>b.id==="group-answer-"+id);
+  assert.equal(answers.length,1);
+  assert.match(answers[0].body,/edition B \[S1\] \[S7\]（待核实）/);
+});
+it("gates evidence review and refuses hard isolation before dispatch", async t=>{
+  const f=await fixture(t);
+  assert.throws(()=>f.agent.createGroup({...plan,strict_readonly:true}),/只读/);
+  assert.equal(f.starts.length,0);
+  f.agent.createGroup({...plan,require_sources:true});
+  await flush();f.finish(0,"alpha");f.finish(1,"beta");await f.poll();
+  assert.equal(f.group().phase,"needs_decision");assert.equal(f.group().review,true);
+  assert.equal(f.starts.length,2);
+  f.action("retry_summary");await flush();
+  f.finish(2,"report");await f.poll();
+  assert.equal(f.group().phase,"delivered");
+  assert.ok(f.agent.snapshot().bubbles.some(b=>b.body.includes("未提供原始证据")));
+});
+it("tracks cross-chat delivery without copying output into the active conversation",async t=>{
+  const f=await fixture(t);const id=f.agent.createGroup(plan);
+  await flush();await f.agent.activateConversation("c-another");
+  f.finish(0,"alpha");f.finish(1,"beta");await f.poll();f.finish(2,"report");await f.poll();
+  assert.equal(f.group().unread,true);
+  f.agent.groupAction(id,{action:"seen",expected_version:f.group().version,client_request_id:"seen"});
+  assert.equal(f.group().unread,false);
+});
+it("holds an offline summary before dispatch and reroutes it once",async t=>{
+  const f=await fixture(t);const id=f.agent.createGroup(plan);
+  await flush();
+  f.kernel.listExecutors=async()=>[{id:"b",label:"B",interactive:true}];
+  await f.poll(); f.finish(0,"x");f.finish(1,"y");await f.poll();await f.poll();
+  assert.equal(f.starts.length,2);
+  assert.ok(f.group().steps[2].offline);
+  await f.agent.submitGroupAction(id,control(f,2,"reroute",{executor_id:"b"}));
+  await flush();
+  assert.equal(f.starts.length,3);
+  assert.equal(f.starts[2].executorId,"b");
+  f.finish(2,"final");await f.poll();
+  assert.equal(f.group().phase,"delivered");
+});

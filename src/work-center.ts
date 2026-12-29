@@ -80,9 +80,9 @@ export const centerScript = `
       const waiting=group.steps.some(s=>s.state==="waiting");
       const pending=steps.some(s=>s.pending);
       const phase=group.phase;
-      const status=waiting?"等你回复":pending?"核对操作":({awaiting_approval:"待确认",running:"执行中",needs_decision:"需处理",synthesizing:"汇总中",delivered:"已交付",partial:"部分交付",stopped:"已停止",stopping:"停止中"})[phase];
+      const status=group.unread&&["partial","delivered"].includes(phase)?"新交付":group.stale?"来源有更新":group.review?"待复核":group.steps.some(s=>s.offline)?"执行器离线":waiting?"等你回复":pending?"核对操作":({awaiting_approval:"待确认",running:"执行中",needs_decision:"需处理",synthesizing:"汇总中",delivered:"已交付",partial:"部分交付",stopped:"已停止",stopping:"停止中"})[phase];
       const category=["delivered","partial","stopped"].includes(phase)?"done":
-        waiting||["needs_decision","awaiting_approval"].includes(phase)?"attention":"active";
+        waiting||group.steps.some(s=>s.offline)||["needs_decision","awaiting_approval"].includes(phase)?"attention":"active";
       rows.push({category,status,conversation:group.conversation_id,group:group.id,at:group.updated_at,goal:group.goal,
         text:group.steps.map(s=>s.instruction).join(" "),info:steps.filter(s=>s.state==="ready").length+"/"+steps.length+" · "+[...new Set(group.steps.map(s=>label(s.executor_id)))].join(" / ")});
     }
@@ -102,10 +102,17 @@ export const centerScript = `
     }
     return rows.map(r=>({...r,title:title(r.conversation)})).sort((a,b)=>(b.at||"").localeCompare(a.at||""));
   }
+  const groupReadPending=new Set();
   function paintWork(state){
     const rows=centerRows(state);
     const count=kind=>rows.filter(r=>kind==="all"||r.category===kind).length;
-    document.querySelector("#wc-count").textContent=count("attention")||"";
+    const unread=(state.task_groups||[]).filter(g=>g.unread && ["delivered","partial"].includes(g.phase));
+    document.querySelector("#wc-count").textContent=count("attention")||(unread.length?"新 "+unread.length:"");
+    for(const g of unread)if(view.kind==="chat"&&view.id===g.conversation_id&&!document.hidden&&!center.open&&!groupReadPending.has(g.id)){
+      groupReadPending.add(g.id);
+      post("/api/task-groups/"+g.id+"/actions",JSON.stringify({action:"seen",expected_version:g.version,client_request_id:crypto.randomUUID()}))
+        .catch(()=>{}).finally(()=>groupReadPending.delete(g.id));
+    }
     if(!center.open)return;
     const tabHtml=Object.entries({all:"全部",attention:"待我处理",active:"工作中",done:"已结束"}).map(([kind,text])=>
       '<button type="button" data-filter="'+kind+'" aria-pressed="'+(workFilter===kind)+'">'+text+' '+count(kind)+'</button>').join("");
@@ -137,7 +144,7 @@ export const centerScript = `
     const steer=op==="steer", summary=s.key==="__summary";
     command={group:g.id,action:op,expected_version:g.version,expected_task_id:s.task_id,expected_run_id:s.run_id,step_key:s.key,client_request_id:crypto.randomUUID()};
     controlForm.querySelector("strong").textContent=summary?"改投汇总":steer?"追加要求":"改投或返工";
-    document.querySelector("#control-origin").textContent=g.goal;
+    document.querySelector("#control-origin").textContent=g.goal+" · "+(summary?"汇总":"第 "+(g.steps.indexOf(s)+1)+" 步 · "+s.instruction.slice(0,140));
     const select=controlForm.elements.target;
     select.innerHTML=lastState.executors.filter(e=>e.interactive && (!summary||e.id!==s.executor_id)).map(e=>'<option value="'+escapeAttr(e.id)+'">'+escapeText(e.label+" · "+e.id)+'</option>').join("");
     if(!summary)select.value=s.executor_id;
@@ -164,7 +171,7 @@ export const centerScript = `
     finally{submit.disabled=false;}
   };
   function stepControls(g,s,action,label){
-    if(s.key==="__summary")return g.phase==="needs_decision" && s.state==="failed" &&
+    if(s.key==="__summary")return ((g.phase==="needs_decision" && s.state==="failed") || (g.phase==="synthesizing" && s.offline)) &&
       lastState.executors.some(e=>e.interactive && e.id!==s.executor_id)?action("reroute","改投汇总",s.key):"";
     const c=s.control;
     const note=c?'<small class="control-note">'+(c.kind==="revision"?"追加修订":c.kind==="steer"?"追加要求":"改投至 "+label(c.executor_id))+" · "+({pending:"等待提交",checking:"核对中",draining:"等待旧任务结束",delivered:"已受理",revised:"已安排修订",rejected:"未受理",discarded:"已取消"})[c.state]+'</small>':"";

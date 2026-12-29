@@ -34,6 +34,8 @@ export class GroupService {
   }
 
   private validate(body: Input, catalog: ExecutorChoice[]) {
+    if (body.strict_readonly || (Array.isArray(body.steps) && body.steps.some(s=>s?.strict_readonly)))
+      throw new GroupError("当前执行器未验证系统级只读隔离，未派发",403);
     const goal = field(body.goal, 2000);
     const executor = (value: unknown) => {
       const id = field(value, 256);
@@ -71,7 +73,7 @@ export class GroupService {
     this.db.write(
       "UPDATE task_groups SET title=?, plan_json=?,executor_id=?,approved_at=? WHERE id=?",
       goal.slice(0, 80),
-      JSON.stringify({ goal, steps }),
+      JSON.stringify({ goal, steps, require_sources: (draft as Input).require_sources === true }),
       summary,
       this.stamp(),
       group.id,
@@ -121,7 +123,7 @@ export class GroupService {
         origin.id,
         conversation,
         goal.slice(0, 80),
-        JSON.stringify({ goal, steps }),
+        JSON.stringify({ goal, steps, require_sources: body.require_sources === true }),
         JSON.stringify({ manual: !parentRun }),
         JSON.stringify({ maxStarts: 8 }),
         summary,
@@ -176,13 +178,39 @@ export class GroupService {
     return result;
   }
 
-  views() {
+  // Do not expose old text after an input has been withdrawn or replaced
+  // in place. Resolve every pinned revision against the live projection.
+  private editions(g: Group) {
+    return this.db.all<{generation:number;task_id:string;manifest_json:string;published_at:string}>(
+      "SELECT generation,task_id,manifest_json,published_at FROM group_summaries WHERE group_id=? AND published_at IS NOT NULL ORDER BY generation DESC",g.id
+    ).map(entry=>{
+      const valid = JSON.parse(entry.manifest_json).every((r:{state:string;taskId:string;version:number})=>{
+        if(r.state!=="ready")return true;
+        const task=this.store.task(r.taskId);
+        const run=task?.run_id && this.store.run(task.run_id);
+        const pin=this.db.all<{fingerprint:string}>("SELECT fingerprint FROM group_results WHERE task_id=? AND version=?",r.taskId,r.version)[0];
+        return !!run && !!pin && fingerprint(classifyResult(run,false))===pin.fingerprint;
+      });
+      const task=this.store.task(entry.task_id);
+      const run=task?.run_id && this.store.run(task.run_id);
+      const result=valid && run ? classifyResult(run,false) : null;
+      return {generation:entry.generation, at:entry.published_at,
+        text: entry.generation!==g.generation && result?.state==="ready" ? result.text : undefined};
+    });
+  }
+
+  views(catalog: ExecutorChoice[] = []) {
     return this.db.groups().map((g) => ({
       id: g.id,
       origin_bubble_id: g.origin_bubble_id,
       conversation_id: g.conversation_id,
       updated_at: g.updated_at,
       generation: g.generation,
+      editions: this.editions(g),
+      require_sources: JSON.parse(g.plan_json).require_sources === true,
+      stale: !!g.generation && this.db.all("SELECT 1 FROM group_summaries WHERE group_id=? AND generation=? AND state='invalidated'",g.id,g.generation).length>0,
+      review: !!this.store.meta("group_review:"+g.id),
+      unread: !!this.store.meta("group_unread:"+g.id),
       goal: JSON.parse(g.plan_json).goal as string,
       automatic: !!g.parent_run_id,
       phase: g.phase,
@@ -192,6 +220,9 @@ export class GroupService {
         instruction: JSON.parse(s.spec_json).instruction as string,
         executor_id: s.executor_id,
         attempt: s.current_no,
+        offline: s.dispatch==="queued" && !catalog.some(e=>e.interactive && e.id===s.executor_id),
+        status_line: s.task_id ? this.store.task(s.task_id)?.status_line : null,
+        last_activity: s.task_id ? this.store.run(this.store.task(s.task_id)?.run_id || "")?.last_item_at : null,
         history: this.db.all<{attempt_no:number;executor_id:string;run_id:string|null;status:string;created_at:string}>(
           `SELECT a.attempt_no,a.executor_id,a.created_at,t.run_id,t.status
            FROM group_attempts a JOIN tasks t ON t.id=a.task_id

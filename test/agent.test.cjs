@@ -8489,6 +8489,25 @@ describe("personal agent", () => {
       await chrome.evaluate("document.querySelector('[data-fold]').click()");
       assert.ok(await chrome.evaluate("document.querySelectorAll('[data-progress^=attempts-]').length>=3"));
       assert.equal(await chrome.evaluate("document.body.innerText.includes('worker-a')"), false);
+      await chrome.evaluate("document.querySelector('[data-op=source]').click()");
+      assert.ok(await chrome.evaluate("document.body.innerText.includes('worker-a')"));
+      await chrome.evaluate(`(() => {
+        document.querySelector('[data-op=revise_goal]').click();
+        const form=document.querySelector('#goal-form');
+        form.elements.goal.value='调整交付';
+        form.querySelector('input').click();
+        form.querySelector('#impact textarea').value='仅重做首步';
+        form.requestSubmit();
+      })()`);
+      await wait(()=>kernel.starts.length===base+4);
+      assert.match(kernel.starts[base+3].task,/仅重做首步/);
+      kernel.complete(kernel.starts[base+3].returned.run_id,"worker-a2");
+      await agent.poll();
+      await wait(()=>kernel.starts.length===base+5);
+      assert.match(kernel.starts[base+4].task,/worker-a2.*worker-b/s);
+      kernel.complete(kernel.starts[base+4].returned.run_id,"第二版报告");
+      await agent.poll();
+      await wait(()=>chrome.evaluate("document.body.innerText.includes('第二版报告') && document.body.innerText.includes('历史交付')"));
     } finally {
       await chrome?.close();
       page.closeAllConnections();
