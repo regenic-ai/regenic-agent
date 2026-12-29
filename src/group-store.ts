@@ -53,16 +53,33 @@ CREATE TABLE IF NOT EXISTS group_actions(
 `;
 
 export interface Group {
-  id: string; origin_bubble_id: string; conversation_id: string; request_hash: string;
-  title: string; executor_id: string; plan_json: string; phase: string; version: number;
-  generation: number; stop_requested_at: string | null; partial_approval_hash: string | null;
+  id: string;
+  origin_bubble_id: string;
+  conversation_id: string;
+  request_hash: string;
+  title: string;
+  executor_id: string;
+  plan_json: string;
+  phase: string;
+  version: number;
+  generation: number;
+  stop_requested_at: string | null;
+  partial_approval_hash: string | null;
 }
 export interface Step {
-  step_key: string; current_no: number; executor_id: string; spec_json: string;
-  task_id: string | null; dispatch: string | null; retry_at: number; checks: number;
+  step_key: string;
+  current_no: number;
+  executor_id: string;
+  spec_json: string;
+  task_id: string | null;
+  dispatch: string | null;
+  retry_at: number;
+  checks: number;
 }
 export class GroupStore {
-  constructor(private readonly db: DatabaseSync) { db.exec(schema); }
+  constructor(private readonly db: DatabaseSync) {
+    db.exec(schema);
+  }
 
   write(sql: string, ...params: (string | number | null)[]): void {
     this.db.prepare(sql).run(...params);
@@ -81,8 +98,11 @@ export class GroupStore {
   }
 
   steps(id: string): Step[] {
-    return this.all<Step>(`SELECT s.*,a.task_id,a.dispatch,a.retry_at,a.checks FROM group_steps s
+    return this.all<Step>(
+      `SELECT s.*,a.task_id,a.dispatch,a.retry_at,a.checks FROM group_steps s
       LEFT JOIN group_attempts a ON a.group_id=s.group_id AND a.step_key=s.step_key
-      AND a.attempt_no=s.current_no WHERE s.group_id=? ORDER BY s.position`, id);
+      AND a.attempt_no=s.current_no WHERE s.group_id=? ORDER BY s.position`,
+      id,
+    );
   }
 }

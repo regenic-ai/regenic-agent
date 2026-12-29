@@ -5,6 +5,7 @@ export const groupDialog = `
     <label>交付目标<textarea required maxlength="2000" rows="2" name="goal"></textarea></label>
     <div id="group-steps"></div>
     <button type="button" id="add-worker">＋ 添加步骤</button>
+    <button type="button" id="remove-worker" disabled>移除末步</button>
     <label>汇总执行器<select name="summary"></select></label>
     <p>每位执行器将收到目标和自己的指令。汇总执行器会收到所有入选结果。请仅选择可信执行器，原生工具沿用其现有权限。</p>
     <p role="alert"></p>
@@ -18,13 +19,20 @@ export const groupScript = `
     const groupForm = document.querySelector("#group-form");
     const workers = document.querySelector("#group-steps");
     const addWorker = document.querySelector("#add-worker");
+    const removeWorker = document.querySelector("#remove-worker");
     let groupRequest, groupConversation, groupChoices;
+    removeWorker.onclick = () => {
+      if (workers.children.length > 2) workers.lastElementChild.remove();
+      addWorker.disabled = false;
+      removeWorker.disabled = workers.children.length <= 2;
+    };
     function workerRow() {
       const row = document.createElement("div");
       row.innerHTML = '<select aria-label="步骤执行器">' + groupChoices + '</select><textarea aria-label="步骤指令" required maxlength="2000" rows="2" placeholder="输入独立的工作步骤"></textarea>';
       row.querySelector("select").selectedIndex = workers.children.length % row.querySelector("select").options.length;
       workers.append(row);
       addWorker.disabled = workers.children.length >= 4;
+      removeWorker.disabled = workers.children.length <= 2;
     }
     addWorker.onclick = workerRow;
     document.querySelector("#group-close").onclick = () => dialog.close();
@@ -68,11 +76,16 @@ export const groupScript = `
       const label = id => escapeText(lastState.executors.find(e => e.id === id)?.label || id);
       const work = g.steps.filter(s => s.key !== "__summary");
       const action = (name,text,key) => '<button type="button" class="quiet" data-act="group" data-id="'+g.id+'" data-version="'+g.version+'" data-op="'+name+'" data-key="'+(key||"")+'">'+text+'</button>';
+      const summary = g.steps.find(s=>s.key==="__summary");
+      const busy = summary.task_id && ["running","checking","waiting"].includes(summary.state);
       return '<section class="group-card"><b>协作任务 · '+phases[g.phase]+' · '+work.filter(s=>s.state==="ready").length+'/'+work.length+'</b>'+
-        g.steps.map(s => '<div>'+escapeText(s.instruction)+'<small> · '+label(s.executor_id)+' · '+states[s.state]+'</small>'+
-          (s.text && s.key!=="__summary" ? '<details><summary>查看结果</summary>'+escapeText(s.text)+'</details>' : '')+
-          (s.state==="failed" && g.phase==="needs_decision" ? action("retry","重试",s.key) : '')+'</div>').join("")+
-        (g.phase==="needs_decision" && work.some(s=>s.state==="failed") && work.some(s=>s.state==="ready") && work.every(s=>["ready","failed"].includes(s.state)) ? action("partial","用已有结果汇总"):"")+
+        '<progress aria-label="可用结果" value="'+work.filter(s=>s.state==="ready").length+'" max="'+work.length+'"></progress>' +
+        g.steps.map((s,i) => '<div>'+(i<work.length?(i+1)+'. ':'')+escapeText(s.instruction)+'<small> · '+label(s.executor_id)+' · '+(!s.task_id && g.phase==="stopped" ? "已取消" : states[s.state])+'</small>' +
+          (s.text && s.key!=="__summary" ? '<details data-progress="group-'+g.id+'-'+s.key+'"><summary>查看结果</summary>'+escapeText(s.text)+'<br><small>运行 '+escapeText(s.run_id || "")+' · 第 '+s.attempt+' 次'+
+            (s.evidence || []).filter(e=>e.entry).map(e=>' · '+escapeText(e.entry)+' v'+(e.revision || 0)).join("")+'</small></details>'  : '')+
+          (s.key!=="__summary" && s.state==="failed" && g.phase==="needs_decision" ? action("retry","重试",s.key) : '')+'</div>').join("")+
+        (!busy && g.phase==="needs_decision" && work.every(s=>s.state==="ready") ? action("retry_summary","重新汇总"):"")+
+        (!busy && g.phase==="needs_decision" && work.some(s=>s.state==="failed") && work.some(s=>s.state==="ready") && work.every(s=>["ready","failed"].includes(s.state)) ? action("partial","用已有结果汇总"):"")+
         (["running","needs_decision","synthesizing"].includes(g.phase) ? action("stop","停止整组"):"")+'</section>';
     }
 `;

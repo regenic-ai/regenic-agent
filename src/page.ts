@@ -129,8 +129,17 @@ export function agentPageHtml(): string {
   <title>助手</title>
   <style>
 ${AGENT_PAGE_CSS}
-    #group-dialog,.group-card {padding:16px;border:1px solid #8885;border-radius:14px;color:inherit;background:Canvas;overflow-wrap:anywhere}
-    #group-dialog {width:min(440px,90vw);max-height:85vh;overflow:auto}
+    #group-dialog,.group-card {padding:16px;border:1px solid #8885;border-radius:14px;color:var(--ink);background:var(--elevated);overflow-wrap:anywhere}
+    #group-dialog {width:min(440px,90vw);max-height:85vh;overflow:auto;box-shadow:var(--shadow-pop)}
+    #group-form button {padding:7px 12px;border-radius:9px;color:var(--ink);background:var(--wash)}
+    #group-form button[type=submit] {color:var(--bg);background:var(--ink);float:right}
+    #group-form button:disabled {opacity:.45}
+    #group-form textarea,#group-form select {color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:9px}
+    #group-form [role=alert] {color:var(--warn)}
+    #group-steps>div {border-top:1px solid var(--line);padding:6px 0}
+    .group-card progress {display:block;width:100%;height:6px;accent-color:var(--live);margin:10px 0}
+    .group-card summary {color:var(--live);cursor:pointer;font-size:13px}
+    .group-card small {color:var(--muted)}
     #group-dialog::backdrop {background:#10182055}
     #group-form textarea,#group-form select {display:block;width:100%;box-sizing:border-box;font:inherit;margin:6px 0;padding:6px}
     #group-form label,.group-card>div {display:block;margin:10px 0}

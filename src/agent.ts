@@ -196,7 +196,7 @@ export class PersonalAgent {
     this.timeZone = options.timeZone?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai";
     this.createId = options.createId ?? randomUUID;
     this.store = new AgentStore(join(options.dataDir, "agent.db"));
-    this.groups = new GroupService(this.store, () => this.stamp());
+    this.groups = new GroupService(this.store, () => this.stamp(), this.now);
     this.groupLoop = new GroupLoop(this.groups, {
       start: req => this.runtime.invoke("group:"+req.clientRequestId, () => this.kernel.startRun(req), "background", req.executorId),
       attach: (run,id) => this.rememberRun(run,"task",null,id),

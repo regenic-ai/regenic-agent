@@ -8212,6 +8212,57 @@ describe("personal agent", () => {
     }
   });
 
+  browserIt("creates a group from the composer and delivers only its synthesis", async () => {
+    const kernel = new FakeKernel();
+    const agent = new PersonalAgent({ kernel, dataDir: await mkdtemp(join(tmpdir(), "group-ui-")) });
+    await agent.start();
+    const server = await startAgentServer({ agent, pageSecret: "test", pollMs: 60000 });
+    const page = require("node:http").createServer(async (req, res) => {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      const result = await fetch(server.url + req.url, {
+        method: req.method, headers: { "x-regenic-page-secret": "test" }, body: raw || undefined,
+      });
+      res.writeHead(result.status, { "content-type": result.headers.get("content-type") });
+      res.end(await result.text());
+    });
+    await new Promise(resolve => page.listen(0, "127.0.0.1", resolve));
+    let chrome;
+    try {
+      chrome = await openChrome(`http://127.0.0.1:${page.address().port}/`);
+      const wait = async check => {
+        for (let i = 0; i < 80; i++) {
+          if (await check()) return;
+          await new Promise(resolve => setTimeout(resolve, 75));
+        }
+        assert.fail(await chrome.evaluate("document.body.innerText"));
+      };
+      await wait(() => chrome.evaluate("!!document.querySelector('#executor option')"));
+      await chrome.evaluate(`(() => {
+        document.querySelector('#group-open').click();
+        const fields = document.querySelectorAll('#group-form textarea');
+        fields[0].value='两步总结'; fields[1].value='第一步'; fields[2].value='第二步';
+        document.querySelector('#group-form').requestSubmit();
+      })()`);
+      await wait(() => kernel.starts.length === 2);
+      await wait(() => chrome.evaluate("!!document.querySelector('.group-card')"));
+      kernel.complete(kernel.starts[0].returned.run_id, "worker-a");
+      kernel.complete(kernel.starts[1].returned.run_id, "worker-b");
+      await agent.poll();
+      await wait(() => kernel.starts.length === 3);
+      kernel.complete(kernel.starts[2].returned.run_id, "一份完整报告");
+      await agent.poll();
+      await wait(() => chrome.evaluate("document.body.innerText.includes('一份完整报告')"));
+      assert.equal(await chrome.evaluate("document.body.innerText.includes('worker-a')"), false);
+    } finally {
+      await chrome?.close();
+      page.closeAllConnections();
+      page.close();
+      await server.close();
+      agent.close();
+    }
+  });
+
   browserIt("sends a starter suggestion through the same outgoing queue", async () => {
     const { createServer } = require("node:http");
     const stored = [];

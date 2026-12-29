@@ -1,5 +1,7 @@
 # Regenic Agent
 
+[0.3 preview: manual task groups, permissions and recovery (Chinese)](docs/GROUP_TASKS.zh-CN.md)
+
 A personal agent app for [Regenic](https://github.com/regenic-ai/regenic). Send tasks from the desktop sidebar, select an installed executor, and follow the resulting work in one place.
 
 [简体中文](README.zh-CN.md)
