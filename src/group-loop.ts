@@ -1,3 +1,4 @@
+import { GroupControls, type ControlHost } from "./group-controls";
 import type { ExecutorChoice } from "./capabilities";
 import { canSummarize, type StepState } from "./group-policy";
 import { randomUUID } from "node:crypto";
@@ -7,7 +8,7 @@ import type { RunSnapshot, StartRunInput } from "./kernel";
 import { classifyStartFailure } from "./run-reconciler";
 import { parseStartRequest, serializeStartRequest } from "./start-request";
 
-interface Host {
+interface Host extends ControlHost {
   start(request: StartRunInput): Promise<RunSnapshot>;
   attach(snapshot: RunSnapshot, taskId: string): void;
   stop(taskId: string): Promise<void>;
@@ -18,11 +19,14 @@ interface Host {
 /** group_attempts is the durable dispatch queue. Never enqueue the same
  * request on the foreground bubble dispatcher or its receipt loop. */
 export class GroupLoop {
+  private controls: GroupControls;
   private readonly inflight = new Set<string>();
   constructor(
     private readonly service: GroupService,
     private readonly host: Host,
-  ) {}
+  ) {
+    this.controls = new GroupControls(service, host, (g, s) => this.prepare(g, s));
+  }
   private get db() {
     return this.service.db;
   }
@@ -259,9 +263,41 @@ export class GroupLoop {
           this.db.write("UPDATE task_groups SET stop_requested_at=? WHERE id=?", this.service.stamp(), id);
           this.phase(g, "stopped");
         } else throw new GroupError("请先确认协作计划", 409);
+      } else if (op === "reroute" && body.step_key === "__summary") {
+        const summary = steps.find((s) => s.step_key === "__summary")!;
+        const target = catalog.find((e) => e.interactive && e.id === body.executor_id);
+        if (!target || target.id === summary.executor_id) throw new GroupError("请选择其他可用的汇总执行器");
+        if (
+          g.phase !== "needs_decision" ||
+          !summary.task_id ||
+          summary.task_id !== body.expected_task_id ||
+          (this.store.task(summary.task_id)?.run_id ?? null) !== (body.expected_run_id ?? null) ||
+          this.service.result(summary).state !== "failed" ||
+          steps.some((s) => s.task_id && this.service.pendingControl(s.task_id))
+        )
+          throw new GroupError("汇总状态已变化", 409);
+        summary.executor_id = target.id;
+        summary.spec_json = JSON.stringify({ ...JSON.parse(summary.spec_json), executor_id: target.id });
+        this.db.write(
+          "UPDATE group_steps SET executor_id=?,spec_json=? WHERE group_id=? AND step_key='__summary'",
+          target.id,
+          summary.spec_json,
+          g.id,
+        );
+        this.db.write(
+          "UPDATE task_groups SET executor_id=?,plan_json=? WHERE id=?",
+          target.id,
+          JSON.stringify({ ...JSON.parse(g.plan_json), executor_id: target.id }),
+          g.id,
+        );
+        this.advance(g, steps, true);
+      } else if (op === "steer" || op === "reroute") {
+        this.controls.create(g, steps, body, catalog);
       } else if (op === "stop") {
         this.db.write("UPDATE task_groups SET stop_requested_at=? WHERE id=?", this.service.stamp(), id);
         this.phase(g, "stopping");
+      } else if (steps.some((s) => s.task_id && this.service.pendingControl(s.task_id))) {
+        throw new GroupError("有操作正在核对", 409);
       } else if (op === "partial" || op === "retry_summary") {
         if (
           g.phase !== "needs_decision" ||
@@ -283,7 +319,7 @@ export class GroupLoop {
         this.prepare(g, s);
         this.phase(g, "running");
       } else throw new GroupError("未知操作");
-      this.db.write("UPDATE task_groups SET version=version+1 WHERE id=?", id);
+      this.db.write("UPDATE task_groups SET version=version+1,updated_at=? WHERE id=?", this.service.stamp(), id);
       this.db.write(
         "INSERT INTO group_actions VALUES(?,?,?,?,?,?,?,?)",
         id,
@@ -301,11 +337,12 @@ export class GroupLoop {
 
   tick(): void {
     if (this.host.closed()) return;
+    this.controls.tick();
     const groups = this.db.groups().filter((g) => g.phase !== "stopped" && g.phase !== "awaiting_approval");
     for (const g of groups)
       this.store.transaction(() => {
         const steps = this.db.steps(g.id);
-        if (g.stop_requested_at) return;
+        if (g.stop_requested_at || steps.some((s) => s.task_id && this.service.pendingControl(s.task_id))) return;
         for (const s of steps) if (s.step_key !== "__summary" && !s.task_id) this.prepare(g, s);
         if (steps.every((s) => s.task_id || s.step_key === "__summary")) this.advance(g, steps);
       });

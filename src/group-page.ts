@@ -104,20 +104,21 @@ export const groupScript = `
       if (g.phase === "awaiting_approval") {
         const available = g.steps.every(s=>lastState.executors.some(e=>e.id===s.executor_id && e.interactive));
         const count = new Set(work.map(s=>s.executor_id)).size;
-        return '<section class="group-card plan"><b>协作计划 · 等你确认</b><p>'+escapeText(g.goal)+'</p>'+
+        return '<section class="group-card plan" data-group-id="'+g.id+'"><b>协作计划 · 等你确认</b><p>'+escapeText(g.goal)+'</p>'+
           work.map((s,i)=>'<div><b>'+(i+1)+'. '+label(s.executor_id)+'</b><br>'+escapeText(s.instruction)+'</div>').join("")+
           '<div>汇总交付 · '+label(summary.executor_id)+'</div>'+
           '<p>各执行器接收目标和各自的步骤，汇总执行器接收各步结果。原生工具沿用各自权限。</p>'+
           '<small>'+(available ? (count>1 ? '最多同时执行两步' : '同一执行器将按顺序执行') : '有执行器不可用，请调整分工')+'</small><br>'+
           (available ? action("approve","确认并开始") : "")+action("edit","调整计划")+action("decline","放弃")+'</section>';
       }
-      if (g.automatic && g.phase==="stopped" && !work.some(s=>s.task_id)) return '<section class="group-card">已放弃协作计划 · 未执行</section>';
+      if (g.automatic && g.phase==="stopped" && !work.some(s=>s.task_id)) return '<section class="group-card" data-group-id="'+g.id+'">已放弃协作计划 · 未执行</section>';
       const busy = summary.task_id && ["running","checking","waiting"].includes(summary.state);
-      return '<section class="group-card"><b>协作任务 · '+phases[g.phase]+' · '+work.filter(s=>s.state==="ready").length+'/'+work.length+'</b>'+
+      return '<section class="group-card" data-group-id="'+g.id+'"><b>协作任务 · '+phases[g.phase]+' · '+work.filter(s=>s.state==="ready").length+'/'+work.length+'</b>'+
         '<progress aria-label="可用结果" value="'+work.filter(s=>s.state==="ready").length+'" max="'+work.length+'"></progress>' +
         g.steps.map((s,i) => '<div>'+(i<work.length?(i+1)+'. ':'')+escapeText(s.instruction)+'<small> · '+label(s.executor_id)+' · '+(!s.task_id && g.phase==="stopped" ? "已取消" : states[s.state])+'</small>' +
           (s.text && s.key!=="__summary" ? '<details data-progress="group-'+g.id+'-'+s.key+'"><summary>查看结果</summary>'+escapeText(s.text)+'<br><small>运行 '+escapeText(s.run_id || "")+' · 第 '+s.attempt+' 次'+
             (s.evidence || []).filter(e=>e.entry).map(e=>' · '+escapeText(e.entry)+' v'+(e.revision || 0)).join("")+'</small></details>'  : '')+
+          stepControls(g,s,action,label)+
           (s.key!=="__summary" && s.state==="failed" && g.phase==="needs_decision" ? action("retry","重试",s.key) : '')+'</div>').join("")+
         (!busy && g.phase==="needs_decision" && work.every(s=>s.state==="ready") ? action("retry_summary","重新汇总"):"")+
         (!busy && g.phase==="needs_decision" && work.some(s=>s.state==="failed") && work.some(s=>s.state==="ready") && work.every(s=>["ready","failed"].includes(s.state)) ? action("partial","用已有结果汇总"):"")+

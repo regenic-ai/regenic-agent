@@ -202,6 +202,9 @@ export class PersonalAgent {
       start: req => this.runtime.invoke("group:"+req.clientRequestId, () => this.kernel.startRun(req), "background", req.executorId),
       attach: (run,id) => this.rememberRun(run,"task",null,id),
       stop: id => this.stopTask(id,true),
+      steer: (run, clientRequestId, text) => this.runtime.invoke("group-steer:"+clientRequestId, () => this.kernel.steerRun(run,{clientRequestId,text})),
+      receipt: (run,id) => this.runtime.invoke("group-receipt:"+id, () => this.kernel.getInput(run,id), "read"),
+      cancel: run => this.runtime.invoke("stop:"+run, () => this.kernel.stopRun(run)),
       closed: () => this.closed,
       now: () => this.now().getTime(),
     });
@@ -843,9 +846,12 @@ export class PersonalAgent {
   async submitGroupAction(id: string, body: Record<string, unknown>): Promise<void> {
     // Check membership again at consent. A previously acknowledged request
     // must be replayable even if an executor has since gone offline.
-    if (body.action === "approve" && this.store.groups.all(
+    if (typeof body.client_request_id === "string" && this.store.groups.all(
+      "SELECT 1 FROM group_actions WHERE group_id=? AND client_request_id=?", id, body.client_request_id,
+    ).length) return this.groupAction(id, body);
+    if (body.action === "steer" || body.action === "reroute" || (body.action === "approve" && this.store.groups.all(
       "SELECT 1 FROM task_groups WHERE id=? AND phase='awaiting_approval'", id,
-    ).length) {
+    ).length)) {
       const current = await this.runtime.invoke("approve:catalog", () => this.kernel.listExecutors(), "read");
       this.groupLoop.action(id, body, current);
       return;

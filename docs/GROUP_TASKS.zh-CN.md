@@ -1,4 +1,4 @@
-# 0.3 协作任务 · 自动规划与手动编排预览
+# 0.3 协作任务 · 工作中心与多执行器协作预览
 
 ## 在对话中自动规划
 
@@ -21,7 +21,16 @@
 - 启动状态不明时显示「核对启动」，使用相同请求重试，最长退避一分钟。未知受理状态不可直接重做。运行结束却无正文时继续同步，90 秒后可以选择重试或部分交付。重做后的旧结果不再参与综合。
 - 全部成功自动汇总。部分失败后可以只重试失败项，也可以主动选择「用已有结果汇总」。后者会明确列出缺失步骤。汇总失败可单独重试。来源变更后原汇总失效，确认重新汇总后覆盖同一个答案。
 - 停止后不再派发排队任务。已发出的任务需要 Core 核实停止结果，远端失联时可能停留在停止中。关闭页面不影响服务进程。服务退出期间不新增调度，重启后恢复。
-- 运行后的改投、定向追加和跨会话待办入口尚未开放。
+
+## 跨会话工作中心
+
+从侧栏打开「工作中心」，按待我处理、工作中或已结束筛选。协作组按组显示，另列独立后台任务和待回复或待发送的对话卡片。搜索会话标题、目标、步骤说明或组内执行器名称。点击条目回到原会话，操作前核对目标和当前执行器。待确认计划和需要决策的失败组都计入待办。
+
+- **追加要求**仅向支持追加的运行中分支发送一条补充指令。「已受理」指执行器接受了输入，仍应核对成品是否采纳要求。丢失回执时先按原运行和请求编号查询。
+- **改投 / 返工**允许在首次汇总前修改分支的完整指令，或选择另一台执行器。新尝试只带总目标和该步完整指令，之前的补充要求需手动写入。每次改投消耗一次尝试预算，含尚未启动的排队项。旧结果退出汇总，其他分支保留。
+- 正在运行时先请求取消，等待原运行结束再重新派发。未声明取消能力时等自然结束。如果取消请求被明确拒绝，请检查原运行后再操作。启动回执未知时先核对，遇到问题卡时先处理问题。改投无法撤销原执行器已产生的外部效果。
+- **改投汇总**在汇总失败后可用。选择有权读取所有入选资料的新执行器并确认，无需重跑分支。操作核对期间暂停综合。停止整组会取消待处理的改投。
+
 
 ## 模块与恢复
 
@@ -36,7 +45,7 @@
 | 最终交付 | 稳定的 group-answer-组编号和原会话，发布与组状态在同一事务 |
 | 用户操作 | group_actions 记录请求键和参数指纹，版本冲突返回 409 |
 
-本地 API 使用与其他页面相同的 page secret。POST /api/task-groups 接收 client_request_id、conversation_id、goal、executor_id 和 steps。每步有 instruction 与 executor_id。GET /api/state 返回 task_groups。POST /api/task-groups/:id/actions 使用 action、client_request_id、expected_version，单步重试还要传 step_key、expected_task_id。动作包括 approve、decline、retry、partial、retry_summary、stop。approve 可选 plan 对象，内含最终的 goal、executor_id 和 steps。计划和工具回执在同一事务写入，待确认组不会进入编排循环。数据库触发器禁止未确认组写入派发队列。
+本地 API 使用与其他页面相同的 page secret。POST /api/task-groups 接收 client_request_id、conversation_id、goal、executor_id 和 steps。每步有 instruction 与 executor_id。GET /api/state 返回 task_groups。POST /api/task-groups/:id/actions 使用 action、client_request_id、expected_version，单步重试还要传 step_key、expected_task_id。动作包括 approve、decline、retry、partial、retry_summary、stop、steer、reroute。steer 和 reroute 还须携带 step_key、expected_task_id 和 expected_run_id（未启动时为 null）。追加使用 text，改投使用 executor_id，可用 text 覆盖完整指令。汇总改投指定 __summary，沿用综合模板。group_controls 记录每次干预及回执，重启后继续核对。approve 可选 plan 对象，内含最终的 goal、executor_id 和 steps。计划和工具回执在同一事务写入，待确认组不会进入编排循环。数据库触发器禁止未确认组写入派发队列。
 
 ## 验证
 
@@ -48,4 +57,13 @@ node --experimental-sqlite --test test/group*.test.cjs
 REGENIC_REPO="$(cd ../regenic && pwd)" node --experimental-sqlite --test test/group*.integration.cjs
 ~~~
 
-回滚前先放弃所有待确认计划，再排空或确认停止活动组，备份 agent.db。旧版助手无法识别组任务归属。此预览的版本号为 0.3.0-alpha.2，尚未对外发布。
+### 可选的三执行器实测
+
+在源码仓库构建后，为本地进程提供 REGENIC_API_ORIGIN 和 REGENIC_PERSONAL_API_KEY。运行下列命令时用实际注册的三个 ID 替换参数。第一条仅预检，第二条会产生真实模型调用、费用和 Core 记录。请仅在授权的测试环境执行。脚本使用临时助手数据库和固定合成题，直接创建手动组，核对并发、DSH 追加回执、排队改投 Claude、Codex 汇总和原会话唯一交付。它不安装执行器，未注册或未返回正确结果时会失败。若中途退出，请在 Core 检查仍活动的运行。
+
+~~~sh
+node --experimental-sqlite scripts/group-live.cjs dsh codex claude
+REGENIC_LIVE=1 node --experimental-sqlite scripts/group-live.cjs dsh codex claude
+~~~
+
+回滚前先放弃所有待确认计划，再排空或确认停止活动组，备份 agent.db。旧版助手无法识别组任务归属。此预览的版本号为 0.3.0-alpha.3，尚未对外发布。

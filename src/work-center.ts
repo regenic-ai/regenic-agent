@@ -1,0 +1,152 @@
+export const centerHtml = `
+<dialog id="work-center" aria-label="工作中心">
+  <div class="wc-head"><strong>工作中心</strong><button class="quiet" type="button" id="wc-close" aria-label="关闭工作中心">×</button></div>
+  <input id="wc-search" type="search" placeholder="查找目标、步骤、执行器或会话" aria-label="搜索工作"/>
+  <div id="wc-tabs"></div><div id="wc-list"></div>
+</dialog>
+<dialog id="control-dialog" aria-label="调整步骤">
+  <form id="control-form">
+    <div class="wc-head"><strong></strong><button type="button" class="quiet" id="control-close" aria-label="关闭调整">×</button></div>
+    <p id="control-origin"></p>
+    <label>执行器<select name="target" required></select></label>
+    <label><span id="control-label"></span><textarea name="instruction" rows="5" required maxlength="2000"></textarea></label>
+    <p id="control-help"></p><p role="alert"></p>
+    <button class="wc-primary" type="submit">确认</button>
+  </form>
+</dialog>`;
+
+export const centerCss = `
+  #work-center,#control-dialog {color:var(--ink);background:var(--elevated);border:1px solid var(--line);padding:22px;
+    width:min(92vw,640px);max-height:85vh;border-radius:18px;box-shadow:var(--shadow-pop);overflow:auto}
+  #wc-count {font-size:12px;color:var(--warn)}
+  #control-dialog {width:min(92vw,460px)}
+  #work-center::backdrop,#control-dialog::backdrop {background:#12162055}
+  .wc-head,#wc-tabs,.wc-entry>span {display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+  .wc-head {justify-content:space-between;font-size:18px}
+  #wc-search,#control-form textarea,#control-form select {height:auto;box-sizing:border-box;display:block;width:100%;background:var(--bg);color:var(--ink);padding:10px;
+    border:1px solid var(--line);font:inherit;border-radius:10px;margin:8px 0 16px}
+  #wc-tabs button,.wc-primary {font:inherit;padding:6px 12px;background:var(--wash);color:var(--ink);border-radius:16px}
+  #wc-tabs button[aria-pressed=true],.wc-primary {background:var(--ink);color:var(--bg)}
+  .wc-entry {height:auto;min-height:74px;border-radius:0;white-space:normal;display:block;width:100%;text-align:left;color:var(--ink);padding:15px 8px;border-top:1px solid var(--line);background:transparent;overflow-wrap:anywhere}
+  .wc-entry:hover,.wc-entry:focus {background:var(--wash)}
+  .wc-entry b {display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-bottom:6px}
+  .wc-entry small,#control-form p {color:var(--muted);font-size:13px}
+  .wc-entry i {font-size:12px;color:var(--live);font-style:normal}
+  .wc-entry i.attn,#control-form [role=alert] {color:var(--warn)}
+  #wc-list {margin-top:15px;max-height:52vh;overflow:auto}
+  .group-card .quiet {padding:5px 8px;margin:3px 3px 0 0;background:var(--wash);border-radius:8px}
+  .group-card .control-note {display:block;margin-top:4px;color:var(--live)}
+  .group-card:focus {outline:2px solid var(--live);outline-offset:2px}
+`;
+
+export const centerScript = `
+  const center=document.querySelector("#work-center");
+  const centerList=document.querySelector("#wc-list");
+  const findWork=document.querySelector("#wc-search");
+  const tabs=document.querySelector("#wc-tabs");
+  let workFilter="all";
+  function centerRows(state){
+    const rows=[];
+    const title=id=>state.conversations?.find(c=>c.id===id)?.title;
+    const label=id=>state.executors.find(e=>e.id===id)?.label || id;
+    for(const group of state.task_groups || []){
+      if(!title(group.conversation_id))continue;
+      const steps=group.steps.filter(s=>s.key!=="__summary");
+      const waiting=group.steps.some(s=>s.state==="waiting");
+      const pending=steps.some(s=>s.pending);
+      const phase=group.phase;
+      const status=waiting?"等你回复":pending?"核对操作":({awaiting_approval:"待确认",running:"执行中",needs_decision:"需处理",synthesizing:"汇总中",delivered:"已交付",partial:"部分交付",stopped:"已停止",stopping:"停止中"})[phase];
+      const category=["delivered","partial","stopped"].includes(phase)?"done":
+        waiting||["needs_decision","awaiting_approval"].includes(phase)?"attention":"active";
+      rows.push({category,status,conversation:group.conversation_id,group:group.id,at:group.updated_at,goal:group.goal,
+        text:group.steps.map(s=>s.instruction).join(" "),info:steps.filter(s=>s.state==="ready").length+"/"+steps.length+" · "+[...new Set(group.steps.map(s=>label(s.executor_id)))].join(" / ")});
+    }
+    for(const task of state.tasks || []){
+      const origin=state.bubbles.find(b=>b.id===task.origin_bubble_id);
+      if(!origin || !title(origin.conversation_id))continue;
+      const waiting=state.cards.some(c=>c.run_id===task.run_id && c.status==="open");
+      rows.push({category:waiting||task.status==="failed"?"attention":["running","stopping"].includes(task.status)?"active":"done",
+        status:task.status_line?.slice(0,40)||task.status,conversation:origin.conversation_id,at:origin.created_at,goal:task.title,task:task.id,info:"后台任务"});
+    }
+    for(const card of state.cards || []){
+      if(card.status!=="open" || !["question","send"].includes(card.type))continue;
+      if(card.run_id && ((state.tasks||[]).some(t=>t.run_id===card.run_id)||(state.task_groups||[]).some(g=>g.steps.some(s=>s.run_id===card.run_id))))continue;
+      const bubble=state.bubbles.find(b=>b.id===card.bubble_id);
+      if(!bubble || !title(bubble.conversation_id))continue;
+      rows.push({category:"attention",status:card.type==="send"?"待发送确认":"等你回复",conversation:bubble.conversation_id,at:bubble.created_at,goal:bubble.body||"待处理事项",card:card.id,info:"对话"});
+    }
+    return rows.map(r=>({...r,title:title(r.conversation)})).sort((a,b)=>(b.at||"").localeCompare(a.at||""));
+  }
+  function paintWork(state){
+    const rows=centerRows(state);
+    const count=kind=>rows.filter(r=>kind==="all"||r.category===kind).length;
+    document.querySelector("#wc-count").textContent=count("attention")||"";
+    if(!center.open)return;
+    const tabHtml=Object.entries({all:"全部",attention:"待我处理",active:"工作中",done:"已结束"}).map(([kind,text])=>
+      '<button type="button" data-filter="'+kind+'" aria-pressed="'+(workFilter===kind)+'">'+text+' '+count(kind)+'</button>').join("");
+    if(tabs.innerHTML!==tabHtml)tabs.innerHTML=tabHtml;
+    const needle=findWork.value.trim().toLowerCase();
+    const html=rows.filter(r=>(workFilter==="all"||r.category===workFilter)&&[r.title,r.goal,r.info,r.text].join(" ").toLowerCase().includes(needle)).map(r=>
+      '<button class="wc-entry" type="button" data-conversation="'+escapeAttr(r.conversation)+'" data-group="'+escapeAttr(r.group||"")+'" data-task="'+escapeAttr(r.task||"")+'" data-card-id="'+escapeAttr(r.card||"")+'"><b>'+escapeText(r.goal)+'</b><span><i class="'+(r.category==="attention"?"attn":"")+'">'+escapeText(r.status)+'</i><small>'+escapeText(r.info+(r.goal===r.title?"":" · "+r.title))+'</small></span></button>').join("")||'<p>没有匹配的工作</p>';
+    if(centerList.dataset.html!==html){centerList.innerHTML=html;centerList.dataset.html=html;}
+  }
+  document.querySelector("#wc-open").onclick=()=>{if(!lastState)return;center.showModal();paintWork(lastState);findWork.focus()};
+  document.querySelector("#wc-close").onclick=()=>center.close();
+  findWork.oninput=()=>paintWork(lastState);
+  tabs.onclick=e=>{if(e.target.dataset.filter){workFilter=e.target.dataset.filter;paintWork(lastState)}};
+  centerList.onclick=async e=>{
+    const entry=e.target.closest(".wc-entry");if(!entry)return;
+    const {conversation:id,group,task,cardId}=entry.dataset;
+    center.close();
+    await openChat(id,false);
+    if(view.id!==id)return;
+    const node=group?chat.querySelector('[data-group-id="'+CSS.escape(group)+'"]'):task?chat.querySelector('[data-task-id="'+CSS.escape(task)+'"]'):chat.querySelector('[data-card="'+CSS.escape(cardId)+'"]');
+    if(node){node.tabIndex=-1;node.focus({preventScroll:true});node.scrollIntoView({block:"center"});}
+  };
+  const control=document.querySelector("#control-dialog");
+  const controlForm=document.querySelector("#control-form");
+  let command;
+  document.querySelector("#control-close").onclick=()=>control.close();
+  function openControl(g,s,op){
+    if(!s)return;
+    const steer=op==="steer", summary=s.key==="__summary";
+    command={group:g.id,action:op,expected_version:g.version,expected_task_id:s.task_id,expected_run_id:s.run_id,step_key:s.key,client_request_id:crypto.randomUUID()};
+    controlForm.querySelector("strong").textContent=summary?"改投汇总":steer?"追加要求":"改投或返工";
+    document.querySelector("#control-origin").textContent=g.goal;
+    const select=controlForm.elements.target;
+    select.innerHTML=lastState.executors.filter(e=>e.interactive && (!summary||e.id!==s.executor_id)).map(e=>'<option value="'+escapeAttr(e.id)+'">'+escapeText(e.label+" · "+e.id)+'</option>').join("");
+    if(!summary)select.value=s.executor_id;
+    select.disabled=steer;
+    controlForm.elements.instruction.closest("label").hidden=summary;
+    controlForm.elements.instruction.disabled=summary;
+    document.querySelector("#control-label").textContent=steer?"补充内容":"新尝试的完整指令";
+    controlForm.elements.instruction.value=summary||steer?"":s.instruction;
+    document.querySelector("#control-help").textContent=summary?"确认后会将目标、各步说明和可用结果发给新的汇总执行器。请核实它有权查看这些资料。":steer?"只发送给正在执行这一步的会话。":
+      "新执行器将收到总目标和上面的完整指令，不会继承历史对话。运行中的步骤会先请求停止；不支持取消时等待结束。旧结果将不再用于汇总。";
+    controlForm.querySelector("[role=alert]").textContent="";
+    controlForm.querySelector("[type=submit]").textContent=summary?"确认改投汇总":steer?"发送追加":"确认改投或返工";
+    control.showModal();
+  }
+  controlForm.onsubmit=async e=>{
+    e.preventDefault();
+    const submit=controlForm.querySelector("[type=submit]");
+    if(submit.disabled)return;
+    submit.disabled=true;
+    try{
+      await post("/api/task-groups/"+command.group+"/actions",JSON.stringify({...command,text:controlForm.elements.instruction.value,executor_id:controlForm.elements.target.value}));
+      control.close();await update();
+    }catch(error){controlForm.querySelector("[role=alert]").textContent=error.message;}
+    finally{submit.disabled=false;}
+  };
+  function stepControls(g,s,action,label){
+    if(s.key==="__summary")return g.phase==="needs_decision" && s.state==="failed" &&
+      lastState.executors.some(e=>e.interactive && e.id!==s.executor_id)?action("reroute","改投汇总",s.key):"";
+    const c=s.control;
+    const note=c?'<small class="control-note">'+(c.kind==="steer"?"追加要求":"改投至 "+label(c.executor_id))+" · "+({pending:"等待提交",checking:"核对中",draining:"等待旧任务结束",delivered:"已受理",rejected:"未受理",discarded:"已取消"})[c.state]+'</small>':"";
+    if(s.pending || g.generation || !["running","needs_decision"].includes(g.phase) || !s.task_id)return note;
+    const executor=lastState.executors.find(e=>e.id===s.executor_id);
+    const steer=s.state==="running" && executor?.steer && s.run_id ? action("steer","追加要求",s.key):"";
+    const reroute=["queued","running","failed","ready","syncing"].includes(s.state)?action("reroute","改投 / 返工",s.key):"";
+    return note+steer+reroute;
+  }
+`;

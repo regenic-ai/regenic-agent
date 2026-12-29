@@ -53,6 +53,16 @@ CREATE TABLE IF NOT EXISTS group_summaries(
   state TEXT NOT NULL CHECK(state IN ('queued','running','invalidated','failed','published','stopped')),
   created_at TEXT NOT NULL, published_at TEXT, PRIMARY KEY(group_id,generation)
 );
+CREATE TABLE IF NOT EXISTS group_controls(
+  id TEXT PRIMARY KEY NOT NULL, group_id TEXT NOT NULL, step_key TEXT NOT NULL,
+  task_id TEXT NOT NULL REFERENCES group_attempts(task_id), run_id TEXT, kind TEXT NOT NULL,
+  state TEXT NOT NULL, instruction TEXT NOT NULL, executor_id TEXT NOT NULL, created_at TEXT NOT NULL,
+  retry_at INTEGER NOT NULL DEFAULT 0,
+  FOREIGN KEY(group_id,step_key) REFERENCES group_steps(group_id,step_key)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS group_pending_control ON group_controls(task_id)
+  WHERE state IN ('pending','checking','draining');
+CREATE INDEX IF NOT EXISTS group_control_step ON group_controls(group_id,step_key);
 CREATE TABLE IF NOT EXISTS group_actions(
   group_id TEXT NOT NULL REFERENCES task_groups(id), client_request_id TEXT NOT NULL,
   operation_id TEXT NOT NULL UNIQUE, actor TEXT NOT NULL, action TEXT NOT NULL, payload_hash TEXT NOT NULL,
@@ -62,6 +72,7 @@ CREATE TABLE IF NOT EXISTS group_actions(
 
 export interface Group {
   id: string;
+  updated_at: string;
   parent_run_id: string | null;
   origin_bubble_id: string;
   conversation_id: string;

@@ -268,3 +268,141 @@ it("serializes steps on the same executor and rejects stale and conflicting edit
   await f.poll();
   assert.equal(f.group().phase, "stopped");
 });
+function control(f, index, action, extra = {}) {
+  const group = f.group(),
+    step = group.steps[index];
+  return {
+    action,
+    expected_task_id: step.task_id,
+    expected_run_id: step.run_id,
+    expected_version: group.version,
+    client_request_id: action + "-" + group.version,
+    step_key: step.key,
+    ...extra,
+  };
+}
+it("steers only the selected run and reconciles a dropped receipt after restart", async (t) => {
+  const f = await fixture(t),
+    calls = [];
+  const list = f.kernel.listExecutors;
+  f.kernel.listExecutors = async () => (await list()).map((e) => ({ ...e, steer: e.id === "a" }));
+  f.kernel.steerRun = async (id, input) => {
+    calls.push({ id, input });
+    throw Error("lost");
+  };
+  f.kernel.getInput = async (id, key) => {
+    assert.equal(id, calls[0].id);
+    assert.equal(key, calls[0].input.clientRequestId);
+    return { status: "delivered" };
+  };
+  const id = f.agent.createGroup(plan);
+  await flush();
+  const op = control(f, 0, "steer", { text: "按日期排序" });
+  await f.agent.submitGroupAction(id, op);
+  await flush();
+  await f.agent.submitGroupAction(id, op);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].id, "r0");
+  assert.equal(f.group().steps[0].pending, true);
+  f.advance();
+  await f.restart();
+  await f.poll();
+  assert.equal(f.group().steps[0].control.state, "delivered");
+  assert.equal(calls.length, 1);
+  await assert.rejects(f.agent.submitGroupAction(id, control(f, 1, "steer", { text: "另一个" })), /不支持/);
+});
+it("reroutes an active task only after the old run ends, preserving sibling work", async (t) => {
+  const f = await fixture(t);
+  f.kernel.listExecutors = async () =>
+    ["a", "b", "c"].map((id) => ({ id, label: id, interactive: true, cancel: true }));
+  await f.poll();
+  const id = f.agent.createGroup(plan);
+  await flush();
+  f.kernel.stopRun = async (id) => ({ ...(await f.kernel.getRun(id)), remote_stop: "requested" });
+  const op = control(f, 1, "reroute", { executor_id: "c", text: "重算" });
+  await f.agent.submitGroupAction(id, op);
+  await flush();
+  await f.poll();
+  assert.equal(f.starts.length, 2);
+  f.finish(0, "keep");
+  await f.restart();
+  assert.equal(f.starts.length, 2);
+  f.finish(1, "stale");
+  await f.poll();
+  await f.poll();
+  assert.equal(f.starts.length, 3);
+  assert.equal(f.starts[2].executorId, "c");
+  assert.match(f.starts[2].task, /重算/);
+  await f.agent.submitGroupAction(id, op);
+  assert.equal(f.starts.length, 3);
+  f.finish(2, "correct");
+  await f.poll();
+  assert.equal(f.starts.length, 4);
+  assert.match(f.starts[3].task, /correct/);
+  assert.match(f.starts[3].task, /keep/);
+  assert.doesNotMatch(f.starts[3].task, /stale/);
+});
+it("moves queued work before dispatch and refuses unknown targets", async (t) => {
+  const f = await fixture(t);
+  const id = f.agent.createGroup({ ...plan, steps: plan.steps.map((s) => ({ ...s, executor_id: "a" })) });
+  await flush();
+  assert.equal(f.starts.length, 1);
+  await assert.rejects(f.agent.submitGroupAction(id, control(f, 1, "reroute", { executor_id: "missing" })), /不可用/);
+  await f.agent.submitGroupAction(id, control(f, 1, "reroute", { executor_id: "b" }));
+  await flush();
+  assert.equal(f.starts.length, 2);
+  assert.equal(f.starts[1].executorId, "b");
+  assert.equal(f.group().steps[1].attempt, 2);
+});
+it("reroutes a failed synthesis only, preserves inputs and replays consent offline", async (t) => {
+  const f = await fixture(t);
+  const id = f.agent.createGroup(plan);
+  await flush();
+  f.finish(0, "one");
+  f.finish(1, "two");
+  await f.poll();
+  const op = () => control(f, 2, "reroute", { executor_id: "b" });
+  await assert.rejects(f.agent.submitGroupAction(id, op()), /状态/);
+  f.runs[2].status = "failed";
+  await f.poll();
+  const req = op();
+  await assert.rejects(f.agent.submitGroupAction(id, { ...req, expected_run_id: "other" }), /状态/);
+  await f.agent.submitGroupAction(id, req);
+  await flush();
+  const originalCatalog = f.kernel.listExecutors;
+  f.kernel.listExecutors = async () => {
+    throw Error("offline");
+  };
+  await f.agent.submitGroupAction(id, req);
+  assert.equal(f.starts.length, 4);
+  assert.equal(f.starts[3].executorId, "b");
+  assert.match(f.starts[3].task, /one.*two/s);
+  f.kernel.listExecutors = originalCatalog;
+  f.finish(3, "report");
+  await f.poll();
+  assert.equal(f.group().phase, "delivered");
+});
+it("discards an in-flight reroute when the group is stopped", async (t) => {
+  const f = await fixture(t);
+  const id = f.agent.createGroup(plan);
+  await flush();
+  const stop = f.kernel.stopRun.bind(f.kernel);
+  let release;
+  f.kernel.stopRun = async (run) => {
+    f.kernel.stopRun = stop;
+    await new Promise((resolve) => {
+      release = resolve;
+    });
+    return stop(run);
+  };
+  await f.agent.submitGroupAction(id, control(f, 0, "reroute", { executor_id: "b" }));
+  await flush();
+  assert.ok(f.group().steps[0].pending);
+  f.action("stop");
+  release();
+  await f.poll();
+  await f.poll();
+  assert.equal(f.group().steps[0].control.state, "discarded");
+  assert.equal(f.starts.length, 2);
+  assert.equal(f.group().phase, "stopped");
+});

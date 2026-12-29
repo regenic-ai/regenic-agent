@@ -1,6 +1,6 @@
 # Regenic Agent
 
-[0.3 自动规划与手动协作预览：使用、权限和恢复](docs/GROUP_TASKS.zh-CN.md)
+[0.3 工作中心、定向追加、改投与自动规划预览：使用、权限和恢复](docs/GROUP_TASKS.zh-CN.md)
 
 [Regenic](https://github.com/regenic-ai/regenic) 的助手。在桌面侧栏中交代任务，选择已安装的执行器，并查看任务进展。
 

@@ -142,6 +142,15 @@ export class GroupService {
     );
   }
 
+  pendingControl(taskId: string) {
+    return (
+      this.db.all(
+        "SELECT 1 FROM group_controls WHERE task_id=? AND state IN ('pending','checking','draining')",
+        taskId,
+      ).length > 0
+    );
+  }
+
   result(step: Step): Result {
     if (!step.task_id) return { state: "queued" };
     const task = this.store.task(step.task_id);
@@ -164,6 +173,9 @@ export class GroupService {
     return this.db.groups().map((g) => ({
       id: g.id,
       origin_bubble_id: g.origin_bubble_id,
+      conversation_id: g.conversation_id,
+      updated_at: g.updated_at,
+      generation: g.generation,
       goal: JSON.parse(g.plan_json).goal as string,
       automatic: !!g.parent_run_id,
       phase: g.phase,
@@ -173,6 +185,12 @@ export class GroupService {
         instruction: JSON.parse(s.spec_json).instruction as string,
         executor_id: s.executor_id,
         attempt: s.current_no,
+        control: this.db.all<{ state: string; kind: string; executor_id: string; instruction: string }>(
+          "SELECT state,kind,executor_id,instruction FROM group_controls WHERE group_id=? AND step_key=? ORDER BY rowid DESC LIMIT 1",
+          g.id,
+          s.step_key,
+        )[0],
+        pending: s.task_id ? this.pendingControl(s.task_id) : false,
         task_id: s.task_id,
         ...this.result(s),
         run_id: s.task_id ? this.store.task(s.task_id)?.run_id : null,

@@ -118,6 +118,7 @@ const ICON_NEW = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8.5 2.5H
 const ICON_SIDE = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M6 2.8v10.4" stroke="currentColor" stroke-width="1.4"/></svg>';
 const ICON_MEMORY = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5h8a.5.5 0 0 1 .5.5v10.6a.3.3 0 0 1-.5.2L8 11l-4 2.8a.3.3 0 0 1-.5-.2V3a.5.5 0 0 1 .5-.5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
 
+import {centerHtml,centerCss,centerScript} from "./work-center";
 import { groupDialog, groupScript } from "./group-page";
 
 export function agentPageHtml(): string {
@@ -129,6 +130,7 @@ export function agentPageHtml(): string {
   <title>助手</title>
   <style>
 ${AGENT_PAGE_CSS}
+${centerCss}
     #group-dialog,.group-card {padding:16px;border:1px solid #8885;border-radius:14px;color:var(--ink);background:var(--elevated);overflow-wrap:anywhere}
     #group-dialog {width:min(440px,90vw);max-height:85vh;overflow:auto;box-shadow:var(--shadow-pop)}
     #group-form button {padding:7px 12px;border-radius:9px;color:var(--ink);background:var(--wash)}
@@ -161,6 +163,7 @@ ${AGENT_PAGE_CSS}
     </div>
     <div class="side-scroll">
       <div class="side-list"><div class="side-item"><button data-nav="new" type="button">${ICON_NEW}<span class="item-title">新对话</span></button></div></div>
+      <div class="side-list"><div class="side-item"><button id="wc-open" data-nav="work" type="button"><svg width="18" height="18" viewBox="0 0 20 20" aria-hidden="true"><path d="M2 5h16v12H2zM7 5V2h6v3M2 10h16M9 10v2h2v-2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg><span class="item-title">工作中心</span><span id="wc-count"></span></button></div></div>
       <div class="side-label">对话</div>
       <nav class="side-list" id="threads" aria-label="对话"></nav>
       <div id="sources-section" hidden>
@@ -220,6 +223,7 @@ ${AGENT_PAGE_CSS}
     </form></div>
   </div>
   ${groupDialog}
+  ${centerHtml}
   <script>
     const retainCardChoices = ${retainCardChoices.toString()};
     const validateAnswers = ${validateAnswers.toString()};
@@ -635,6 +639,7 @@ ${AGENT_PAGE_CSS}
       feedback.textContent = message;
       feedback.hidden = !message;
     }
+    ${centerScript}
     ${groupScript}
     async function post(path, body) {
       const response = await fetch(path, {
@@ -980,6 +985,7 @@ ${AGENT_PAGE_CSS}
         const data = button.dataset;
         const group = lastState.task_groups.find(g => g.id === data.id);
         if (!group || group.version !== Number(data.version)) return update();
+        if (data.op === "steer" || data.op === "reroute") return openControl(group,group.steps.find(s=>s.key===data.key),data.op);
         if (data.op === "edit") return openGroupForm(group);
         if (data.op === "stop" && !confirm("停止所有剩余步骤？已完成的材料将保留。")) return;
         const step = group.steps.find(s=>s.key === data.key);
@@ -1251,6 +1257,7 @@ ${AGENT_PAGE_CSS}
     function paint() {
       const state = lastState;
       if (!state) return;
+      paintWork(state);
       const key = viewKey();
       const switched = key !== paintedView;
       const nearBottom = atLatest();
@@ -1550,7 +1557,7 @@ ${AGENT_PAGE_CSS}
         const stop = task.status === "running"
           ? ' <button class="quiet" data-act="stop" data-task="' + escapeAttr(task.id) + '" type="button">停止</button>'
           : "";
-        return '<div class="task">' + escapeText(task.title) + " · " + escapeText(task.status_line || task.status) + stop + "</div>";
+        return '<div class="task" data-task-id="' + escapeAttr(task.id) + '">' + escapeText(task.title) + " · " + escapeText(task.status_line || task.status) + stop + "</div>";
       }).join("") + renderConversation(visible, state.cards, state.activities || [], state.sessions || []) + followup;
     }
     // Several accepted additions can be processed together or in successive

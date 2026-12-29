@@ -8357,7 +8357,9 @@ describe("personal agent", () => {
   browserIt("creates a group from the composer and delivers only its synthesis", () => exerciseGroup(false));
   browserIt("reviews and edits a proposed group in chat before any workers start", () => exerciseGroup(true));
 
-  async function exerciseGroup(automatic) {
+  browserIt("opens another conversation from the work center, steers and reroutes one step", () => exerciseGroup(false,true));
+
+  async function exerciseGroup(automatic, centerTest=false) {
     const kernel = new FakeKernel();
     const agent = new PersonalAgent({ kernel, dataDir: await mkdtemp(join(tmpdir(), "group-ui-")) });
     await agent.start();
@@ -8383,6 +8385,43 @@ describe("personal agent", () => {
         assert.fail(await chrome.evaluate("document.body.innerText"));
       };
       await wait(() => chrome.evaluate("!!document.querySelector('#executor option')"));
+      if (centerTest) {
+        const create = (id, goal) => agent.createGroup({
+          conversation_id:id, client_request_id:id, executor_id:"inst-a", goal,
+          steps:[{executor_id:"inst-b",instruction:"核查版本记录"},{executor_id:"inst-a",instruction:"按影响范围分类"}]
+        });
+        const first = create("c-other","复盘本周发布情况");
+        const second = create("c-next","整理产品反馈");
+        await agent.poll();
+        await wait(() => kernel.starts.length === 2);
+        const row = id => '.wc-entry[data-group="'+id+'"]';
+        const click = selector => chrome.evaluate('document.querySelector('+JSON.stringify(selector)+').click()');
+        const exists = selector => chrome.evaluate('!!document.querySelector('+JSON.stringify(selector)+')');
+        await click("#wc-open");
+        await wait(() => exists(row(second)));
+        await click('[data-filter=active]');
+        await chrome.evaluate("document.querySelector('#wc-search').value='发布';document.querySelector('#wc-search').dispatchEvent(new Event('input'))");
+        assert.equal(await exists(row(second)),false);
+        await click(row(first));
+        await wait(() => exists('[data-op=steer]'));
+        await click('[data-op=steer]');
+        await chrome.evaluate("document.querySelector('#control-form textarea').value='补充版本号';document.querySelector('#control-form').requestSubmit()");
+        await wait(() => kernel.inputs.length === 1);
+        assert.equal(kernel.inputs[0].runId,kernel.starts[0].returned.run_id);
+        await wait(async () => !await exists('#control-dialog[open]'));
+        await click("#wc-open");
+        await chrome.evaluate("document.querySelector('#wc-search').value='';document.querySelector('#wc-search').dispatchEvent(new Event('input'))");
+        await click(row(second));
+        await wait(() => exists('[data-group-id="'+second+'"] [data-op=reroute]'));
+        await click('[data-op=reroute]');
+        await chrome.evaluate("document.querySelector('#control-form select').value='inst-a';document.querySelector('#control-form textarea').value='核查用户反馈';document.querySelector('#control-form').requestSubmit()");
+        const step = () => agent.snapshot().task_groups.find(g=>g.id===second).steps[0];
+        await wait(() => step().attempt === 2);
+        assert.equal(step().executor_id,"inst-a");
+        assert.equal(step().instruction,"核查用户反馈");
+        assert.equal(kernel.starts.length,2);
+        return;
+      }
       if (automatic) {
         await chrome.evaluate(`(() => {
           const draft = document.querySelector('#draft');
