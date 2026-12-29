@@ -118,6 +118,8 @@ const ICON_NEW = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8.5 2.5H
 const ICON_SIDE = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M6 2.8v10.4" stroke="currentColor" stroke-width="1.4"/></svg>';
 const ICON_MEMORY = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5h8a.5.5 0 0 1 .5.5v10.6a.3.3 0 0 1-.5.2L8 11l-4 2.8a.3.3 0 0 1-.5-.2V3a.5.5 0 0 1 .5-.5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
 
+import { groupDialog, groupScript } from "./group-page";
+
 export function agentPageHtml(): string {
   return `<!doctype html>
 <html lang="zh">
@@ -126,7 +128,16 @@ export function agentPageHtml(): string {
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>助手</title>
   <style>
-${AGENT_PAGE_CSS}  </style>
+${AGENT_PAGE_CSS}
+    #group-dialog,.group-card {padding:16px;border:1px solid #8885;border-radius:14px;color:inherit;background:Canvas;overflow-wrap:anywhere}
+    #group-dialog {width:min(440px,90vw);max-height:85vh;overflow:auto}
+    #group-dialog::backdrop {background:#10182055}
+    #group-form textarea,#group-form select {display:block;width:100%;box-sizing:border-box;font:inherit;margin:6px 0;padding:6px}
+    #group-form label,.group-card>div {display:block;margin:10px 0}
+    #group-form p,.group-card small {font-size:13px;opacity:.8}
+    .group-card {margin:10px 0;white-space:pre-wrap}
+    .group-card details {max-height:220px;overflow:auto}
+  </style>
 </head>
 <body>
   <aside id="sidebar" aria-label="对话列表">
@@ -186,6 +197,7 @@ ${AGENT_PAGE_CSS}  </style>
       <div class="composer-bottom">
         <div class="composer-tools">
           <select id="executor" aria-label="选择执行器" hidden></select>
+          <button id="group-open" class="quiet" type="button">协作</button>
           <button id="schedule-scope" class="quiet" type="button" hidden></button>
           <span id="send-wait" class="note" role="status">正在连接…</span>
         </div>
@@ -193,6 +205,7 @@ ${AGENT_PAGE_CSS}  </style>
       </div>
     </form></div>
   </div>
+  ${groupDialog}
   <script>
     const retainCardChoices = ${retainCardChoices.toString()};
     const validateAnswers = ${validateAnswers.toString()};
@@ -608,6 +621,7 @@ ${AGENT_PAGE_CSS}  </style>
       feedback.textContent = message;
       feedback.hidden = !message;
     }
+    ${groupScript}
     async function post(path, body) {
       const response = await fetch(path, {
         method: "POST", headers: { "content-type": "application/json" },
@@ -1604,6 +1618,7 @@ ${AGENT_PAGE_CSS}  </style>
           if (bubbles[i].projection.entry_kind !== "status") { progress = true; break; }
         }
         html += renderBubble(bubble, cards, activities, appended, progress);
+        if (bubble.role === "user") html += (lastState.task_groups || []).filter(g => g.origin_bubble_id === bubble.id).map(groupCard).join("");
         if (bubble.role === "user" && bubble.turn_state === "done") {
           const spent = turnDuration(bubble, extra, bubbles, byBubble.get(bubble.id)?.[0]?.dispatched_at);
           if (spent) html += '<div class="turn-time">用时 ' + spent + "</div>";

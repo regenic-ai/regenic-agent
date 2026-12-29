@@ -1,3 +1,4 @@
+import { GroupService } from "./group-service";
 import { memoryLabel, memoryResult, recordMemoryResult } from "./memory-feedback";
 import { MemoryService, snapshotKey, type MemoryMode } from "./memory-service";
 import { CommandCommitter } from "./command-commit";
@@ -96,6 +97,7 @@ export interface AgentSnapshot {
   }>;
   /** Source session the kernel attached to a front message. Not inferred from time. */
   sessions: Array<{ bubble_id: string; thread_id: string; status?: string; executor_id?: string; run_id?: string; dispatched_at?: string }>;
+  task_groups: ReturnType<GroupService["views"]>;
   tasks: TaskRecord[];
   /** Saved schedule triggers. A row can exist without a visible reminder. */
   deliveries: DeliveryRecord[];
@@ -118,6 +120,7 @@ export interface AgentSnapshot {
  */
 export class PersonalAgent {
   private readonly dataDir: string;
+  private readonly groups: GroupService;
   private readonly store: AgentStore;
   private readonly memory: MemoryFiles;
   private readonly learned: MemoryService;
@@ -191,6 +194,7 @@ export class PersonalAgent {
     this.timeZone = options.timeZone?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai";
     this.createId = options.createId ?? randomUUID;
     this.store = new AgentStore(join(options.dataDir, "agent.db"));
+    this.groups = new GroupService(this.store, () => this.stamp());
     this.committer = new CommandCommitter(this.store, () => this.now());
     this.dispatchLoop = new IndependentLoop(() => this.runDispatchLoop());
     this.observeLoop = new IndependentLoop(() => this.runObserveLoop());
@@ -818,6 +822,10 @@ export class PersonalAgent {
       : !!run.bubble_id && recent(this.store.bubble(run.bubble_id)?.created_at);
   }
 
+  createGroup(body: Record<string, unknown>): string {
+    return this.groups.create(body, this.executors, this.userBubble("", "", null));
+  }
+
   snapshot(): AgentSnapshot {
     const cards = this.store.cards();
     // An answer may have been accepted between source polls. Do not offer
@@ -880,7 +888,8 @@ export class PersonalAgent {
       }),
       activities,
       sessions,
-      tasks: this.store.tasks(),
+      task_groups: this.groups.views(),
+      tasks: this.store.tasks().filter(t => !this.store.groups.owns(t.id)),
       deliveries: this.store.deliveries(),
       cards: cards.filter((card) => !hidden.has(card.bubble_id)).map((card) => ({
         ...card,

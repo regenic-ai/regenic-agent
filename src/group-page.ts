@@ -1,0 +1,78 @@
+export const groupDialog = `
+<dialog id="group-dialog">
+  <form id="group-form">
+    <h3>协作任务</h3>
+    <label>交付目标<textarea required maxlength="2000" rows="2" name="goal"></textarea></label>
+    <div id="group-steps"></div>
+    <button type="button" id="add-worker">＋ 添加步骤</button>
+    <label>汇总执行器<select name="summary"></select></label>
+    <p>每位执行器将收到目标和自己的指令。汇总执行器会收到所有入选结果。请仅选择可信执行器，原生工具沿用其现有权限。</p>
+    <p role="alert"></p>
+    <button type="button" id="group-close">取消</button>
+    <button type="submit">确认并开始</button>
+  </form>
+</dialog>`;
+
+export const groupScript = `
+    const dialog = document.querySelector("#group-dialog");
+    const groupForm = document.querySelector("#group-form");
+    const workers = document.querySelector("#group-steps");
+    const addWorker = document.querySelector("#add-worker");
+    let groupRequest, groupConversation, groupChoices;
+    function workerRow() {
+      const row = document.createElement("div");
+      row.innerHTML = '<select aria-label="步骤执行器">' + groupChoices + '</select><textarea aria-label="步骤指令" required maxlength="2000" rows="2" placeholder="输入独立的工作步骤"></textarea>';
+      row.querySelector("select").selectedIndex = workers.children.length % row.querySelector("select").options.length;
+      workers.append(row);
+      addWorker.disabled = workers.children.length >= 4;
+    }
+    addWorker.onclick = workerRow;
+    document.querySelector("#group-close").onclick = () => dialog.close();
+    document.querySelector("#group-open").onclick = () => {
+      if (!lastState || !executor.options.length || !view.id) return report("请先选择可用执行器");
+      groupConversation = view.id;
+      groupChoices = executor.innerHTML;
+      groupRequest = crypto.randomUUID();
+      groupForm.elements.goal.value = draft.value;
+      groupForm.elements.summary.innerHTML = groupChoices;
+      groupForm.elements.summary.value = executor.value;
+      groupForm.querySelector("[role=alert]").textContent = "";
+      workers.replaceChildren();
+      workerRow(); workerRow();
+      dialog.showModal();
+    };
+    groupForm.onsubmit = async event => {
+      event.preventDefault();
+      const submit = groupForm.querySelector("[type=submit]");
+      if (submit.disabled) return;
+      submit.disabled = true;
+      const goal = groupForm.elements.goal.value;
+      const body = {goal,conversation_id:groupConversation,client_request_id:groupRequest,
+        executor_id:groupForm.elements.summary.value, steps:Array.from(workers.children,row => ({
+          instruction:row.querySelector("textarea").value, executor_id:row.querySelector("select").value
+        }))};
+      try {
+        await post("/api/task-groups", JSON.stringify(body));
+        dialog.close();
+        if (view.id === groupConversation) {
+          view.fresh = false;
+          if (draft.value === goal) { draft.value = ""; fitDraft(); }
+        }
+        await update();
+      } catch (error) { groupForm.querySelector("[role=alert]").textContent = error.message; }
+      finally { submit.disabled = false; }
+    };
+    function groupCard(g) {
+      const phases = {running:"执行中",needs_decision:"需要处理",synthesizing:"正在汇总",delivered:"已交付",partial:"部分交付",stopped:"已停止",stopping:"停止中"};
+      const states = {running:"执行中",checking:"核对启动",queued:"排队中",waiting:"等你回答",ready:"结果可用",syncing:"正在同步",failed:"未完成",stopped:"已停止"};
+      const label = id => escapeText(lastState.executors.find(e => e.id === id)?.label || id);
+      const work = g.steps.filter(s => s.key !== "__summary");
+      const action = (name,text,key) => '<button type="button" class="quiet" data-act="group" data-id="'+g.id+'" data-version="'+g.version+'" data-op="'+name+'" data-key="'+(key||"")+'">'+text+'</button>';
+      return '<section class="group-card"><b>协作任务 · '+phases[g.phase]+' · '+work.filter(s=>s.state==="ready").length+'/'+work.length+'</b>'+
+        g.steps.map(s => '<div>'+escapeText(s.instruction)+'<small> · '+label(s.executor_id)+' · '+states[s.state]+'</small>'+
+          (s.text && s.key!=="__summary" ? '<details><summary>查看结果</summary>'+escapeText(s.text)+'</details>' : '')+
+          (s.state==="failed" && g.phase==="needs_decision" ? action("retry","重试",s.key) : '')+'</div>').join("")+
+        (g.phase==="needs_decision" && work.some(s=>s.state==="failed") && work.some(s=>s.state==="ready") && work.every(s=>["ready","failed"].includes(s.state)) ? action("partial","用已有结果汇总"):"")+
+        (["running","needs_decision","synthesizing"].includes(g.phase) ? action("stop","停止整组"):"")+'</section>';
+    }
+`;

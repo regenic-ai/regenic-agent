@@ -1,3 +1,4 @@
+import { GroupError } from "./group-service";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { AgentError, type PersonalAgent } from "./agent";
 import { KernelRequestError } from "./kernel";
@@ -61,6 +62,10 @@ async function handle(
       return;
     }
     const body = request.method === "POST" ? await readJson(request) : {};
+    if (request.method === "POST" && url.pathname === "/api/task-groups") {
+      send(response, 201, {group_id:agent.createGroup(body)});
+      return;
+    }
     const card = url.pathname.match(/^\/api\/cards\/([^/]+)\/(answer|confirm|cancel|dismiss|continue|release|leave)$/);
     if (request.method === "POST" && url.pathname === "/api/messages") {
       await agent.acceptMessages(messageList(body), stringField(body.conversation_id) || undefined, stringField(body.executor_id) || undefined);
@@ -194,6 +199,10 @@ async function handle(
     }
     send(response, 404, { error: { code: "not_found", message: "Not found" } });
   } catch (error) {
+    if (error instanceof GroupError) {
+      send(response, error.status, {error:{code:"group_error",message:error.message}});
+      return;
+    }
     if (error instanceof AgentError) {
       send(response, 400, { error: { code: "invalid", message: error.message } });
       return;
