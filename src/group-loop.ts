@@ -1,3 +1,4 @@
+import type { ExecutorChoice } from "./capabilities";
 import { canSummarize, type StepState } from "./group-policy";
 import { randomUUID } from "node:crypto";
 import type { Group, Step } from "./group-store";
@@ -168,7 +169,22 @@ export class GroupLoop {
         if (old?.body === body && current.state === "published") return;
         if (old) this.store.updateBubble(answer, { body });
         else
-          this.store.insertBubble({ ...source, id: answer, role: "agent", body, created_at: this.service.stamp() });
+          this.store.insertBubble({
+            id: answer,
+            role: "agent",
+            kind: "text",
+            body,
+            created_at: this.service.stamp(),
+            conversation_id: g.conversation_id,
+            client_id: null,
+            task_id: null,
+            turn_state: "done",
+            note: null,
+            client_request_id: null,
+            steer_run_id: null,
+            start_request: null,
+            seq: null,
+          });
         this.db.write(
           "UPDATE group_summaries SET state='published',published_at=? WHERE task_id=?",
           this.service.stamp(),
@@ -211,7 +227,7 @@ export class GroupLoop {
     this.phase(g, "synthesizing");
   }
 
-  action(id: string, body: Input): void {
+  action(id: string, body: Input, catalog: ExecutorChoice[] = []): void {
     const key = body.client_request_id;
     if (typeof key !== "string" || !key || key.length > 128) throw new GroupError("请求编号无效");
     this.store.transaction(() => {
@@ -227,12 +243,23 @@ export class GroupLoop {
       }
       const g = this.db.all<Group>("SELECT * FROM task_groups WHERE id=?", id)[0];
       if (!g) throw new GroupError("找不到任务", 404);
-      if (g.version !== body.expected_version || !["running", "needs_decision", "synthesizing"].includes(g.phase)) {
+      if (
+        g.version !== body.expected_version ||
+        !["awaiting_approval", "running", "needs_decision", "synthesizing"].includes(g.phase)
+      ) {
         throw new GroupError("任务已变化，请刷新", 409);
       }
       const steps = this.db.steps(id);
       const op = body.action;
-      if (op === "stop") {
+      if (g.phase === "awaiting_approval") {
+        if (op === "approve") {
+          this.service.approve(g, body.plan, catalog);
+          this.phase(g, "running");
+        } else if (op === "decline") {
+          this.db.write("UPDATE task_groups SET stop_requested_at=? WHERE id=?", this.service.stamp(), id);
+          this.phase(g, "stopped");
+        } else throw new GroupError("请先确认协作计划", 409);
+      } else if (op === "stop") {
         this.db.write("UPDATE task_groups SET stop_requested_at=? WHERE id=?", this.service.stamp(), id);
         this.phase(g, "stopping");
       } else if (op === "partial" || op === "retry_summary") {
@@ -274,7 +301,7 @@ export class GroupLoop {
 
   tick(): void {
     if (this.host.closed()) return;
-    const groups = this.db.groups().filter((g) => g.phase !== "stopped");
+    const groups = this.db.groups().filter((g) => g.phase !== "stopped" && g.phase !== "awaiting_approval");
     for (const g of groups)
       this.store.transaction(() => {
         const steps = this.db.steps(g.id);

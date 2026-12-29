@@ -32,21 +32,11 @@ export class GroupService {
     return this.store.groups;
   }
 
-  create(body: Input, catalog: ExecutorChoice[], origin: BubbleRecord): string {
-    const key = field(body.client_request_id, 128);
-    const hash = fingerprint(body);
-    const existing = this.db.all<Group>("SELECT * FROM task_groups WHERE request_key=?", key)[0];
-    if (existing) {
-      if (existing.request_hash !== hash) throw new GroupError("提交编号已使用", 409);
-      return existing.id;
-    }
-    const conversation = field(body.conversation_id, 160);
-    if (!/^c-[\w-]{1,80}$/.test(conversation)) throw new GroupError("会话编号无效");
-    if (this.store.conversation(conversation)?.archived) throw new GroupError("会话已归档");
+  private validate(body: Input, catalog: ExecutorChoice[]) {
     const goal = field(body.goal, 2000);
     const executor = (value: unknown) => {
       const id = field(value, 256);
-      if (!catalog.some((e) => e.interactive && e.id === id)) throw new GroupError("执行器不可用");
+      if (!catalog.some((e) => e.interactive && e.id === id)) throw new GroupError("执行器不可用，请调整计划");
       return id;
     };
     const summary = executor(body.executor_id);
@@ -57,23 +47,66 @@ export class GroupService {
       instruction: field(s?.instruction, 2000),
       executor_id: executor(s?.executor_id),
     }));
+    return { goal, summary, steps };
+  }
+
+  approve(group: Group, edits: unknown, catalog: ExecutorChoice[]) {
+    const origin = this.store.bubble(group.origin_bubble_id);
+    if (
+      !group.parent_run_id ||
+      !origin ||
+      origin.conversation_id !== group.conversation_id ||
+      this.store.conversation(group.conversation_id)?.archived ||
+      this.db.steps(group.id).some((s) => s.task_id)
+    )
+      throw new GroupError("计划所属会话或状态已变化", 409);
+    const draft = edits === undefined ? { ...JSON.parse(group.plan_json), executor_id: group.executor_id } : edits;
+    if (!draft || typeof draft !== "object") throw new GroupError("计划无效");
+    const { goal, summary, steps } = this.validate(draft as Input, catalog);
+    this.db.write("DELETE FROM group_steps WHERE group_id=?", group.id);
+    this.saveSteps(group.id, steps, summary);
+    this.db.write(
+      "UPDATE task_groups SET title=?, plan_json=?,executor_id=?,approved_at=? WHERE id=?",
+      goal.slice(0, 80),
+      JSON.stringify({ goal, steps }),
+      summary,
+      this.stamp(),
+      group.id,
+    );
+  }
+
+  create(body: Input, catalog: ExecutorChoice[], origin: BubbleRecord, parentRun?: string): string {
+    const key = field(body.client_request_id, 128);
+    const hash = fingerprint(body);
+    const existing = this.db.all<Group>("SELECT * FROM task_groups WHERE request_key=?", key)[0];
+    if (existing) {
+      if (existing.request_hash !== hash) throw new GroupError("提交编号已使用", 409);
+      return existing.id;
+    }
+    const conversation = field(body.conversation_id, 160);
+    if (!/^c-[\w-]{1,80}$/.test(conversation)) throw new GroupError("会话编号无效");
+    if (this.store.conversation(conversation)?.archived) throw new GroupError("会话已归档");
+    const { goal, summary, steps } = this.validate(body, catalog);
+    if (parentRun && this.db.all("SELECT 1 FROM task_groups WHERE parent_run_id=?", parentRun).length)
+      throw new GroupError("本轮已有协作计划，请勿重复提交");
     const id = randomUUID(),
       at = this.stamp();
     this.store.transaction(() => {
-      this.store.insertBubble({
-        ...origin,
-        conversation_id: conversation,
-        body: goal,
-        turn_state: "done",
-        target_chain_id: null,
-        target_executor_id: null,
-        client_request_id: null,
-        client_id: null,
-      });
+      if (!parentRun)
+        this.store.insertBubble({
+          ...origin,
+          conversation_id: conversation,
+          body: goal,
+          turn_state: "done",
+          target_chain_id: null,
+          target_executor_id: null,
+          client_request_id: null,
+          client_id: null,
+        });
       this.db.write(
         `INSERT INTO task_groups(id,request_key,request_hash,receipt_json,origin_bubble_id,
-        conversation_id,title,plan_json,scope_json,budget_json,executor_id,phase,approved_at,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,'running',?,?,?)`,
+        conversation_id,title,plan_json,scope_json,budget_json,executor_id,phase,approved_at,created_at,updated_at,parent_run_id)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         id,
         key,
         hash,
@@ -82,25 +115,31 @@ export class GroupService {
         conversation,
         goal.slice(0, 80),
         JSON.stringify({ goal, steps }),
-        JSON.stringify({ manual: true }),
+        JSON.stringify({ manual: !parentRun }),
         JSON.stringify({ maxStarts: 8 }),
         summary,
+        parentRun ? "awaiting_approval" : "running",
+        parentRun ? null : at,
         at,
         at,
-        at,
+        parentRun ?? null,
       );
-      [...steps, { key: "__summary", instruction: "综合交付", executor_id: summary }].forEach((s, i) =>
-        this.db.write(
-          "INSERT INTO group_steps(group_id,step_key,position,spec_json,executor_id) VALUES(?,?,?,?,?)",
-          id,
-          s.key,
-          i,
-          JSON.stringify(s),
-          s.executor_id,
-        ),
-      );
+      this.saveSteps(id, steps, summary);
     });
     return id;
+  }
+
+  private saveSteps(id: string, steps: { key: string; instruction: string; executor_id: string }[], summary: string) {
+    [...steps, { key: "__summary", instruction: "综合交付", executor_id: summary }].forEach((s, i) =>
+      this.db.write(
+        "INSERT INTO group_steps(group_id,step_key,position,spec_json,executor_id) VALUES(?,?,?,?,?)",
+        id,
+        s.key,
+        i,
+        JSON.stringify(s),
+        s.executor_id,
+      ),
+    );
   }
 
   result(step: Step): Result {
@@ -125,6 +164,8 @@ export class GroupService {
     return this.db.groups().map((g) => ({
       id: g.id,
       origin_bubble_id: g.origin_bubble_id,
+      goal: JSON.parse(g.plan_json).goal as string,
+      automatic: !!g.parent_run_id,
       phase: g.phase,
       version: g.version,
       steps: this.db.steps(g.id).map((s) => ({

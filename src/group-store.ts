@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS task_groups(
   stop_requested_at TEXT, stale INTEGER NOT NULL DEFAULT 0 CHECK(stale IN(0,1)),
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS tg_parent ON task_groups(parent_run_id) WHERE parent_run_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS tg_active ON task_groups(phase,updated_at);
 CREATE INDEX IF NOT EXISTS tg_origin ON task_groups(conversation_id,origin_bubble_id);
 CREATE TABLE IF NOT EXISTS group_steps(
@@ -30,6 +31,13 @@ CREATE TABLE IF NOT EXISTS group_attempts(
   PRIMARY KEY(group_id,step_key,attempt_no),
   FOREIGN KEY(group_id,step_key) REFERENCES group_steps(group_id,step_key)
 );
+-- Even an older dispatcher opening this database cannot claim an unapproved plan.
+CREATE TRIGGER IF NOT EXISTS group_require_approval BEFORE INSERT ON group_attempts
+WHEN EXISTS (SELECT 1 FROM task_groups WHERE id=NEW.group_id AND
+  (approved_at IS NULL OR phase IN ('awaiting_approval','stopping','stopped')))
+BEGIN
+  SELECT RAISE(ABORT,'task group not approved');
+END;
 CREATE TABLE IF NOT EXISTS group_results(
   task_id TEXT NOT NULL REFERENCES group_attempts(task_id),
   version INTEGER NOT NULL CHECK(version>0), run_id TEXT NOT NULL,
@@ -54,6 +62,7 @@ CREATE TABLE IF NOT EXISTS group_actions(
 
 export interface Group {
   id: string;
+  parent_run_id: string | null;
   origin_bubble_id: string;
   conversation_id: string;
   request_hash: string;

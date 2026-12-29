@@ -68,7 +68,7 @@ async function handle(
     }
     const group = url.pathname.match(/^\/api\/task-groups\/([a-f0-9-]+)\/actions$/);
     if (request.method === "POST" && group) {
-      agent.groupAction(group[1],body);
+      await agent.submitGroupAction(group[1], body);
       send(response,202,{accepted:true});
       return;
     }

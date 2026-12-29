@@ -138,6 +138,11 @@ ${AGENT_PAGE_CSS}
     #group-form [role=alert] {color:var(--warn)}
     #group-steps>div {border-top:1px solid var(--line);padding:6px 0}
     .group-card progress {display:block;width:100%;height:6px;accent-color:var(--live);margin:10px 0}
+    .group-card.plan {padding:18px;box-shadow:var(--shadow)}
+    .group-card.plan>div {border-top:1px solid var(--line);padding-top:8px}
+    .group-card.plan p {font-size:14px;margin:8px 0}
+    .group-card.plan button {padding:7px 10px;margin:8px 4px 0 0}
+    .group-card.plan [data-op="approve"] {background:var(--ink);color:var(--bg);border-radius:9px}
     .group-card summary {color:var(--live);cursor:pointer;font-size:13px}
     .group-card small {color:var(--muted)}
     #group-dialog::backdrop {background:#10182055}
@@ -975,6 +980,7 @@ ${AGENT_PAGE_CSS}
         const data = button.dataset;
         const group = lastState.task_groups.find(g => g.id === data.id);
         if (!group || group.version !== Number(data.version)) return update();
+        if (data.op === "edit") return openGroupForm(group);
         if (data.op === "stop" && !confirm("停止所有剩余步骤？已完成的材料将保留。")) return;
         const step = group.steps.find(s=>s.key === data.key);
         await submitAction(button,"/api/task-groups/"+data.id+"/actions",JSON.stringify({

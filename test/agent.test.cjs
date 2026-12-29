@@ -669,6 +669,148 @@ describe("personal agent", () => {
     }
   });
 
+  it("keeps a frozen auto plan dormant on replay and dispatches the approved edit once", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.postMessage("并行核对再汇总", "auto");
+    const first = kernel.starts[0];
+    const runId = first.returned.run_id;
+    assert.ok(first.clientTools.some((t) => t.name === "start_task_group"));
+    assert.match(first.task, /start_task_group/);
+    assert.match(first.task, /inst-b/);
+    const call = kernel.pending(runId, "start_task_group", {
+      goal: "版本进度",
+      steps: [{ instruction: "查提交" }, { instruction: "查发布", executor_id: "inst-b" }],
+    });
+    kernel.answerError = new Error("lost receipt");
+    await agent.poll();
+    const g = agent.snapshot().task_groups[0];
+    assert.equal(g.phase, "awaiting_approval");
+    assert.deepEqual(
+      g.steps.map((s) => s.executor_id),
+      ["inst-a", "inst-b", "inst-a"],
+    );
+    assert.equal(kernel.starts.length, 1);
+    agent.close();
+    const restarted = new PersonalAgent({ dataDir, kernel });
+    try {
+      await restarted.start();
+      kernel.runs.get(runId).pending_calls = [call];
+      kernel.statusMoves.add(runId);
+      await restarted.poll();
+      assert.equal(kernel.answers.at(-1).input.result.group_id, g.id);
+      assert.equal(restarted.snapshot().task_groups.length, 1);
+      assert.equal(kernel.starts.length, 1);
+      const approve = {
+        action: "approve",
+        client_request_id: "approve",
+        expected_version: g.version,
+        plan: {
+          goal: "新目标",
+          executor_id: "inst-b",
+          steps: [
+            { instruction: "改查提交", executor_id: "inst-a" },
+            { instruction: "改查发布", executor_id: "inst-b" },
+          ],
+        },
+      };
+      restarted.groupAction(g.id, approve);
+      restarted.groupAction(g.id, approve);
+      assert.throws(() => restarted.groupAction(g.id, { ...approve, client_request_id: "other" }), /变化/);
+      await restarted.poll();
+      assert.equal(kernel.starts.length, 3);
+      assert.match(kernel.starts[1].task, /改查提交/);
+      assert.match(kernel.starts[2].task, /改查发布/);
+      for (let i = 1; i <= 2; i++) {
+        assert.equal(kernel.starts[i].clientTools, undefined);
+        kernel.complete(kernel.starts[i].returned.run_id, "材料" + i);
+      }
+      await restarted.poll();
+      assert.equal(kernel.starts.length, 4);
+      assert.equal(kernel.starts[3].executorId, "inst-b");
+      assert.match(kernel.starts[3].task, /新目标/);
+      kernel.complete(kernel.starts[3].returned.run_id, "汇总结论");
+      await restarted.poll();
+      assert.equal(restarted.snapshot().task_groups[0].phase, "delivered");
+      assert.equal(restarted.snapshot().bubbles.filter((b) => b.body === "汇总结论").length, 1);
+    } finally {
+      restarted.close();
+    }
+  });
+
+  it("rejects model approvals, unknown executors and repeat plans; decline stays final", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("比较两个方案", "two");
+      const runId = kernel.starts[0].returned.run_id;
+      const plan = { goal: "对比", steps: [{ instruction: "甲" }, { instruction: "乙" }] };
+      for (const invalid of [
+        { ...plan, approved: true },
+        { ...plan, executor_id: "missing" },
+        { ...plan, steps: [plan.steps[0], plan.steps[0]] },
+      ]) {
+        kernel.pending(runId, "start_task_group", invalid);
+        await agent.poll();
+        assert.ok(kernel.answers.at(-1).input.error);
+        assert.equal(agent.snapshot().task_groups.length, 0);
+      }
+      kernel.pending(runId, "start_task", { title: "另开", instruction: "跳过确认" });
+      kernel.pending(runId, "start_task_group", plan);
+      await agent.poll();
+      const g = agent.snapshot().task_groups[0];
+      assert.equal(g.phase, "awaiting_approval");
+      agent.groupAction(g.id, { action: "decline", client_request_id: "decline", expected_version: g.version });
+      kernel.pending(runId, "start_task_group", plan);
+      await agent.poll();
+      assert.equal(agent.snapshot().task_groups.length, 1);
+      assert.equal(agent.snapshot().task_groups[0].phase, "stopped");
+      assert.equal(kernel.starts.length, 1);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("rechecks the executor catalog on approval and keeps an offline plan editable", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    try {
+      await agent.postMessage("请多人协作", "offline-draft");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.pending(runId, "start_task_group", {
+        goal: "核对进度",
+        steps: [{ instruction: "库存" }, { instruction: "合同" }],
+      });
+      await agent.poll();
+      const group = agent.snapshot().task_groups[0];
+      const db = new (require("node:sqlite").DatabaseSync)(join(dataDir, "agent.db"));
+      try {
+        assert.throws(
+          () =>
+            db
+              .prepare(
+                `INSERT INTO group_attempts
+          (group_id,step_key,attempt_no,task_id,executor_id,spec_snapshot_json,created_at)
+          VALUES (?,'step1',1,'unapproved','inst-a','{}','test')`,
+              )
+              .run(group.id),
+          /task group not approved/,
+        );
+      } finally {
+        db.close();
+      }
+      const choices = await kernel.listExecutors();
+      kernel.listExecutors = async () => [choices[0]];
+      const action = { action: "approve", expected_version: group.version, client_request_id: "offline" };
+      await assert.rejects(agent.submitGroupAction(group.id, action), /执行器不可用/);
+      assert.equal(agent.snapshot().task_groups[0].phase, "awaiting_approval");
+      assert.equal(kernel.starts.length, 1);
+      kernel.listExecutors = async () => choices;
+      await agent.submitGroupAction(group.id, action);
+      await agent.poll();
+      assert.equal(kernel.starts.length, 3);
+    } finally {
+      agent.close();
+    }
+  });
+
   it("starts one background task when a start_task result is replayed after restart", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     await agent.postMessage("帮我处理", "task-replay");
@@ -8212,7 +8354,10 @@ describe("personal agent", () => {
     }
   });
 
-  browserIt("creates a group from the composer and delivers only its synthesis", async () => {
+  browserIt("creates a group from the composer and delivers only its synthesis", () => exerciseGroup(false));
+  browserIt("reviews and edits a proposed group in chat before any workers start", () => exerciseGroup(true));
+
+  async function exerciseGroup(automatic) {
     const kernel = new FakeKernel();
     const agent = new PersonalAgent({ kernel, dataDir: await mkdtemp(join(tmpdir(), "group-ui-")) });
     await agent.start();
@@ -8238,19 +8383,44 @@ describe("personal agent", () => {
         assert.fail(await chrome.evaluate("document.body.innerText"));
       };
       await wait(() => chrome.evaluate("!!document.querySelector('#executor option')"));
-      await chrome.evaluate(`(() => {
-        document.querySelector('#group-open').click();
-        const fields = document.querySelectorAll('#group-form textarea');
-        fields[0].value='两步总结'; fields[1].value='第一步'; fields[2].value='第二步';
-        document.querySelector('#group-form').requestSubmit();
-      })()`);
-      await wait(() => kernel.starts.length === 2);
+      if (automatic) {
+        await chrome.evaluate(`(() => {
+          const draft = document.querySelector('#draft');
+          draft.value = '请并行核查版本和反馈';
+          draft.dispatchEvent(new Event('input', {bubbles:true}));
+          document.querySelector('#composer').requestSubmit();
+        })()`);
+        await wait(() => kernel.starts.length === 1);
+        kernel.pending(kernel.starts[0].returned.run_id, "start_task_group", {
+          goal:"复盘报告", steps:[{instruction:"核查版本"},{instruction:"核查反馈"}]
+        });
+        await agent.poll();
+        await wait(() => chrome.evaluate("!!document.querySelector('.plan [data-op=edit]')"));
+        assert.equal(kernel.starts.length,1);
+        await chrome.evaluate(`(() => {
+          document.querySelector('.plan [data-op=edit]').click();
+          const fields = document.querySelectorAll('#group-form textarea');
+          if(fields[0].value !== '复盘报告' || fields[1].value !== '核查版本') throw Error("plan missing");
+          fields[1].value = '核查正式版本';
+          document.querySelector('#group-form').requestSubmit();
+        })()`);
+      } else {
+        await chrome.evaluate(`(() => {
+          document.querySelector('#group-open').click();
+          const fields = document.querySelectorAll('#group-form textarea');
+          fields[0].value='两步总结'; fields[1].value='第一步'; fields[2].value='第二步';
+          document.querySelector('#group-form').requestSubmit();
+        })()`);
+      }
+      const base = automatic ? 1 : 0;
+      await wait(() => kernel.starts.length === base+2);
+      if (automatic) assert.match(kernel.starts[1].task,/核查正式版本/);
       await wait(() => chrome.evaluate("!!document.querySelector('.group-card')"));
-      kernel.complete(kernel.starts[0].returned.run_id, "worker-a");
-      kernel.complete(kernel.starts[1].returned.run_id, "worker-b");
+      kernel.complete(kernel.starts[base].returned.run_id, "worker-a");
+      kernel.complete(kernel.starts[base+1].returned.run_id, "worker-b");
       await agent.poll();
-      await wait(() => kernel.starts.length === 3);
-      kernel.complete(kernel.starts[2].returned.run_id, "一份完整报告");
+      await wait(() => kernel.starts.length === base+3);
+      kernel.complete(kernel.starts[base+2].returned.run_id, "一份完整报告");
       await agent.poll();
       await wait(() => chrome.evaluate("document.body.innerText.includes('一份完整报告')"));
       assert.equal(await chrome.evaluate("document.body.innerText.includes('worker-a')"), false);
@@ -8261,7 +8431,7 @@ describe("personal agent", () => {
       await server.close();
       agent.close();
     }
-  });
+  }
 
   browserIt("sends a starter suggestion through the same outgoing queue", async () => {
     const { createServer } = require("node:http");

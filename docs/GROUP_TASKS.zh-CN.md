@@ -1,6 +1,16 @@
-# 0.3 协作任务 · 手动编排预览
+# 0.3 协作任务 · 自动规划与手动编排预览
 
-## 使用
+## 在对话中自动规划
+
+例如向主助手发送“请分两路并行核查本周反馈和发布记录，最后汇总成三条建议”。当主助手调用 start_task_group 时，原消息下会出现协作计划。确认前不会创建任何子任务或启动综合。用户可以选择以下操作。
+
+- **确认并开始**。助手重新核对执行器是否可用，然后派发步骤。重启和重复点击都沿用原计划。
+- **调整计划**。修改总目标、各步指令、执行器或汇总人，在表单里确认最后一版。
+- **放弃**。保留已放弃记录，不再调度这份计划。
+
+需要 Core 的 client_tools_v1 和支持客户端工具的前台执行器。自动拆解由当前模型按请求判断，是否触发取决于模型的工具调用。前台每轮获得最多 16 个可交互执行器的 ID、名称和所声明的能力。模型指定的执行器必须在该轮清单中，未指定的步骤按计划内已分配的数量均衡分配，默认由主执行器综合。后台任务和定时任务不声明规划工具。模型无法通过该工具自行授权。执行器原生工具仍受各自环境管理。
+
+## 手动创建
 
 在助手输入框选择「协作」，填写交付目标，分配 2–4 个独立步骤，检查汇总执行器后确认。示例：把一份已经获准使用的反馈摘要拆成“找出重复问题”和“核对缺失证据”，由指定执行器输出建议。在步骤中写清所需资料，助手不会自动附加整段对话或个人记忆。
 
@@ -11,7 +21,7 @@
 - 启动状态不明时显示「核对启动」，使用相同请求重试，最长退避一分钟。未知受理状态不可直接重做。运行结束却无正文时继续同步，90 秒后可以选择重试或部分交付。重做后的旧结果不再参与综合。
 - 全部成功自动汇总。部分失败后可以只重试失败项，也可以主动选择「用已有结果汇总」。后者会明确列出缺失步骤。汇总失败可单独重试。来源变更后原汇总失效，确认重新汇总后覆盖同一个答案。
 - 停止后不再派发排队任务。已发出的任务需要 Core 核实停止结果，远端失联时可能停留在停止中。关闭页面不影响服务进程。服务退出期间不新增调度，重启后恢复。
-- 本次范围为手动建组。自然语言自动拆分、改投、定向追加和跨会话待办入口尚未开放。
+- 运行后的改投、定向追加和跨会话待办入口尚未开放。
 
 ## 模块与恢复
 
@@ -26,7 +36,7 @@
 | 最终交付 | 稳定的 group-answer-组编号和原会话，发布与组状态在同一事务 |
 | 用户操作 | group_actions 记录请求键和参数指纹，版本冲突返回 409 |
 
-本地 API 使用与其他页面相同的 page secret。POST /api/task-groups 接收 client_request_id、conversation_id、goal、executor_id 和 steps。每步有 instruction 与 executor_id。GET /api/state 返回 task_groups。POST /api/task-groups/:id/actions 使用 action、client_request_id、expected_version，单步重试还要传 step_key、expected_task_id。动作有 retry、partial、retry_summary、stop。
+本地 API 使用与其他页面相同的 page secret。POST /api/task-groups 接收 client_request_id、conversation_id、goal、executor_id 和 steps。每步有 instruction 与 executor_id。GET /api/state 返回 task_groups。POST /api/task-groups/:id/actions 使用 action、client_request_id、expected_version，单步重试还要传 step_key、expected_task_id。动作包括 approve、decline、retry、partial、retry_summary、stop。approve 可选 plan 对象，内含最终的 goal、executor_id 和 steps。计划和工具回执在同一事务写入，待确认组不会进入编排循环。数据库触发器禁止未确认组写入派发队列。
 
 ## 验证
 
@@ -35,7 +45,7 @@
 ~~~sh
 npm run build
 node --experimental-sqlite --test test/group*.test.cjs
-REGENIC_REPO="$(cd ../regenic && pwd)" node --experimental-sqlite --test test/group-http.integration.cjs
+REGENIC_REPO="$(cd ../regenic && pwd)" node --experimental-sqlite --test test/group*.integration.cjs
 ~~~
 
-回滚前先排空或确认停止活动组，备份 agent.db。旧版助手无法识别组任务归属。此预览的版本号为 0.3.0-alpha.1，尚未对外发布。
+回滚前先放弃所有待确认计划，再排空或确认停止活动组，备份 agent.db。旧版助手无法识别组任务归属。此预览的版本号为 0.3.0-alpha.2，尚未对外发布。

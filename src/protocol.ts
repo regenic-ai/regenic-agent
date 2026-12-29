@@ -6,7 +6,7 @@ import type { MemoryProfile } from "./memory";
 
 const TOOL_GUIDE = [
   "# 工具",
-  "向用户提问用 ask_user。当前对话直接输出回答，不用 send_message。仅用户明确要求对外发送时才用 send_message，用户确认后才会发出。耗时的事用 start_task。",
+  "向用户提问用 ask_user。当前对话直接输出回答，不用 send_message。仅用户明确要求对外发送时才用 send_message，用户确认后才会发出。单项耗时工作用 start_task。",
   "这一轮没有需要告诉用户的内容时用 stay_quiet。",
   "汇报发送、记住、开始任务这类结果时，以工具返回的结果为准。stay_quiet 的结果是 noted，到了就结束，不要再写给用户。",
 ].join("\n");
@@ -22,6 +22,7 @@ export interface InstructionInput {
   envelope: string;
   /** A new session. It gets the tool guide once. */
   intro: boolean;
+  planning?: string;
   tools: boolean;
   memoryMode?: MemoryMode;
   /** The user's sections. Absent on a resumed session that already has the current version. */
@@ -61,6 +62,7 @@ export function promptSections(input: InstructionInput): PromptSection[] {
     input.context?.conversation ? "conversation 是这一轮之前的对话。" : "",
   ].filter(Boolean);
   if (parts.length > 0) sections.push({ source: "system", text: `# CONTEXT\n消息后面的 CONTEXT 是 JSON。${parts.join("")}` });
+  if (input.planning) sections.push({source:"system",text:input.planning});
   if (input.envelope) sections.push({ source: "turn", text: `# 本轮\n${input.envelope}` });
   return sections;
 }

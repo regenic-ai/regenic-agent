@@ -20,7 +20,7 @@ export const groupScript = `
     const workers = document.querySelector("#group-steps");
     const addWorker = document.querySelector("#add-worker");
     const removeWorker = document.querySelector("#remove-worker");
-    let groupRequest, groupConversation, groupChoices;
+    let groupRequest, groupConversation, groupChoices, editingPlan;
     removeWorker.onclick = () => {
       if (workers.children.length > 2) workers.lastElementChild.remove();
       addWorker.disabled = false;
@@ -36,17 +36,33 @@ export const groupScript = `
     }
     addWorker.onclick = workerRow;
     document.querySelector("#group-close").onclick = () => dialog.close();
-    document.querySelector("#group-open").onclick = () => {
+    document.querySelector("#group-open").onclick = () => openGroupForm(null);
+    function openGroupForm(plan) {
+      editingPlan = plan;
+      groupForm.querySelector("h3").textContent = plan ? "调整协作计划" : "协作任务";
       if (!lastState || !executor.options.length || !view.id) return report("请先选择可用执行器");
       groupConversation = view.id;
-      groupChoices = executor.innerHTML;
+      groupChoices = lastState.executors.filter(e=>e.interactive).map(e=>{
+        const same = lastState.executors.filter(item=>item.label===e.label).length>1;
+        return '<option value="'+escapeAttr(e.id)+'">'+escapeText(same?e.label+" ("+e.id+")":e.label)+'</option>';
+      }).join("");
       groupRequest = crypto.randomUUID();
-      groupForm.elements.goal.value = draft.value;
+      groupForm.elements.goal.value = plan ? plan.goal : draft.value;
       groupForm.elements.summary.innerHTML = groupChoices;
       groupForm.elements.summary.value = executor.value;
       groupForm.querySelector("[role=alert]").textContent = "";
       workers.replaceChildren();
-      workerRow(); workerRow();
+      if (plan) {
+        for (const step of plan.steps) {
+          if (step.key === "__summary") {
+            groupForm.elements.summary.value = step.executor_id;
+          } else {
+            workerRow();
+            workers.lastElementChild.querySelector("textarea").value = step.instruction;
+            workers.lastElementChild.querySelector("select").value = step.executor_id;
+          }
+        }
+      } else { workerRow(); workerRow(); }
       dialog.showModal();
     };
     groupForm.onsubmit = async event => {
@@ -60,11 +76,16 @@ export const groupScript = `
           instruction:row.querySelector("textarea").value, executor_id:row.querySelector("select").value
         }))};
       try {
-        await post("/api/task-groups", JSON.stringify(body));
+        if (editingPlan) {
+          await post("/api/task-groups/"+editingPlan.id+"/actions", JSON.stringify({
+            action:"approve", expected_version:editingPlan.version, client_request_id:groupRequest,
+            plan:{goal,executor_id:body.executor_id,steps:body.steps}
+          }));
+        } else await post("/api/task-groups", JSON.stringify(body));
         dialog.close();
         if (view.id === groupConversation) {
           view.fresh = false;
-          if (draft.value === goal) { draft.value = ""; fitDraft(); }
+          if (!editingPlan && draft.value === goal) { draft.value = ""; fitDraft(); }
         }
         await update();
       } catch (error) { groupForm.querySelector("[role=alert]").textContent = error.message; }
@@ -73,10 +94,24 @@ export const groupScript = `
     function groupCard(g) {
       const phases = {running:"执行中",needs_decision:"需要处理",synthesizing:"正在汇总",delivered:"已交付",partial:"部分交付",stopped:"已停止",stopping:"停止中"};
       const states = {running:"执行中",checking:"核对启动",queued:"排队中",waiting:"等你回答",ready:"结果可用",syncing:"正在同步",failed:"未完成",stopped:"已停止"};
-      const label = id => escapeText(lastState.executors.find(e => e.id === id)?.label || id);
+      const label = id => {
+        const name = lastState.executors.find(e => e.id === id)?.label || id;
+        return escapeText(lastState.executors.filter(e=>e.label===name).length>1 ? name+" ("+id+")" : name);
+      };
       const work = g.steps.filter(s => s.key !== "__summary");
       const action = (name,text,key) => '<button type="button" class="quiet" data-act="group" data-id="'+g.id+'" data-version="'+g.version+'" data-op="'+name+'" data-key="'+(key||"")+'">'+text+'</button>';
       const summary = g.steps.find(s=>s.key==="__summary");
+      if (g.phase === "awaiting_approval") {
+        const available = g.steps.every(s=>lastState.executors.some(e=>e.id===s.executor_id && e.interactive));
+        const count = new Set(work.map(s=>s.executor_id)).size;
+        return '<section class="group-card plan"><b>协作计划 · 等你确认</b><p>'+escapeText(g.goal)+'</p>'+
+          work.map((s,i)=>'<div><b>'+(i+1)+'. '+label(s.executor_id)+'</b><br>'+escapeText(s.instruction)+'</div>').join("")+
+          '<div>汇总交付 · '+label(summary.executor_id)+'</div>'+
+          '<p>各执行器接收目标和各自的步骤，汇总执行器接收各步结果。原生工具沿用各自权限。</p>'+
+          '<small>'+(available ? (count>1 ? '最多同时执行两步' : '同一执行器将按顺序执行') : '有执行器不可用，请调整分工')+'</small><br>'+
+          (available ? action("approve","确认并开始") : "")+action("edit","调整计划")+action("decline","放弃")+'</section>';
+      }
+      if (g.automatic && g.phase==="stopped" && !work.some(s=>s.task_id)) return '<section class="group-card">已放弃协作计划 · 未执行</section>';
       const busy = summary.task_id && ["running","checking","waiting"].includes(summary.state);
       return '<section class="group-card"><b>协作任务 · '+phases[g.phase]+' · '+work.filter(s=>s.state==="ready").length+'/'+work.length+'</b>'+
         '<progress aria-label="可用结果" value="'+work.filter(s=>s.state==="ready").length+'" max="'+work.length+'"></progress>' +
