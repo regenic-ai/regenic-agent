@@ -1,0 +1,88 @@
+import type { DatabaseSync } from "node:sqlite";
+
+const schema = `
+CREATE TABLE IF NOT EXISTS task_groups(
+  id TEXT PRIMARY KEY NOT NULL, request_key TEXT NOT NULL UNIQUE,
+  request_hash TEXT NOT NULL, receipt_json TEXT NOT NULL,
+  origin_bubble_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
+  parent_run_id TEXT, parent_command_id TEXT, title TEXT NOT NULL,
+  plan_json TEXT NOT NULL, scope_json TEXT NOT NULL, budget_json TEXT NOT NULL,
+  executor_id TEXT NOT NULL, approved_at TEXT, partial_approval_hash TEXT,
+  phase TEXT NOT NULL CHECK(phase IN ('awaiting_approval','running','needs_decision','synthesizing','delivered','partial','stopping','stopped')),
+  version INTEGER NOT NULL DEFAULT 1 CHECK(version>0),
+  generation INTEGER NOT NULL DEFAULT 0 CHECK(generation>=0),
+  stop_requested_at TEXT, stale INTEGER NOT NULL DEFAULT 0 CHECK(stale IN(0,1)),
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tg_active ON task_groups(phase,updated_at);
+CREATE INDEX IF NOT EXISTS tg_origin ON task_groups(conversation_id,origin_bubble_id);
+CREATE TABLE IF NOT EXISTS group_steps(
+  group_id TEXT NOT NULL REFERENCES task_groups(id), step_key TEXT NOT NULL,
+  position INTEGER NOT NULL, spec_json TEXT NOT NULL, executor_id TEXT NOT NULL,
+  current_no INTEGER NOT NULL DEFAULT 0 CHECK(current_no>=0),
+  excluded_reason TEXT, stop_requested_at TEXT,
+  PRIMARY KEY(group_id,step_key), UNIQUE(group_id,position)
+);
+CREATE TABLE IF NOT EXISTS group_attempts(
+  group_id TEXT NOT NULL, step_key TEXT NOT NULL, attempt_no INTEGER NOT NULL CHECK(attempt_no>0),
+  task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id), executor_id TEXT NOT NULL,
+  spec_snapshot_json TEXT NOT NULL, dispatch TEXT NOT NULL DEFAULT 'queued', retry_at INTEGER DEFAULT 0, checks INTEGER DEFAULT 0, created_at TEXT NOT NULL,
+  PRIMARY KEY(group_id,step_key,attempt_no),
+  FOREIGN KEY(group_id,step_key) REFERENCES group_steps(group_id,step_key)
+);
+CREATE TABLE IF NOT EXISTS group_results(
+  task_id TEXT NOT NULL REFERENCES group_attempts(task_id),
+  version INTEGER NOT NULL CHECK(version>0), run_id TEXT NOT NULL,
+  face TEXT NOT NULL CHECK(face IN ('visible','silent','missing','withdrawn')),
+  excerpt TEXT, evidence_json TEXT NOT NULL, fingerprint TEXT NOT NULL, created_at TEXT NOT NULL,
+  PRIMARY KEY(task_id,version)
+);
+-- Compare the previous fingerprint before inserting. A -> B -> A is legitimate.
+CREATE TABLE IF NOT EXISTS group_summaries(
+  group_id TEXT NOT NULL REFERENCES task_groups(id), generation INTEGER NOT NULL CHECK(generation>0),
+  manifest_json TEXT NOT NULL, manifest_hash TEXT NOT NULL,
+  task_id TEXT NOT NULL UNIQUE REFERENCES group_attempts(task_id), answer_bubble_id TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('queued','running','invalidated','failed','published','stopped')),
+  created_at TEXT NOT NULL, published_at TEXT, PRIMARY KEY(group_id,generation)
+);
+CREATE TABLE IF NOT EXISTS group_actions(
+  group_id TEXT NOT NULL REFERENCES task_groups(id), client_request_id TEXT NOT NULL,
+  operation_id TEXT NOT NULL UNIQUE, actor TEXT NOT NULL, action TEXT NOT NULL, payload_hash TEXT NOT NULL,
+  receipt_json TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(group_id,client_request_id)
+);
+`;
+
+export interface Group {
+  id: string; origin_bubble_id: string; conversation_id: string; request_hash: string;
+  title: string; executor_id: string; plan_json: string; phase: string; version: number;
+  generation: number; stop_requested_at: string | null; partial_approval_hash: string | null;
+}
+export interface Step {
+  step_key: string; current_no: number; executor_id: string; spec_json: string;
+  task_id: string | null; dispatch: string | null; retry_at: number; checks: number;
+}
+export class GroupStore {
+  constructor(private readonly db: DatabaseSync) { db.exec(schema); }
+
+  write(sql: string, ...params: (string | number | null)[]): void {
+    this.db.prepare(sql).run(...params);
+  }
+
+  all<T>(sql: string, ...params: (string | number)[]): T[] {
+    return this.db.prepare(sql).all(...params) as unknown as T[];
+  }
+
+  groups(): Group[] {
+    return this.all<Group>("SELECT * FROM task_groups ORDER BY updated_at,id");
+  }
+
+  owns(taskId?: string | null): boolean {
+    return !!taskId && !!this.db.prepare("SELECT 1 FROM group_attempts WHERE task_id=?").get(taskId);
+  }
+
+  steps(id: string): Step[] {
+    return this.all<Step>(`SELECT s.*,a.task_id,a.dispatch,a.retry_at,a.checks FROM group_steps s
+      LEFT JOIN group_attempts a ON a.group_id=s.group_id AND a.step_key=s.step_key
+      AND a.attempt_no=s.current_no WHERE s.group_id=? ORDER BY s.position`, id);
+  }
+}

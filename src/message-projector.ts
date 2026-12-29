@@ -38,7 +38,7 @@ function validReplies(value: unknown): value is Reply[] {
   );
 }
 
-function readPlan(raw: string | null): ResultPlan {
+export function readPlan(raw: string | null): ResultPlan {
   if (raw) {
     try {
       const saved = JSON.parse(raw);
