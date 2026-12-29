@@ -406,3 +406,50 @@ it("discards an in-flight reroute when the group is stopped", async (t) => {
   assert.equal(f.starts.length, 2);
   assert.equal(f.group().phase, "stopped");
 });
+it("persists a DSH revision and excludes the earlier answer from synthesis", async (t) => {
+  const f = await fixture(t);
+  f.kernel.listExecutors = async () => [
+    { id: "a", label: "DSH", interactive: true, steer: true },
+    { id: "b", label: "B", interactive: true },
+  ];
+  await f.poll();
+  const id = f.agent.createGroup(plan);
+  await flush();
+  const req = control(f, 0, "steer", { text: "输出 VERIFY-A6" });
+  await f.agent.submitGroupAction(id, req);
+  await f.restart();
+  await f.agent.submitGroupAction(id, req);
+  assert.equal(f.starts.length, 2);
+  f.finish(1, "other");
+  f.finish(0, "obsolete");
+  await f.poll();
+  await f.poll();
+  assert.equal(f.starts.length, 3);
+  assert.match(f.starts[2].task, /VERIFY-A6/);
+  assert.match(f.starts[2].task, /obsolete/);
+  assert.equal(f.starts[2].executorId, "a");
+  f.finish(2, "revised VERIFY-A6");
+  await f.poll();
+  assert.equal(f.starts.length, 4);
+  assert.match(f.starts[3].task, /revised VERIFY-A6/);
+  assert.doesNotMatch(f.starts[3].task, /obsolete/);
+});
+it("does not strand a DSH revision when the draft has no visible body", async (t) => {
+  const f = await fixture(t);
+  f.kernel.listExecutors = async () => [
+    { id: "a", label: "DSH", interactive: true, steer: true },
+    { id: "b", label: "B", interactive: true },
+  ];
+  await f.poll();
+  const id = f.agent.createGroup(plan);
+  await flush();
+  await f.agent.submitGroupAction(id, control(f, 0, "steer", { text: "补全结论" }));
+  f.finish(0, "");
+  await f.poll();
+  assert.equal(f.starts.length, 2);
+  f.advance();
+  await f.restart();
+  await f.poll();
+  assert.equal(f.starts.length, 3);
+  assert.match(f.starts[2].task, /补全结论/);
+});

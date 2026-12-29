@@ -11,12 +11,15 @@ async function main() {
   const { REGENIC_API_ORIGIN: origin, REGENIC_PERSONAL_API_KEY: personalKey } = process.env;
   assert(origin && personalKey, "需要 Core API 地址和个人访问凭据");
   const [dsh = "dsh", codex = "codex", claude = "claude"] = process.argv.slice(2);
-  assert.equal(new Set([dsh, codex, claude]).size, 3);
+  const dual = process.env.REGENIC_DUAL === "1";
+  const ids = dual ? [dsh, codex] : [dsh, codex, claude];
+  const target = dual ? codex : claude;
+  assert.equal(new Set(ids).size, ids.length);
   const kernel = createHttpKernel({ origin, personalKey });
   let agent;
   try {
     const catalog = await kernel.listExecutors();
-    const missing = [dsh, codex, claude].filter((id) => !catalog.some((e) => e.interactive && e.id === id));
+    const missing = ids.filter((id) => !catalog.some((e) => e.interactive && e.id === id));
     assert(!missing.length, "未注册可交互执行器 " + missing.join(", "));
     assert(catalog.find((e) => e.id === dsh).steer, "DSH 未声明 steer");
     if (process.env.REGENIC_LIVE !== "1") return console.log("执行器预检通过，未创建任务");
@@ -48,7 +51,7 @@ async function main() {
       });
     let g = group();
     assert.equal(g.steps[2].state, "queued");
-    await act(g, g.steps[2], "reroute", { executor_id: claude });
+    await act(g, g.steps[2], "reroute", { executor_id: target });
     let sent = false,
       concurrent = false,
       previous = "";
@@ -61,13 +64,15 @@ async function main() {
       const [a, b, c, report] = g.steps;
       concurrent ||= a.state === "running" && b.state === "running";
       if (!sent && a.state === "running" && a.run_id) {
-        await act(g, a, "steer", { text: "请在结果里保留批次甲标记。" });
+        await act(g, a, "steer", { text: "在答案最后另起一行写入唯一标记 VERIFY-A6。" });
         sent = true;
       }
       if (g.phase === "delivered") {
-        assert.equal(c.executor_id, claude);
+        assert.equal(c.executor_id, target);
         assert.equal(report.executor_id, codex);
-        assert.equal(a.control?.state, "delivered");
+        assert.ok(["revised", "delivered"].includes(a.control?.state));
+        assert.match(a.text, /VERIFY-A6/);
+        assert.match(report.text, /VERIFY-A6/);
         assert(concurrent, "未观察到并发运行");
         for (const [step, value] of [
           [a, "85%"],
@@ -80,7 +85,7 @@ async function main() {
         const answers = agent.snapshot().bubbles.filter((b) => b.id === "group-answer-" + id);
         assert.equal(answers.length, 1);
         assert.equal(answers[0].conversation_id, "c-live");
-        return console.log("三个执行器均已返回，已核对回执和原会话交付");
+        return console.log(ids.join(" + "), "均已返回，已核对修订标记和原会话交付");
       }
       if (["needs_decision", "stopped", "partial"].includes(g.phase)) throw Error("未完整交付");
       await delay(1000);

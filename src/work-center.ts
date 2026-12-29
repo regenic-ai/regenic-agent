@@ -121,7 +121,7 @@ export const centerScript = `
     controlForm.elements.instruction.disabled=summary;
     document.querySelector("#control-label").textContent=steer?"补充内容":"新尝试的完整指令";
     controlForm.elements.instruction.value=summary||steer?"":s.instruction;
-    document.querySelector("#control-help").textContent=summary?"确认后会将目标、各步说明和可用结果发给新的汇总执行器。请核实它有权查看这些资料。":steer?"只发送给正在执行这一步的会话。":
+    document.querySelector("#control-help").textContent=summary?"确认后会将目标、各步说明和可用结果发给新的汇总执行器。请核实它有权查看这些资料。":steer?(s.executor_id==="dsh"||lastState.executors.find(e=>e.id===s.executor_id)?.label==="DSH"?"DSH 会在本轮结束后用初稿和追加要求执行一次修订，消耗一次尝试。汇总只使用修订版。":"只发送给正在执行这一步的会话。"):
       "新执行器将收到总目标和上面的完整指令，不会继承历史对话。运行中的步骤会先请求停止；不支持取消时等待结束。旧结果将不再用于汇总。";
     controlForm.querySelector("[role=alert]").textContent="";
     controlForm.querySelector("[type=submit]").textContent=summary?"确认改投汇总":steer?"发送追加":"确认改投或返工";
@@ -142,7 +142,7 @@ export const centerScript = `
     if(s.key==="__summary")return g.phase==="needs_decision" && s.state==="failed" &&
       lastState.executors.some(e=>e.interactive && e.id!==s.executor_id)?action("reroute","改投汇总",s.key):"";
     const c=s.control;
-    const note=c?'<small class="control-note">'+(c.kind==="steer"?"追加要求":"改投至 "+label(c.executor_id))+" · "+({pending:"等待提交",checking:"核对中",draining:"等待旧任务结束",delivered:"已受理",rejected:"未受理",discarded:"已取消"})[c.state]+'</small>':"";
+    const note=c?'<small class="control-note">'+(c.kind==="revision"?"追加修订":c.kind==="steer"?"追加要求":"改投至 "+label(c.executor_id))+" · "+({pending:"等待提交",checking:"核对中",draining:"等待旧任务结束",delivered:"已受理",revised:"已安排修订",rejected:"未受理",discarded:"已取消"})[c.state]+'</small>':"";
     if(s.pending || g.generation || !["running","needs_decision"].includes(g.phase) || !s.task_id)return note;
     const executor=lastState.executors.find(e=>e.id===s.executor_id);
     const steer=s.state==="running" && executor?.steer && s.run_id ? action("steer","追加要求",s.key):"";

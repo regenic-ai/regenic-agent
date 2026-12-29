@@ -18,7 +18,7 @@ type Control = {
   step_key: string;
   task_id: string;
   run_id: string | null;
-  kind: "steer" | "reroute";
+  kind: "steer" | "reroute" | "revision";
   state: string;
   instruction: string;
   executor_id: string;
@@ -62,6 +62,9 @@ export class GroupControls {
     const state = this.service.result(s).state;
     const current = catalog.find((e) => e.id === s.executor_id);
     const steer = body.action === "steer";
+    // DSH can accept a new prompt after the first turn has already closed.
+    // Never use the earlier answer as proof that this extra instruction ran.
+    const revision = steer && (s.executor_id === "dsh" || current?.label === "DSH");
     const target = steer ? s.executor_id : body.executor_id;
     const text = typeof body.text === "string" ? body.text.trim() : "";
     if (text.length > 2000 || (steer && !text)) throw new GroupError("请输入 1–2000 字的要求");
@@ -72,10 +75,12 @@ export class GroupControls {
     } else {
       if (!["queued", "failed", "running", "ready", "syncing"].includes(state) || (target === s.executor_id && !text))
         throw new GroupError("请选择新的执行器或填写返工要求", 409);
+    }
+    if (!steer || revision) {
       if (
         steps.reduce((n, t) => n + t.current_no, 0) +
           this.db.all(
-            "SELECT id FROM group_controls WHERE group_id=? AND kind='reroute' AND state IN ('pending','checking','draining')",
+            "SELECT id FROM group_controls WHERE group_id=? AND kind IN ('reroute','revision') AND state IN ('pending','checking','draining')",
             g.id,
           ).length >=
         7
@@ -84,7 +89,15 @@ export class GroupControls {
     }
     const id = "gc-" + randomUUID();
     const running = state === "running" && !!task.run_id;
-    const stage = steer ? "pending" : running ? (current?.cancel ? "pending" : "draining") : "ready";
+    const stage = revision
+      ? "draining"
+      : steer
+        ? "pending"
+        : running
+          ? current?.cancel
+            ? "pending"
+            : "draining"
+          : "ready";
     const at = this.service.stamp();
     this.db.write(
       `INSERT INTO group_controls(id,group_id,step_key,task_id,run_id,kind,state,instruction,executor_id,created_at)
@@ -94,7 +107,7 @@ export class GroupControls {
       s.step_key,
       s.task_id,
       task.run_id,
-      steer ? "steer" : "reroute",
+      revision ? "revision" : steer ? "steer" : "reroute",
       stage,
       text,
       target as string,
@@ -117,12 +130,22 @@ export class GroupControls {
   private replace(g: Group, s: Step, c: Control) {
     const spec = JSON.parse(s.spec_json);
     spec.executor_id = c.executor_id;
-    if (c.instruction) spec.instruction = c.instruction;
+    if (c.kind === "revision") {
+      spec.instruction += "\n用户追加要求（以此为准）：" + c.instruction;
+      const draft = this.service.result(s).text;
+      spec.draft = draft?.slice(0, 5000);
+    } else {
+      delete spec.draft;
+      if (c.instruction) spec.instruction = c.instruction;
+    }
     const json = JSON.stringify(spec);
     if (s.dispatch === "queued") {
       this.db.write("UPDATE group_attempts SET dispatch='cancelled' WHERE task_id=?", c.task_id);
     }
-    this.store.updateTask(c.task_id, { status: "stopped", status_line: "已改投" });
+    this.store.updateTask(c.task_id, {
+      status: "stopped",
+      status_line: c.kind === "revision" ? "已转入修订" : "已改投",
+    });
     this.db.write(
       "UPDATE group_steps SET executor_id=?,spec_json=? WHERE group_id=? AND step_key=?",
       c.executor_id,
@@ -134,7 +157,7 @@ export class GroupControls {
     plan.steps = plan.steps.map((p: { key: string }) => (p.key === s.step_key ? spec : p));
     this.db.write("UPDATE task_groups SET plan_json=? WHERE id=?", JSON.stringify(plan), g.id);
     this.prepare(g, { ...s, executor_id: c.executor_id, spec_json: json });
-    this.settle(c, "delivered");
+    this.settle(c, c.kind === "revision" ? "revised" : "delivered");
   }
 
   tick() {
@@ -151,6 +174,10 @@ export class GroupControls {
       if (this.busy.has(c.id)) continue;
       const run = this.store.run(c.run_id);
       const ended = run && ["completed", "failed", "cancelled"].includes(run.status);
+      if (c.kind === "revision" && ended && ["ready", "failed"].includes(this.service.result(s).state)) {
+        this.store.transaction(() => this.replace(g, s, c));
+        continue;
+      }
       if (c.kind === "reroute" && ended) {
         this.store.transaction(() => this.replace(g, s, c));
         continue;
