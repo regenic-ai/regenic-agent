@@ -1,3 +1,4 @@
+import { groupRelease } from "./group-release";
 import { createHash, randomUUID } from "node:crypto";
 import type { AgentStore, BubbleRecord } from "./store";
 import type { ExecutorChoice } from "./capabilities";
@@ -51,6 +52,8 @@ export class GroupService {
   }
 
   approve(group: Group, edits: unknown, catalog: ExecutorChoice[]) {
+    const policy = groupRelease(catalog);
+    catalog = catalog.filter(e => policy.allowed.includes(e.id));
     const origin = this.store.bubble(group.origin_bubble_id);
     if (
       !group.parent_run_id ||
@@ -83,6 +86,10 @@ export class GroupService {
       if (existing.request_hash !== hash) throw new GroupError("提交编号已使用", 409);
       return existing.id;
     }
+    const policy = groupRelease(catalog);
+    if (policy.mode === "off" || (parentRun && policy.mode !== "auto"))
+      throw new GroupError("当前不允许新建此类协作任务", 403);
+    if (parentRun) catalog = catalog.filter(e => policy.allowed.includes(e.id));
     const conversation = field(body.conversation_id, 160);
     if (!/^c-[\w-]{1,80}$/.test(conversation)) throw new GroupError("会话编号无效");
     if (this.store.conversation(conversation)?.archived) throw new GroupError("会话已归档");
@@ -185,6 +192,10 @@ export class GroupService {
         instruction: JSON.parse(s.spec_json).instruction as string,
         executor_id: s.executor_id,
         attempt: s.current_no,
+        history: this.db.all<{attempt_no:number;executor_id:string;run_id:string|null;status:string;created_at:string}>(
+          `SELECT a.attempt_no,a.executor_id,a.created_at,t.run_id,t.status
+           FROM group_attempts a JOIN tasks t ON t.id=a.task_id
+           WHERE a.group_id=? AND a.step_key=? ORDER BY a.attempt_no`, g.id,s.step_key),
         control: this.db.all<{ state: string; kind: string; executor_id: string; instruction: string }>(
           "SELECT state,kind,executor_id,instruction FROM group_controls WHERE group_id=? AND step_key=? ORDER BY rowid DESC LIMIT 1",
           g.id,

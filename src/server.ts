@@ -61,6 +61,10 @@ async function handle(
       send(response, 200, agent.snapshot());
       return;
     }
+    if (request.method === "GET" && url.pathname === "/api/task-groups/diagnostics") {
+      send(response, 200, agent.diagnostics());
+      return;
+    }
     const body = request.method === "POST" ? await readJson(request) : {};
     if (request.method === "POST" && url.pathname === "/api/task-groups") {
       send(response, 201, {group_id:agent.createGroup(body)});

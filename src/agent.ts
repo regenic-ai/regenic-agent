@@ -1,4 +1,5 @@
 import { GroupLoop } from "./group-loop";
+import { groupDiagnostics, groupRelease } from "./group-release";
 import { PLAN_TOOL, plannerCatalog, plannerGuide, routePlan } from "./group-planner";
 import { GroupService, GroupError, fingerprint } from "./group-service";
 import { memoryLabel, memoryResult, recordMemoryResult } from "./memory-feedback";
@@ -99,6 +100,7 @@ export interface AgentSnapshot {
   }>;
   /** Source session the kernel attached to a front message. Not inferred from time. */
   sessions: Array<{ bubble_id: string; thread_id: string; status?: string; executor_id?: string; run_id?: string; dispatched_at?: string }>;
+  group_policy: ReturnType<typeof groupRelease> & { planners: string[] };
   task_groups: ReturnType<GroupService["views"]>;
   tasks: TaskRecord[];
   /** Saved schedule triggers. A row can exist without a visible reminder. */
@@ -837,6 +839,14 @@ export class PersonalAgent {
       : !!run.bubble_id && recent(this.store.bubble(run.bubble_id)?.created_at);
   }
 
+  diagnostics() { return groupDiagnostics(this.store.groups); }
+
+  private planners(primary: string) {
+    const policy = groupRelease(this.executors);
+    return policy.mode === "auto" && policy.allowed.includes(primary)
+      ? plannerCatalog(this.executors.filter(e => policy.allowed.includes(e.id)), primary) : [];
+  }
+
   createGroup(body: Record<string, unknown>): string {
     const id = this.groups.create(body, this.executors, this.userBubble("", "", null));
     this.groupLoop.tick();
@@ -925,6 +935,8 @@ export class PersonalAgent {
       }),
       activities,
       sessions,
+      group_policy: { ...groupRelease(this.executors),
+        planners: this.executors.filter(e => this.toolsReady(e) && this.planners(e.id).length).map(e => e.id) },
       task_groups: this.groups.views(),
       tasks: this.store.tasks().filter(t => !this.store.groups.owns(t.id)),
       deliveries: this.store.deliveries(),
@@ -973,7 +985,7 @@ export class PersonalAgent {
     const sections = promptSections({
       envelope: chatEnvelope(this.now(), "（你的消息）", this.timeZone),
       intro: true,
-      planning: executor && this.toolsReady(executor) ? plannerGuide(plannerCatalog(this.executors, executor.id)) : undefined,
+      planning: executor && this.toolsReady(executor) && this.planners(executor.id).length ? plannerGuide(this.planners(executor.id)) : undefined,
       tools: this.toolsReady(executor),
       memoryMode: memory.memoryMode,
       profile: memory.profile,
@@ -1313,7 +1325,10 @@ export class PersonalAgent {
       return null;
     }
     const envelope = chatEnvelope(this.now(), bubble.body, this.timeZone);
-    const choices = this.toolsReady(executor) && !bubble.schedule_ref ? plannerCatalog(this.executors, executor.id) : [];
+    // The host journal preserves client_id but drops unknown fields. Keep
+    // the per-message opt-out across restart even on older desktop hosts.
+    const single = bubble.client_id?.startsWith("single-turn-");
+    const choices = this.toolsReady(executor) && !single && !bubble.schedule_ref ? this.planners(executor.id) : [];
     const conversation = turn.resume
       ? undefined
       : recentConversationContext(orderBubbles(this.store.bubbles().filter((item) =>
@@ -1330,7 +1345,7 @@ export class PersonalAgent {
       task: composeInstruction({
         envelope,
         intro: !turn.resume,
-        planning: choices.length ? plannerGuide(choices) : undefined,
+        planning: choices.length ? plannerGuide(choices) : single ? "本轮只用当前执行器，不要发起协作计划。" : undefined,
         tools: this.toolsReady(executor),
         memoryMode: memory.memoryMode,
         profile: memory.profile,

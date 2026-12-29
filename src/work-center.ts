@@ -2,7 +2,9 @@ export const centerHtml = `
 <dialog id="work-center" aria-label="工作中心">
   <div class="wc-head"><strong>工作中心</strong><button class="quiet" type="button" id="wc-close" aria-label="关闭工作中心">×</button></div>
   <input id="wc-search" type="search" placeholder="查找目标、步骤、执行器或会话" aria-label="搜索工作"/>
-  <div id="wc-tabs"></div><div id="wc-list"></div>
+  <div id="wc-tabs"></div>
+  <details id="wc-stats"><summary>协作统计</summary><div role="status" id="wc-metrics"></div></details>
+  <div id="wc-list"></div>
 </dialog>
 <dialog id="control-dialog" aria-label="调整步骤">
   <form id="control-form">
@@ -33,6 +35,9 @@ export const centerCss = `
   .wc-entry small,#control-form p {color:var(--muted);font-size:13px}
   .wc-entry i {font-size:12px;color:var(--live);font-style:normal}
   .wc-entry i.attn,#control-form [role=alert] {color:var(--warn)}
+  #wc-stats {margin-top:12px;color:var(--muted);font-size:13px}
+  #wc-stats summary {cursor:pointer}
+  #wc-metrics {background:var(--wash);padding:10px;margin-top:8px;line-height:1.8;border-radius:10px}
   #wc-list {margin-top:15px;max-height:52vh;overflow:auto}
   .group-card .quiet {padding:5px 8px;margin:3px 3px 0 0;background:var(--wash);border-radius:8px}
   .group-card .control-note {display:block;margin-top:4px;color:var(--live)}
@@ -44,6 +49,26 @@ export const centerScript = `
   const centerList=document.querySelector("#wc-list");
   const findWork=document.querySelector("#wc-search");
   const tabs=document.querySelector("#wc-tabs");
+  const statsPanel=document.querySelector("#wc-stats");
+  let metricsGeneration=0;
+  statsPanel.ontoggle=async()=>{
+    const generation=++metricsGeneration;
+    if(!statsPanel.open)return;
+    const area=document.querySelector("#wc-metrics");
+    area.textContent="正在读取…";
+    try {
+      const res=await fetch("/api/task-groups/diagnostics",{cache:"no-store"});
+      if(!res.ok)throw new Error();
+      const m=await res.json();
+      if(generation!==metricsGeneration)return;
+      const ratio=n=>m.approved ? "（"+Math.round(n*100/m.approved)+"%）" : "";
+      area.textContent="累计确认 "+m.approved+" 组 · 完整交付 "+m.delivered+ratio(m.delivered)+
+        " · 部分交付 "+m.partial+ratio(m.partial)+" · 已停止 "+m.stopped+
+        " · 干预 "+m.interventions+" 次 · 后续尝试启动 "+m.extra_runs+" 次 · 重复运行 "+m.duplicate_runs+" · 错误路由 "+m.wrong_conversation+" · 交付耗时 P95 "+
+        (m.p95_ms===null?"暂无数据":Math.ceil(m.p95_ms/1000)+" 秒");
+    }catch{if(generation===metricsGeneration)area.textContent="暂时无法读取统计，请重新展开。";}
+  };
+  center.addEventListener("close",()=>{statsPanel.open=false});
   let workFilter="all";
   function centerRows(state){
     const rows=[];

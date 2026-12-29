@@ -139,6 +139,8 @@ ${centerCss}
     #group-form textarea,#group-form select {color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:9px}
     #group-form [role=alert] {color:var(--warn)}
     #group-steps>div {border-top:1px solid var(--line);padding:6px 0}
+    #turn-mode {font:inherit;color:var(--ink);background:var(--wash);border:0;border-radius:8px;padding:4px;max-width:84px}
+    .group-card .group-rows>div {margin:10px 0}
     .group-card progress {display:block;width:100%;height:6px;accent-color:var(--live);margin:10px 0}
     .group-card.plan {padding:18px;box-shadow:var(--shadow)}
     .group-card.plan>div {border-top:1px solid var(--line);padding-top:8px}
@@ -148,6 +150,9 @@ ${centerCss}
     .group-card summary {color:var(--live);cursor:pointer;font-size:13px}
     .group-card small {color:var(--muted)}
     #group-dialog::backdrop {background:#10182055}
+    #shared-requirements {margin:14px 0}
+    #shared-requirements summary {color:var(--live);cursor:pointer}
+    #shared-requirements input {box-sizing:border-box;width:100%;padding:8px;margin-top:5px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
     #group-form textarea,#group-form select {display:block;width:100%;box-sizing:border-box;font:inherit;margin:6px 0;padding:6px}
     #group-form label,.group-card>div {display:block;margin:10px 0}
     #group-form p,.group-card small {font-size:13px;opacity:.8}
@@ -214,6 +219,7 @@ ${centerCss}
       <div class="composer-bottom">
         <div class="composer-tools">
           <select id="executor" aria-label="选择执行器" hidden></select>
+          <select id="turn-mode" aria-label="任务模式" title="选择本条消息的执行方式"><option value="auto">自动</option><option value="single">单任务</option></select>
           <button id="group-open" class="quiet" type="button">协作</button>
           <button id="schedule-scope" class="quiet" type="button" hidden></button>
           <span id="send-wait" class="note" role="status">正在连接…</span>
@@ -812,7 +818,7 @@ ${centerCss}
       const text = draft.value.trim();
       if (!text || !ready) return;
       outgoing.push({
-        clientId: crypto.randomUUID(),
+        clientId: (document.querySelector("#turn-mode").value === "single" ? "single-turn-" : "") + crypto.randomUUID(),
         text,
         conversationId: view.id,
         executorId: lastState.executor_id,
@@ -1279,6 +1285,14 @@ ${centerCss}
       const mismatch = state.active_conversation && view.id !== state.active_conversation;
       if (!switchingAgent) executor.value = current ? current.id : "";
       executor.disabled = Boolean(switchingAgent || awaitingState || activating || mismatch);
+      const mode = document.querySelector("#turn-mode");
+      const canPlan = !state.group_policy || state.group_policy.planners.includes(current?.id);
+      mode.options[0].disabled = !canPlan;
+      mode.value = canPlan ? (mode.dataset.choice || "auto") : "single";
+      mode.disabled = executor.disabled || !canPlan;
+      mode.onchange = () => {mode.dataset.choice = mode.value;};
+      mode.title = canPlan ? "自动允许提出协作计划，单任务只使用当前执行器" : "当前执行器未开放自动规划";
+      document.querySelector("#group-open").hidden = state.group_policy?.mode === "off";
       known = state.bubbles;
       ready = !executor.disabled;
       syncSend();

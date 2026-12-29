@@ -484,3 +484,23 @@ it("publishes final results without stale planning status and keeps business app
   assert.equal(f.group().phase,"delivered");
   assert.ok(f.agent.snapshot().bubbles.some(b=>b.body==="甲乙\n采购单等待用户确认\n协作计划已确认。"));
 });
+
+it("blocks new groups while allowing replay and recovery of admitted work", async t => {
+  const saved = process.env.REGENIC_GROUP_MODE;
+  t.after(() => { if(saved===undefined) delete process.env.REGENIC_GROUP_MODE; else process.env.REGENIC_GROUP_MODE=saved; });
+  const f = await fixture(t);
+  const id = f.agent.createGroup(plan);
+  await flush();
+  process.env.REGENIC_GROUP_MODE = "off";
+  assert.equal(f.agent.createGroup(plan),id);
+  assert.throws(()=>f.agent.createGroup({...plan,client_request_id:"new"}), /不允许/);
+  await f.restart();
+  f.finish(0,"secret-A");f.finish(1,"secret-B");
+  await f.poll();await f.poll();
+  f.finish(2,"secret-summary");await f.poll();
+  const stats=f.agent.diagnostics();
+  assert.equal(stats.delivered,1);
+  assert.equal(stats.events.length,3);
+  assert.equal(f.group().steps[0].history[0].run_id,"r0");
+  assert.doesNotMatch(JSON.stringify(stats), /secret|报告|核查/);
+});

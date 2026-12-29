@@ -669,6 +669,24 @@ describe("personal agent", () => {
     }
   });
 
+  it("keeps single-turn messages out of automatic planning", async () => {
+    const {agent,kernel}=await openAgent();
+    await agent.postMessage("核查", "single-turn-test");
+    assert.ok(kernel.starts[0].clientTools.every(t=>t.name!=="start_task_group"));
+    agent.close();
+  });
+
+  it("limits planning to admitted executor ids", async t => {
+    const {agent,kernel}=await openAgent();
+    const previous=process.env.REGENIC_GROUP_EXECUTORS;
+    t.after(()=>{if(previous===undefined)delete process.env.REGENIC_GROUP_EXECUTORS;else process.env.REGENIC_GROUP_EXECUTORS=previous;});
+    process.env.REGENIC_GROUP_EXECUTORS=agent.snapshot().executor_id;
+    await agent.postMessage("并行核查", "scoped-turn");
+    assert.doesNotMatch(kernel.starts[0].task,/inst-b/);
+    assert.ok(kernel.starts[0].clientTools.some(t=>t.name==="start_task_group"));
+    agent.close();
+  });
+
   it("keeps a frozen auto plan dormant on replay and dispatches the approved edit once", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     await agent.postMessage("并行核对再汇总", "auto");
@@ -8399,6 +8417,8 @@ describe("personal agent", () => {
         const exists = selector => chrome.evaluate('!!document.querySelector('+JSON.stringify(selector)+')');
         await click("#wc-open");
         await wait(() => exists(row(second)));
+        await click("#wc-stats summary");
+        await wait(() => chrome.evaluate("document.querySelector('#wc-metrics').textContent.includes('累计确认 2 组')"));
         await click('[data-filter=active]');
         await chrome.evaluate("document.querySelector('#wc-search').value='发布';document.querySelector('#wc-search').dispatchEvent(new Event('input'))");
         assert.equal(await exists(row(second)),false);
@@ -8447,14 +8467,17 @@ describe("personal agent", () => {
         await chrome.evaluate(`(() => {
           document.querySelector('#group-open').click();
           const fields = document.querySelectorAll('#group-form textarea');
-          fields[0].value='两步总结'; fields[1].value='第一步'; fields[2].value='第二步';
+          document.querySelector('#group-form [name=acceptance]').value='只列三项'; fields[0].value='两步总结'; fields[1].value='第一步'; fields[2].value='第二步';
           document.querySelector('#group-form').requestSubmit();
         })()`);
       }
       const base = automatic ? 1 : 0;
       await wait(() => kernel.starts.length === base+2);
       if (automatic) assert.match(kernel.starts[1].task,/核查正式版本/);
-      await wait(() => chrome.evaluate("!!document.querySelector('.group-card')"));
+      else for (const req of kernel.starts) assert.match(req.task,/交付要求：只列三项/);
+      await wait(() => chrome.evaluate("!!document.querySelector('.group-card [data-fold]')"));
+      await chrome.evaluate("document.querySelector('[data-fold]').click()");
+      assert.equal(await chrome.evaluate("document.querySelector('.group-rows').hidden"),true);
       kernel.complete(kernel.starts[base].returned.run_id, "worker-a");
       kernel.complete(kernel.starts[base+1].returned.run_id, "worker-b");
       await agent.poll();
@@ -8462,6 +8485,9 @@ describe("personal agent", () => {
       kernel.complete(kernel.starts[base+2].returned.run_id, "一份完整报告");
       await agent.poll();
       await wait(() => chrome.evaluate("document.body.innerText.includes('一份完整报告')"));
+      assert.equal(await chrome.evaluate("document.querySelector('.group-rows').hidden"),true);
+      await chrome.evaluate("document.querySelector('[data-fold]').click()");
+      assert.ok(await chrome.evaluate("document.querySelectorAll('[data-progress^=attempts-]').length>=3"));
       assert.equal(await chrome.evaluate("document.body.innerText.includes('worker-a')"), false);
     } finally {
       await chrome?.close();
