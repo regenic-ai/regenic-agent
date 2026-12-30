@@ -944,7 +944,8 @@ describe("personal agent", () => {
       await agent.poll();
       const g = agent.snapshot().task_groups.find((item) => item.id === draft.id);
       const runId = kernel.starts.find((start) => start.clientTools?.some((t) => t.name === "ask_coordinator")).returned.run_id;
-      const call = kernel.pending(runId, "ask_coordinator", { question: "按哪个仓库统计？", options: ["甲仓", "乙仓"] });
+      const asked = "按哪个仓库统计？\n选项：见上表";
+      const call = kernel.pending(runId, "ask_coordinator", { question: asked, options: ["甲仓", "乙仓"] });
       await agent.poll();
       await agent.poll();
       assert.equal(kernel.answers.some((a) => a.input.callId === call.call_id), false);
@@ -952,7 +953,8 @@ describe("personal agent", () => {
       const asking = group.steps.find((s) => s.run_id === runId);
       assert.equal(asking.state, "waiting");
       assert.match(asking.question.body, /按哪个仓库统计/);
-      assert.equal(asking.question.question, "按哪个仓库统计？");
+      assert.equal(asking.question.question, asked);
+      assert.ok(group.activity.some((item) => item.body.includes("选项：甲仓 / 乙仓")));
       assert.deepEqual(asking.question.options, ["甲仓", "乙仓"]);
       assert.equal(asking.question.payload.source, "group");
       assert.equal(asking.question.payload.items[0].custom, true);
@@ -1212,6 +1214,77 @@ describe("personal agent", () => {
       const updated = agent.snapshot().task_groups.find((item) => item.id === g.id);
       assert.equal(updated.gate, null);
       assert.equal(updated.steps.some((s) => s.instruction === "核对发票"), true);
+    } finally {
+      agent.close();
+    }
+  });
+
+  async function failFirstFinishSecond(agent, kernel, workers) {
+    kernel.pending(workers[0].returned.run_id, "report_result", { outcome: "failed", summary: "库存接口超时" });
+    kernel.pending(workers[1].returned.run_id, "report_result", { outcome: "succeeded", summary: "合同齐全" });
+    await agent.poll();
+    for (const w of workers) {
+      kernel.runs.get(w.returned.run_id).pending_calls = [];
+      kernel.complete(w.returned.run_id, "");
+    }
+    await agent.poll();
+  }
+
+  it("lets auto coordination deliver partially inside the approved scope while the group stays running", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      const g = await approvedGroup(agent, kernel, [{ instruction: "查库存" }, { instruction: "查合同" }], { autonomy: "auto", allow_partial: true });
+      const workers = kernel.starts.filter((start) => start.clientTools?.some((t) => t.name === "report_result"));
+      await failFirstFinishSecond(agent, kernel, workers);
+      const coordinator = await waitForStart(agent, kernel, (start) => start.clientTools?.some((t) => t.name === "finalize"));
+      assert.equal(agent.snapshot().task_groups.find((item) => item.id === g.id).phase, "running");
+      const call = kernel.pending(coordinator.returned.run_id, "finalize", { partial: true, reason: "库存接口持续超时" });
+      await agent.poll();
+      assert.deepEqual(kernel.answers.find((a) => a.input.callId === call.call_id).input.result, { status: "partial" });
+      const group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(group.gate, null);
+      assert.ok(group.activity.some((item) => item.body.includes("协调者部分交付：库存接口持续超时")));
+      kernel.complete(coordinator.returned.run_id, "已部分交付");
+      await agent.poll();
+      await agent.poll();
+      assert.equal(kernel.starts.some((start) => start.task.includes("综合交付") && start.task.includes("合同齐全")), true);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("asks the coordinator for partial when it requests a summary with a step still missing", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      const g = await approvedGroup(agent, kernel, [{ instruction: "查库存" }, { instruction: "查合同" }], { autonomy: "auto", allow_partial: true });
+      const workers = kernel.starts.filter((start) => start.clientTools?.some((t) => t.name === "report_result"));
+      await failFirstFinishSecond(agent, kernel, workers);
+      const coordinator = await waitForStart(agent, kernel, (start) => start.clientTools?.some((t) => t.name === "finalize"));
+      const call = kernel.pending(coordinator.returned.run_id, "finalize", { reason: "可以汇总了" });
+      await agent.poll();
+      assert.match(kernel.answers.find((a) => a.input.callId === call.call_id).input.error, /partial/);
+      const group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(group.gate, null);
+      assert.equal(kernel.starts.some((start) => start.task.includes("综合交付")), false);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("opens a partial gate in assisted mode and delivers after the user agrees", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      const g = await approvedGroup(agent, kernel, [{ instruction: "查库存" }, { instruction: "查合同" }]);
+      const workers = kernel.starts.filter((start) => start.clientTools?.some((t) => t.name === "report_result"));
+      await failFirstFinishSecond(agent, kernel, workers);
+      const coordinator = await waitForStart(agent, kernel, (start) => start.clientTools?.some((t) => t.name === "finalize"));
+      kernel.pending(coordinator.returned.run_id, "finalize", { partial: true, reason: "库存接口持续超时" });
+      await agent.poll();
+      const group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.deepEqual(group.gate.options, ["用已有结果汇总", "暂不处理"]);
+      agent.groupAction(g.id, { action: "resolve_gate", client_request_id: "partial-1", expected_version: group.version, gate_id: group.gate.id, resolution: "用已有结果汇总" });
+      await agent.poll();
+      assert.equal(kernel.starts.some((start) => start.task.includes("综合交付") && start.task.includes("合同齐全")), true);
     } finally {
       agent.close();
     }

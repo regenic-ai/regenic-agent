@@ -4,6 +4,7 @@ import type { RunSnapshot, StartRunInput } from "../kernel";
 import { COORDINATOR_GUIDE, COORDINATOR_TOOLS, parseCoordinatorCall } from "./coordinator-tools";
 import { dependencies } from "./dag";
 import type { GroupLoop } from "./loop";
+import { mailOptions } from "./mailbox";
 import type { OrchestrationHost } from "./ports";
 import { groupRelease } from "./release";
 import { GroupError, fingerprint, planAutonomy, planEnvelope, type GroupService } from "./service";
@@ -232,6 +233,7 @@ export class Coordinator {
             step: m.step_key ? Number(m.step_key.slice(4)) : null,
             question_id: m.kind === "question" ? m.id : undefined,
             text: m.body.slice(0, 1500),
+            ...(m.kind === "question" && mailOptions(m).length ? { options: mailOptions(m) } : {}),
           })),
           executors: this.catalog.filter((e) => e.interactive).map((e) => ({ id: e.id, label: e.label })),
           autonomy: planAutonomy(g.plan_json),
@@ -398,16 +400,21 @@ export class Coordinator {
       return { status: "added" };
     }
     if (call.name === "finalize") {
+      if (!call.partial) {
+        if (workers.some((s) => this.loop.stepState(g, s, workers) !== "ready"))
+          throw new GroupError("还有步骤没有可用结果；用已有结果汇总时请设 partial 为 true");
+        log("协调者确认可以汇总：" + call.reason);
+        return { status: "ready" };
+      }
       const envelope = planEnvelope(g.plan_json);
-      if (call.partial && planAutonomy(g.plan_json) === "auto" && envelope.allowPartial) {
+      if (planAutonomy(g.plan_json) === "auto" && envelope.allowPartial) {
         this.loop.deliverPartial(this.db.all<Group>("SELECT * FROM task_groups WHERE id=?", g.id)[0], catalog);
         this.refresh(row);
         log("协调者部分交付：" + call.reason);
         return { status: "partial" };
       }
       if (this.openGate(g.id)) throw new GroupError("已有待用户决定的问题");
-      this.gate(g, "partial", null, call.partial ? "协调者建议用已有结果汇总：" + call.reason : "协调者建议现在汇总：" + call.reason,
-        call.partial ? ["用已有结果汇总", "暂不处理"] : ["继续等待", "暂不处理"], call.partial ? { action: "partial" } : null);
+      this.gate(g, "partial", null, "协调者建议用已有结果汇总：" + call.reason, ["用已有结果汇总", "暂不处理"], { action: "partial" });
       this.refresh(row);
       return { status: "gate_opened" };
     }

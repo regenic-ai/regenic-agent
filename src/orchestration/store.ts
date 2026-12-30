@@ -76,7 +76,7 @@ CREATE TABLE IF NOT EXISTS group_mail(
   kind TEXT NOT NULL CHECK(kind IN ('result','failure','question','progress','answer')),
   task_id TEXT, step_key TEXT, call_id TEXT, body TEXT NOT NULL,
   state TEXT NOT NULL CHECK(state IN ('open','answered','closed')),
-  answer TEXT, dedupe_key TEXT NOT NULL, created_at TEXT NOT NULL,
+  answer TEXT, dedupe_key TEXT NOT NULL, created_at TEXT NOT NULL, options_json TEXT,
   UNIQUE(group_id,dedupe_key)
 );
 CREATE INDEX IF NOT EXISTS group_mail_task ON group_mail(task_id,kind,state);
@@ -132,6 +132,8 @@ export interface Step {
 export class GroupStore {
   constructor(private readonly db: DatabaseSync) {
     db.exec(schema);
+    if (!this.all<{ name: string }>("PRAGMA table_info(group_mail)").some((c) => c.name === "options_json"))
+      db.exec("ALTER TABLE group_mail ADD COLUMN options_json TEXT");
   }
 
   write(sql: string, ...params: (string | number | null)[]): void {

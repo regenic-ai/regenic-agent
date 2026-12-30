@@ -239,8 +239,11 @@ interface AnswerPort {
   publish(id: string, conversationId: string, body: string): void; // 插入或替换答案
   revise(id: string, body: string): void;                          // 只改已发布的答案
   origin(record: BubbleRecord): void;                              // 手工建组、恢复时的来源消息
+  adopt(taskIds: string[], originBubbleId: string): void;          // 恢复时把已有尝试挂到新来源
 }
 ```
+
+模块不写 `tasks`、`runs`、`cards` 表。任务记录只经核心的存储方法或这个端口修改，架构测试同时拦截读写这些表的 SQL。
 
 ### 5.4 存储与事务
 
@@ -359,7 +362,16 @@ src/orchestration/
 
 ### 5.17 步骤提问复用问题卡
 
-已完成。执行器提问按问题卡渲染。若 `ask_coordinator` 给了选项，可以直接选择，也可以另填。协助或自动级别下，协调者还能处理时按钮为「由我回答」。答案仍走原来的 `answer` 路径，交回原执行器。
+已完成。执行器提问按问题卡渲染。若 `ask_coordinator` 给了选项，可以直接选择，也可以另填。协助或自动级别下，协调者还能处理时按钮为「由我回答」。答案仍走原来的 `answer` 路径，交回原执行器。选项存在收件箱的 `options_json` 列，不拼进提问正文；协调者的事件资料和活动流从这一列读取。
+
+### 5.18 评审修正
+
+已完成（[PR #31](https://github.com/regenic-ai/regenic-agent/pull/31) 评审）：
+
+- 自动级别且批准了部分交付时，协调者的 `finalize {partial:true}` 可以直接部分交付。协调者处理期间组保持「执行中」，部分交付因此同时接受「执行中」和「需处理」两个阶段，但要求每个步骤都已有结果、失败、停止或被前置步骤阻塞。
+- `finalize` 不带 `partial` 时不再打开没有动作的门。全部步骤有结果时只记一条，汇总照常开始；仍有缺口时把错误交回协调者，提示改用 `partial`。协助级别或未批准部分交付时，`partial` 仍变成决策门。
+- 恢复来源时，已有尝试和协调运行通过 `AnswerPort.adopt` 改挂到新来源，模块不再直接写 `tasks` 表。
+- 页面去掉已无对应按钮的旧作答入口。
 
 ## 6. 分阶段实施
 

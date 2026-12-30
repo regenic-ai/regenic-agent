@@ -867,17 +867,18 @@ export class AgentStore {
 
   updateTask(
     id: string,
-    patch: Partial<Pick<TaskRecord, "status" | "status_line" | "run_id" | "start_request">>,
+    patch: Partial<Pick<TaskRecord, "status" | "status_line" | "run_id" | "start_request" | "origin_bubble_id">>,
   ): void {
     const current = this.one<TaskRecord>(`SELECT * FROM tasks WHERE id = ?`, id);
     if (!current) return;
     this.db.prepare(`
-      UPDATE tasks SET status = ?, status_line = ?, run_id = ?, start_request = ? WHERE id = ?
+      UPDATE tasks SET status = ?, status_line = ?, run_id = ?, start_request = ?, origin_bubble_id = ? WHERE id = ?
     `).run(
       patch.status ?? current.status,
       patch.status_line === undefined ? current.status_line : patch.status_line,
       patch.run_id === undefined ? current.run_id : patch.run_id,
       patch.start_request === undefined ? current.start_request : patch.start_request,
+      patch.origin_bubble_id === undefined ? current.origin_bubble_id : patch.origin_bubble_id,
       id,
     );
   }

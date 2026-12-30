@@ -156,7 +156,8 @@ export class Orchestration implements ToolOwner, RunOwner {
     this.service.mailbox.post({
       ...where,
       kind: "question",
-      body: asked.question + (asked.options.length ? "\n选项：" + asked.options.join(" / ") : ""),
+      body: asked.question,
+      options: asked.options,
       dedupe: "question:" + call.callId,
       state: "open",
     });

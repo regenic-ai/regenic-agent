@@ -212,6 +212,9 @@ export class PersonalAgent {
       publish: (id, conversationId, body) => this.publishAnswer(id, conversationId, body),
       revise: (id, body) => { if (this.store.bubble(id)) this.store.updateBubble(id, { body }); },
       origin: (record) => this.store.insertBubble(record),
+      adopt: (taskIds, originBubbleId) => {
+        for (const id of taskIds) this.store.updateTask(id, { origin_bubble_id: originBubbleId });
+      },
     }, () => this.stamp(), this.now, {
       task: (id) => this.store.task(id),
       run: (id) => this.store.run(id),

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Let auto coordination deliver partially inside the approved scope while the group is still running. A summary request with a step still missing goes back to the coordinator instead of opening an empty gate.
+- Move recovered group attempts to the new origin through the answer port, and keep worker question options in their own mail column.
 - Render worker questions with the shared question card, including any options the executor offered.
 - Render group decision gates with the shared question card, and keep the chosen option across refreshes.
 - Show a timed activity stream on the group card, with short worker reports and the coordinator's decision reasons.

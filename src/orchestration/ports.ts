@@ -27,6 +27,8 @@ export interface AnswerPort {
   revise(id: string, body: string): void;
   /** Record the user-side origin of manually created or recovered work. */
   origin(record: BubbleRecord): void;
+  /** Move recovered work records onto a new user-side origin. */
+  adopt(taskIds: string[], originBubbleId: string): void;
 }
 
 /** A front turn that declared a module tool, verified by the core before routing. */

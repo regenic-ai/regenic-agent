@@ -767,6 +767,8 @@ it("holds delivery without an origin until explicitly bound to an existing conve
   assert.equal(f.group().missing_origin,true);
   assert.throws(()=>f.agent.groupAction(id,{...bind(),conversation_id:"missing"}),/核对/);
   f.agent.groupAction(id,bind());await flush();
+  const bound=f.group();
+  assert.ok(bound.steps.filter(s=>s.task_id).every(s=>f.agent.store.task(s.task_id).origin_bubble_id===bound.origin_bubble_id));
   assert.equal(f.starts.length,3);
   f.finish(2,"recovered");await f.poll();
   assert.equal(f.agent.store.bubble("group-answer-"+id).conversation_id,"c-target");

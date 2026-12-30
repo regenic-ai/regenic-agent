@@ -94,6 +94,7 @@ describe("architecture boundaries", () => {
       assert.equal(text.includes("store.run("), false, name + " reads runs through RunReadModel");
       assert.equal(text.includes("cardsForRun("), false, name + " reads question cards through RunReadModel");
       assert.doesNotMatch(text, /(FROM|JOIN)\s+(tasks|runs|cards)\b/, name + " queries core execution tables");
+      assert.doesNotMatch(text, /(UPDATE|INTO)\s+(tasks|runs|cards)\b/, name + " writes core execution tables");
     }
     for (const name of ["agent.ts", "store.ts", "message-projector.ts", "server.ts", "page.ts"]) {
       const text = source(name);

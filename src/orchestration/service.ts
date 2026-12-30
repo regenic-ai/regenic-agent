@@ -8,7 +8,7 @@ import type { AnswerPort, RunReadModel } from "./ports";
 import { normalizeDependencies } from "./dag";
 import { questionItems } from "../questions";
 import { activityStream } from "./activity";
-import { Mailbox, splitQuestion } from "./mailbox";
+import { Mailbox, mailOptions } from "./mailbox";
 
 export class GroupError extends Error {
   constructor(
@@ -312,7 +312,9 @@ export class GroupService {
       steer_run_id:null,start_request:null,seq:null,
     });
     this.db.write("UPDATE task_groups SET origin_bubble_id=?,conversation_id=? WHERE id=?",origin,conversation.id,g.id);
-    this.db.write("UPDATE tasks SET origin_bubble_id=? WHERE id IN (SELECT task_id FROM group_attempts WHERE group_id=?)",origin,g.id);
+    this.answers.adopt(this.db.all<{task_id:string}>(
+      "SELECT task_id FROM group_attempts WHERE group_id=? UNION SELECT task_id FROM group_coordinator_runs WHERE group_id=?",g.id,g.id,
+    ).map(row=>row.task_id),origin);
   }
 
   /** Set by the loop so views show dependency waits and outdated downstream results. */
@@ -383,7 +385,7 @@ export class GroupService {
         question: (() => {
           const mail = s.task_id ? this.mailbox.openQuestion(s.task_id) : undefined;
           if (!mail) return null;
-          const asked = splitQuestion(mail.body);
+          const asked = { question: mail.body, options: mailOptions(mail) };
           const held = this.holdsUser?.(g, catalog) === true;
           return {
             ...mail,

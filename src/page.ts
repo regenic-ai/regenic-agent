@@ -995,27 +995,8 @@ ${centerCss}
       submit.click();
     });
     chat.onclick = async (event) => {
-      const button = event.target.closest("button[data-act], button[data-answer], button[data-resolve]");
+      const button = event.target.closest("button[data-act]");
       if (!button) return;
-      if (button.dataset.resolve) {
-        button.disabled = true;
-        await submitAction(button, "/api/task-groups/" + button.dataset.resolve + "/actions", JSON.stringify({
-          action: "resolve_gate", gate_id: button.closest("[data-gate]").dataset.gate, resolution: button.dataset.choice,
-          expected_version: Number(button.dataset.version), client_request_id: crypto.randomUUID(),
-        }));
-        return;
-      }
-      if (button.dataset.answer) {
-        const box = button.closest("[data-question]");
-        const text = box.querySelector("input").value.trim();
-        if (!text) return report("请填写回答");
-        button.disabled = true;
-        await submitAction(button, "/api/task-groups/" + button.dataset.answer + "/actions", JSON.stringify({
-          action: "answer", question_id: box.dataset.question, text, expected_version: Number(button.dataset.version),
-          client_request_id: crypto.randomUUID(),
-        }));
-        return;
-      }
       if (button.dataset.act === "answer") {
         const gate = button.closest("[data-gate]");
         if (gate) {

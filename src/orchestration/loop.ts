@@ -618,12 +618,14 @@ export class GroupLoop {
     });
   }
 
+  /** Coordinated groups stay running while the coordinator acts, so both phases may deliver partially. */
   deliverPartial(g: Group, catalog: ExecutorChoice[]): void {
     this.catalog = catalog.length ? catalog : this.catalog;
     const steps = this.db.steps(g.id);
+    const workers = steps.filter((s) => s.step_key !== "__summary");
     if (
-      g.phase !== "needs_decision" ||
-      steps.some((s) => s.task_id && ["running", "checking", "waiting"].includes(this.service.result(s).state))
+      !["running", "needs_decision"].includes(g.phase) ||
+      workers.some((s) => !["ready", "failed", "stopped", "blocked"].includes(this.stepState(g, s, workers)))
     )
       throw new GroupError("仍有步骤运行中", 409);
     for (const s of steps) if (!s.task_id && s.step_key !== "__summary")

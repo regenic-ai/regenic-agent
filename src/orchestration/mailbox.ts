@@ -13,19 +13,13 @@ export interface Mail {
   body: string;
   state: "open" | "answered" | "closed";
   answer: string | null;
+  options_json: string | null;
   created_at: string;
 }
 
-const OPTION_MARK = "\n选项：";
-
-/** Worker questions store options on the mail body so the coordinator still sees them. */
-export function splitQuestion(body: string): { question: string; options: string[] } {
-  const at = body.lastIndexOf(OPTION_MARK);
-  if (at < 0) return { question: body, options: [] };
-  return {
-    question: body.slice(0, at),
-    options: body.slice(at + OPTION_MARK.length).split(" / ").map((item) => item.trim()).filter(Boolean),
-  };
+/** Choices a worker offered with its question. */
+export function mailOptions(mail: Mail): string[] {
+  return mail.options_json ? (JSON.parse(mail.options_json) as string[]) : [];
 }
 
 /**
@@ -46,14 +40,15 @@ export class Mailbox {
     stepKey?: string | null;
     callId?: string | null;
     body: string;
+    options?: string[];
     dedupe: string;
     state?: Mail["state"];
   }): boolean {
     if (this.db.all("SELECT 1 FROM group_mail WHERE group_id=? AND dedupe_key=?", mail.groupId, mail.dedupe).length)
       return false;
     this.db.write(
-      `INSERT INTO group_mail(id,group_id,kind,task_id,step_key,call_id,body,state,dedupe_key,created_at)
-       VALUES(?,?,?,?,?,?,?,?,?,?)`,
+      `INSERT INTO group_mail(id,group_id,kind,task_id,step_key,call_id,body,options_json,state,dedupe_key,created_at)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
       randomUUID(),
       mail.groupId,
       mail.kind,
@@ -61,6 +56,7 @@ export class Mailbox {
       mail.stepKey ?? null,
       mail.callId ?? null,
       mail.body,
+      mail.options?.length ? JSON.stringify(mail.options) : null,
       mail.state ?? "closed",
       mail.dedupe,
       this.stamp(),

@@ -62,7 +62,7 @@ export const COORDINATOR_TOOLS: ClientToolDefinition[] = [
   },
   {
     name: "finalize",
-    description: "请求汇总。partial 为 true 时用已有结果做部分交付。",
+    description: "请求汇总。全部步骤都有结果时确认可以汇总；partial 为 true 时用已有结果做部分交付，未获授权时交给用户决定。",
     input_schema: {
       type: "object",
       additionalProperties: false,

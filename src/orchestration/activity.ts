@@ -1,4 +1,4 @@
-import type { Mail } from "./mailbox";
+import { mailOptions, type Mail } from "./mailbox";
 
 const LINE = 80;
 const DECISION = 160;
@@ -28,7 +28,10 @@ export function activityLine(mail: Mail): string {
   const step = stepNumber(mail.step_key);
   if (mail.kind === "result") return label(step, "汇报") + excerpt(mail.body, LINE);
   if (mail.kind === "failure") return label(step, "未完成") + excerpt(mail.body, LINE);
-  if (mail.kind === "question") return label(step, "提问") + excerpt(mail.body, LINE);
+  if (mail.kind === "question") {
+    const options = mailOptions(mail);
+    return label(step, "提问") + excerpt(mail.body, LINE) + (options.length ? " 选项：" + excerpt(options.join(" / "), LINE) : "");
+  }
   if (mail.kind === "answer") {
     if (mail.body.startsWith("用户决定：")) return excerpt(mail.body, DECISION);
     return label(step, "已回答") + excerpt(mail.body, LINE);
