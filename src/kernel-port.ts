@@ -59,6 +59,8 @@ export interface StartRunInput {
   clientTools?: ClientToolDefinition[];
   /** Ask the kernel to reuse the previous agent session on this chain. */
   continue?: boolean;
+  /** Isolated checkout for this run. Sent only when the executor declares worktree. */
+  workspace?: { kind: "git-worktree"; repo: string; base: string; name: string };
   /** Trusted assistant origin for schedule receipts. */
   origin?: { session_id: string; request_id?: string; schedule_ref?: string };
 }

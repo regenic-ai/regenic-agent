@@ -87,12 +87,12 @@ export const centerScript = `
       }
       if(!title(group.conversation_id))continue;
       const steps=group.steps.filter(s=>s.key!=="__summary");
-      const waiting=group.steps.some(s=>s.state==="waiting");
+      const waiting=group.steps.some(s=>s.state==="waiting")&&!group.holds_user;
       const pending=steps.some(s=>s.pending);
       const phase=group.phase;
-      const status=group.unread&&["partial","delivered"].includes(phase)?"新交付":group.stale?"来源有更新":group.review?"待复核":group.steps.some(s=>s.offline)?"执行器离线":waiting?"等你回复":pending?"核对操作":({awaiting_approval:"待确认",running:"执行中",needs_decision:"需处理",synthesizing:"汇总中",delivered:"已交付",partial:"部分交付",stopped:"已停止",stopping:"停止中"})[phase];
+      const status=group.gate?"等你决定":group.unread&&["partial","delivered"].includes(phase)?"新交付":group.stale?"来源有更新":group.review?"待复核":group.steps.some(s=>s.offline)?"执行器离线":waiting?"等你回复":group.holds_user?"协调中":pending?"核对操作":({awaiting_approval:"待确认",running:"执行中",needs_decision:"需处理",synthesizing:"汇总中",delivered:"已交付",partial:"部分交付",stopped:"已停止",stopping:"停止中"})[phase];
       const category=["delivered","partial","stopped"].includes(phase)?"done":
-        waiting||group.steps.some(s=>s.offline)||["needs_decision","awaiting_approval"].includes(phase)?"attention":"active";
+        group.gate||waiting||group.steps.some(s=>s.offline)||phase==="awaiting_approval"||(!group.holds_user&&phase==="needs_decision")?"attention":"active";
       rows.push({category,status,conversation:group.conversation_id,group:group.id,at:group.updated_at,goal:group.goal,
         text:group.steps.map(s=>s.instruction).join(" "),info:steps.filter(s=>s.state==="ready").length+"/"+steps.length+" · "+[...new Set(group.steps.map(s=>label(s.executor_id)))].join(" / ")});
     }
@@ -174,22 +174,23 @@ export const centerScript = `
   document.querySelector("#control-close").onclick=()=>control.close();
   function openControl(g,s,op){
     if(!s)return;
-    const steer=op==="steer", summary=s.key==="__summary";
+    const steer=op==="steer", follow=op==="follow_up", summary=s.key==="__summary";
     command={group:g.id,action:op,expected_version:g.version,expected_task_id:s.task_id,expected_run_id:s.run_id,step_key:s.key,client_request_id:crypto.randomUUID()};
-    controlForm.querySelector("strong").textContent=summary?"改投汇总":steer?"追加要求":"改投或返工";
+    controlForm.querySelector("strong").textContent=summary?"改投汇总":follow?"跟进已完成步骤":steer?"追加要求":"改投或返工";
     document.querySelector("#control-origin").textContent=g.goal+" · "+(summary?"汇总":"第 "+(g.steps.indexOf(s)+1)+" 步 · "+s.instruction.slice(0,140));
     const select=controlForm.elements.target;
     select.innerHTML=lastState.executors.filter(e=>e.interactive && (!summary||e.id!==s.executor_id)).map(e=>'<option value="'+escapeAttr(e.id)+'">'+escapeText(e.label+" · "+e.id)+'</option>').join("");
     if(!summary)select.value=s.executor_id;
-    select.disabled=steer;
+    select.disabled=steer||follow;
+    select.closest("label").hidden=follow;
     controlForm.elements.instruction.closest("label").hidden=summary;
     controlForm.elements.instruction.disabled=summary;
-    document.querySelector("#control-label").textContent=steer?"补充内容":"新尝试的完整指令";
-    controlForm.elements.instruction.value=summary||steer?"":s.instruction;
-    document.querySelector("#control-help").textContent=summary?"确认后会将目标、各步说明和可用结果发给新的汇总执行器。请核实它有权查看这些资料。":steer?(s.executor_id==="dsh"||lastState.executors.find(e=>e.id===s.executor_id)?.label==="DSH"?"DSH 会在本轮结束后用初稿和追加要求执行一次修订，消耗一次尝试。汇总只使用修订版。":"只发送给正在执行这一步的会话。"):
-      "新执行器将收到总目标和上面的完整指令，不会继承历史对话。运行中的步骤会先请求停止；不支持取消时等待结束。旧结果将不再用于汇总。";
+    document.querySelector("#control-label").textContent=steer||follow?"补充内容":"新尝试的完整指令";
+    controlForm.elements.instruction.value=summary||steer||follow?"":s.instruction;
+    document.querySelector("#control-help").textContent=summary?"确认后会将目标、各步说明和可用结果发给新的汇总执行器。请核实它有权查看这些资料。":follow?"新尝试会带上总目标、原来的要求和上次结果（只作资料）。同一执行器支持续接时沿用原会话。旧结果不再用于汇总。":steer?(s.executor_id==="dsh"||lastState.executors.find(e=>e.id===s.executor_id)?.label==="DSH"?"DSH 会在本轮结束后用初稿和追加要求执行一次修订，消耗一次尝试。汇总只使用修订版。":"只发送给正在执行这一步的会话。"):
+      "新尝试会带上总目标、上面的指令，以及原来的要求和已有结果（只作资料）。换执行器时不沿用原会话。运行中的步骤会先请求停止；不支持取消时等待结束。旧结果不再用于汇总。";
     controlForm.querySelector("[role=alert]").textContent="";
-    controlForm.querySelector("[type=submit]").textContent=summary?"确认改投汇总":steer?"发送追加":"确认改投或返工";
+    controlForm.querySelector("[type=submit]").textContent=summary?"确认改投汇总":follow?"发送跟进":steer?"发送追加":"确认改投或返工";
     control.showModal();
   }
   controlForm.onsubmit=async e=>{
@@ -208,12 +209,14 @@ export const centerScript = `
       lastState.executors.some(e=>e.interactive && e.id!==s.executor_id)?action("reroute","改投汇总",s.key):"";
     const c=s.control;
     const note=c?'<small class="control-note">'+(c.kind==="replan"?"调整目标":c.kind==="exclude"?"停止并排除":c.kind==="revision"?"追加修订":c.kind==="steer"?"追加要求":"改投至 "+label(c.executor_id))+" · "+({pending:"等待提交",checking:"核对中",draining:"等待旧任务结束",delivered:"已受理",revised:"已安排修订",rejected:"未受理",discarded:"已取消"})[c.state]+'</small>':"";
-    if(s.pending || (g.generation&&!g.revising) || !["running","needs_decision"].includes(g.phase) || !s.task_id)return note;
+    const follow=s.state==="ready" && ["running","needs_decision","synthesizing"].includes(g.phase) && s.task_id && !s.pending
+      ? action("follow_up","跟进",s.key):"";
+    if(s.pending || (g.generation&&!g.revising) || !["running","needs_decision"].includes(g.phase) || !s.task_id)return note+follow;
     const executor=lastState.executors.find(e=>e.id===s.executor_id);
     const steer=s.state==="running" && executor?.steer && s.run_id ? action("steer","追加要求",s.key):"";
     const reroute=["queued","running","failed","ready","syncing"].includes(s.state)?action("reroute","改投 / 返工",s.key):"";
     const exclude=["running","queued","waiting","ready","syncing"].includes(s.state)
       ? action(s.state==="ready"?"exclude":"stop_step",s.state==="ready"?"排除此项":"停止此步",s.key):"";
-    return note+steer+reroute+exclude;
+    return note+steer+follow+reroute+exclude;
   }
 `;

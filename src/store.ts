@@ -1,4 +1,3 @@
-import { GroupStore } from "./group-store";
 import type { Fact } from "./memory-service";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -161,7 +160,6 @@ export interface CardRecord {
 
 export class AgentStore {
   private readonly db: DatabaseSync;
-  readonly groups: GroupStore;
   private transactionDepth = 0;
 
   constructor(path: string) {
@@ -321,7 +319,6 @@ export class AgentStore {
         archived INTEGER NOT NULL DEFAULT 0
       );
     `);
-    this.groups = new GroupStore(this.db);
     this.ensureColumn(
       "runs",
       "apply_cursor",
@@ -486,6 +483,11 @@ export class AgentStore {
 
   deleteBubble(id: string): void {
     this.db.prepare(`DELETE FROM bubbles WHERE id = ?`).run(id);
+  }
+
+  /** Lets a module own its tables on this connection and share its transactions. */
+  extend<T>(open: (db: DatabaseSync) => T): T {
+    return open(this.db);
   }
 
   insertBubble(row: BubbleRecord): void {

@@ -1,4 +1,4 @@
-import { GroupError } from "./group-service";
+import { GroupError } from "./orchestration";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { AgentError, type PersonalAgent } from "./agent";
 import { KernelRequestError } from "./kernel";

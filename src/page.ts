@@ -119,7 +119,7 @@ const ICON_SIDE = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.
 const ICON_MEMORY = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5h8a.5.5 0 0 1 .5.5v10.6a.3.3 0 0 1-.5.2L8 11l-4 2.8a.3.3 0 0 1-.5-.2V3a.5.5 0 0 1 .5-.5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
 
 import {centerHtml,centerCss,centerScript} from "./work-center";
-import { groupDialog, groupScript } from "./group-page";
+import { groupDialog, groupScript } from "./orchestration";
 
 export function agentPageHtml(): string {
   return `<!doctype html>
@@ -166,6 +166,7 @@ ${centerCss}
     #group-form p,.group-card small {font-size:13px;opacity:.8}
     .group-card {margin:10px 0;white-space:pre-wrap}
     .group-card details {max-height:220px;overflow:auto}
+    .group-card .group-gate,.group-card .group-question {margin:10px 0;padding:12px 14px;border-radius:12px;background:var(--wash);white-space:normal}
   </style>
 </head>
 <body>
@@ -994,13 +995,58 @@ ${centerCss}
       submit.click();
     });
     chat.onclick = async (event) => {
-      const button = event.target.closest("button[data-act]");
+      const button = event.target.closest("button[data-act], button[data-answer], button[data-resolve]");
       if (!button) return;
+      if (button.dataset.resolve) {
+        button.disabled = true;
+        await submitAction(button, "/api/task-groups/" + button.dataset.resolve + "/actions", JSON.stringify({
+          action: "resolve_gate", gate_id: button.closest("[data-gate]").dataset.gate, resolution: button.dataset.choice,
+          expected_version: Number(button.dataset.version), client_request_id: crypto.randomUUID(),
+        }));
+        return;
+      }
+      if (button.dataset.answer) {
+        const box = button.closest("[data-question]");
+        const text = box.querySelector("input").value.trim();
+        if (!text) return report("请填写回答");
+        button.disabled = true;
+        await submitAction(button, "/api/task-groups/" + button.dataset.answer + "/actions", JSON.stringify({
+          action: "answer", question_id: box.dataset.question, text, expected_version: Number(button.dataset.version),
+          client_request_id: crypto.randomUUID(),
+        }));
+        return;
+      }
+      if (button.dataset.act === "answer") {
+        const gate = button.closest("[data-gate]");
+        if (gate) {
+          const selected = gate.querySelector("input:checked")?.value;
+          if (!selected) return report("请选择一个");
+          button.disabled = true;
+          await submitAction(button, "/api/task-groups/" + gate.dataset.group + "/actions", JSON.stringify({
+            action: "resolve_gate", gate_id: gate.dataset.gate, resolution: selected,
+            expected_version: Number(gate.dataset.version), client_request_id: crypto.randomUUID(),
+          }));
+          return;
+        }
+        const worker = button.closest("[data-worker-question]");
+        if (worker) {
+          const selected = worker.querySelector("input:checked")?.value;
+          const custom = worker.querySelector("input[data-custom]")?.value.trim();
+          const text = custom || selected;
+          if (!text) return report("请填写回答");
+          button.disabled = true;
+          await submitAction(button, "/api/task-groups/" + worker.dataset.group + "/actions", JSON.stringify({
+            action: "answer", question_id: worker.dataset.workerQuestion, text,
+            expected_version: Number(worker.dataset.version), client_request_id: crypto.randomUUID(),
+          }));
+          return;
+        }
+      }
       if (button.dataset.act === "group") {
         const data = button.dataset;
         const group = lastState.task_groups.find(g => g.id === data.id);
         if (!group || group.version !== Number(data.version)) return update();
-        if (data.op === "steer" || data.op === "reroute") return openControl(group,group.steps.find(s=>s.key===data.key),data.op);
+        if (data.op === "steer" || data.op === "reroute" || data.op === "follow_up") return openControl(group,group.steps.find(s=>s.key===data.key),data.op);
         if(data.op==="revise_goal")return openGoal(group);
         if(data.op==="source"){
           const card=button.closest(".group-card");
@@ -1016,6 +1062,19 @@ ${centerCss}
           if(!target || !confirm("仅排除这一步？"+target.instruction.slice(0,120)+"。其他步骤继续。运行中会请求停止，不支持取消时等待远端结束。部分汇总需另行确认。"))return;
         }
         if (data.op === "edit") return openGroupForm(group);
+        if (data.op === "approve") {
+          const card = button.closest(".group-card");
+          const autonomy = card?.querySelector("[name=autonomy]")?.value;
+          await submitAction(button,"/api/task-groups/"+data.id+"/actions",JSON.stringify({
+            action:"approve", expected_version:group.version, autonomy,
+            max_starts:Number(card?.querySelector("[name=max_starts]")?.value),
+            max_added:Number(card?.querySelector("[name=max_added]")?.value),
+            allow_partial:!!card?.querySelector("[name=allow_partial]")?.checked,
+            serialize:!!card?.querySelector("[name=serialize]")?.checked,
+            client_request_id:crypto.randomUUID()
+          }));
+          return;
+        }
         if (data.op === "stop" && !confirm("停止以下未完成步骤？已完成的材料将保留，远端可能仍在运行。"+group.steps.filter(s=>!["ready","failed","stopped"].includes(s.state)).map(s=>s.instruction.slice(0,50)).join("、"))) return;
         const step = group.steps.find(s=>s.key === data.key);
         await submitAction(button,"/api/task-groups/"+data.id+"/actions",JSON.stringify({
@@ -2095,7 +2154,7 @@ ${centerCss}
     }
     function renderQuestion(card, notice) {
       const source = card.payload && card.payload.source;
-      if (source !== "run" && source !== "schedule") {
+      if (source !== "run" && source !== "schedule" && source !== "group") {
         return notice + '<div class="note">这道题不能在这里回答。</div>';
       }
       const items = card.payload && card.payload.items && card.payload.items.length

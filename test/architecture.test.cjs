@@ -65,7 +65,9 @@ describe("architecture boundaries", () => {
     assert.equal(agent.includes("runObserveLoop"), true);
     assert.equal(agent.includes("runReconcileLoop"), true);
     assert.equal(agent.includes("runDeliveryLoop"), true);
+    assert.equal(agent.includes("runOrchestrationLoop"), true);
     assert.equal(agent.includes("IndependentLoop"), true);
+    assert.equal(agent.includes("this.orchestration.tick("), true);
     assert.equal(source("execution-runtime.ts").includes("DELIVERY_READ_CONCURRENCY"), true);
     assert.equal(agent.includes('lane: RuntimeLane = "read"') || agent.includes('"delivery"'), true);
   });
@@ -76,6 +78,31 @@ describe("architecture boundaries", () => {
     assert.equal(commit.includes("this.gateContext.getStore()"), true);
     assert.equal(commit.includes("owner === this.currentGate"), true);
     assert.equal(source("receipt-reconciler.ts").includes("releaseWait"), true);
+  });
+
+  it("keeps orchestration behind its facade and off the core message flow", () => {
+    const { readdirSync } = require("node:fs");
+    const modules = readdirSync(join(root, "orchestration")).filter((name) => name.endsWith(".ts"));
+    for (const name of modules) {
+      const text = source(join("orchestration", name));
+      assert.doesNotMatch(text, /from "\.\.\/agent"/, name);
+      assert.doesNotMatch(text, /^import \{[^}]*\} from "\.\.\/kernel"/m, name + " may import kernel types only");
+      assert.equal(text.includes("insertBubble("), false, name);
+      assert.equal(text.includes("updateBubble("), false, name);
+      assert.equal(text.includes("this.kernel."), false, name);
+      assert.equal(text.includes("store.task("), false, name + " reads tasks through RunReadModel");
+      assert.equal(text.includes("store.run("), false, name + " reads runs through RunReadModel");
+      assert.equal(text.includes("cardsForRun("), false, name + " reads question cards through RunReadModel");
+      assert.doesNotMatch(text, /(FROM|JOIN)\s+(tasks|runs|cards)\b/, name + " queries core execution tables");
+    }
+    for (const name of ["agent.ts", "store.ts", "message-projector.ts", "server.ts", "page.ts"]) {
+      const text = source(name);
+      assert.doesNotMatch(text, /from "\.\/orchestration\/[^"]+"/, name + " imports orchestration internals");
+      assert.doesNotMatch(text, /from "\.\/group-/, name);
+      assert.doesNotMatch(text, /(FROM|INTO|UPDATE)\s+(task_groups|group_\w+)/, name + " queries orchestration tables");
+      assert.equal(text.includes(".groups."), false, name);
+    }
+    assert.equal(source("agent.ts").includes("start_task_group"), false);
   });
 
   it("isolates incomplete records", () => {

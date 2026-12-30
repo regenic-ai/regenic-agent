@@ -378,6 +378,7 @@ export function createHttpKernel(options: {
         ...(input.context ? { context: input.context } : {}),
         ...(input.clientTools ? { client_tools: input.clientTools } : {}),
         ...(input.continue ? { continue: true } : {}),
+        ...(input.workspace ? { workspace: input.workspace } : {}),
         ...(input.origin ? { origin: input.origin } : {}),
       });
       return snapshotFrom(body);
@@ -735,6 +736,7 @@ function choiceFrom(value: unknown): ExecutorChoice | null {
     cancel: capabilities.cancel === true,
     prompts: capabilities.prompts === true,
     client_tools: capabilities.client_tools === true,
+    worktree: capabilities.worktree === true,
   };
 }
 

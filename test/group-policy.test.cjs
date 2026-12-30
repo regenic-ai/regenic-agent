@@ -1,6 +1,6 @@
 const { it } = require("node:test");
 const assert = require("node:assert/strict");
-const { classifyResult, canSummarize } = require("../dist/group-policy");
+const { classifyResult, canSummarize } = require("../dist/orchestration/policy");
 it("requires a usable current result, including after late evidence or withdrawal", () => {
   const r = { status: "completed", applied: 1, result_kind: "empty" };
   assert.equal(classifyResult(r, false).state, "syncing");

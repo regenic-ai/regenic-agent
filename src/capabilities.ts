@@ -9,6 +9,8 @@ export interface ExecutorChoice {
   cancel: boolean;
   prompts: boolean;
   client_tools: boolean;
+  /** Isolated git worktree per run. Absent or false until the kernel declares it. */
+  worktree?: boolean;
 }
 
 export function selectExecutor(

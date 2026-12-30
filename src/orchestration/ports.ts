@@ -1,0 +1,66 @@
+import type { ExecutorChoice } from "../capabilities";
+import type { InputReceipt, RunSnapshot, StartRunInput } from "../kernel";
+import type { BubbleRecord, RunRecord, TaskRecord } from "../store";
+
+/** Kernel access granted to orchestration. Every call goes through the execution runtime. */
+export interface OrchestrationHost {
+  available(executorId: string): boolean;
+  /** Whether runs on this executor may declare client tools. */
+  toolsReady(executorId: string): boolean;
+  start(request: StartRunInput): Promise<RunSnapshot>;
+  inspect(runId: string): Promise<RunSnapshot>;
+  steer(runId: string, clientRequestId: string, text: string): Promise<InputReceipt>;
+  receipt(runId: string, clientRequestId: string): Promise<InputReceipt | null>;
+  cancel(runId: string): Promise<RunSnapshot>;
+  /** Hand a started run to the observe loop. */
+  attach(run: RunSnapshot, taskId: string): void;
+  stop(taskId: string): Promise<void>;
+  closed(): boolean;
+  now(): number;
+}
+
+/** The only way orchestration writes conversation bubbles. */
+export interface AnswerPort {
+  /** Insert the agent answer, or replace its body when it already exists. */
+  publish(id: string, conversationId: string, body: string): void;
+  /** Replace the body of an existing answer. No-op when it was never published. */
+  revise(id: string, body: string): void;
+  /** Record the user-side origin of manually created or recovered work. */
+  origin(record: BubbleRecord): void;
+}
+
+/** A front turn that declared a module tool, verified by the core before routing. */
+export interface ToolTurn {
+  run: RunRecord;
+  origin: BubbleRecord;
+  callId: string;
+  executors: ExecutorChoice[];
+}
+
+/** Client tools implemented outside the core message flow. */
+export interface ToolOwner {
+  handles(name: string): boolean;
+  /** Shown when the core cannot verify the declaring front turn. */
+  readonly denied: string;
+  /**
+   * Runs inside the core transaction that also stores the receipt and
+   * returns the tool result. Throwing rolls back both.
+   */
+  apply(turn: ToolTurn, name: string, args: Record<string, unknown>): unknown;
+  /** The message to return for an expected rejection, or undefined to rethrow. */
+  rejection(error: unknown): string | undefined;
+}
+
+/** Runs whose output the core must not project or control directly. */
+export interface RunOwner {
+  owns(taskId: string | null | undefined): boolean;
+}
+
+/** Read-only execution records. Orchestration does not query tasks, runs, or cards. */
+export interface RunReadModel {
+  task(taskId: string): TaskRecord | null;
+  run(runId: string): RunRecord | null;
+  runsForTask(taskId: string): RunRecord[];
+  /** True while a question card on this run is still open. */
+  waiting(runId: string): boolean;
+}

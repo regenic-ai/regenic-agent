@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
-import type { ExecutorChoice } from "./capabilities";
-import type { Group, Step } from "./group-store";
-import type { GroupService, Input } from "./group-service";
-import { GroupError } from "./group-service";
-import type { InputReceipt, RunSnapshot } from "./kernel";
+import type { ExecutorChoice } from "../capabilities";
+import type { Group, Step } from "./store";
+import type { GroupService, Input } from "./service";
+import { GroupError } from "./service";
+import type { InputReceipt, RunSnapshot } from "../kernel";
 
 export interface ControlHost {
   steer(run: string, request: string, text: string): Promise<InputReceipt>;
@@ -24,7 +24,12 @@ type Control = {
   executor_id: string;
   retry_at: number;
 };
-type Prepare = (group: Group, step: Step) => string;
+type Prepare = (
+  group: Group,
+  step: Step,
+  prompt?: string,
+  follow?: { chainId?: string; resume?: boolean; prior?: string; result?: string },
+) => string;
 
 // One durable control per current attempt at a time. No steering or cancellation
 // may target a later attempt, even when the response arrives after a restart.
@@ -52,7 +57,7 @@ export class GroupControls {
       (g.generation > 0 && this.store.meta("replan:"+g.id)!==String(g.generation))
     )
       throw new GroupError("当前步骤已变化或进入汇总", 409);
-    const task = this.store.task(s.task_id)!;
+    const task = this.service.reads.task(s.task_id)!;
     if (
       (task.run_id ?? null) !== (body.expected_run_id ?? null) ||
       s.dispatch === "checking" ||
@@ -131,7 +136,7 @@ export class GroupControls {
   // The new spec is already durable. Keep the old attempt attached until
   // Core reports a terminal state, including after a restart or lost receipt.
   retire(g: Group, s: Step, cancel: boolean) {
-    const task = this.store.task(s.task_id!)!;
+    const task = this.service.reads.task(s.task_id!)!;
     if (s.dispatch === "queued") {
       this.db.write("UPDATE group_attempts SET dispatch='cancelled' WHERE task_id=?", s.task_id);
       this.store.updateTask(s.task_id!, { status:"stopped", status_line:"目标已调整" });
@@ -164,6 +169,10 @@ export class GroupControls {
 
   private replace(g: Group, s: Step, c: Control) {
     const spec = JSON.parse(s.spec_json);
+    const priorInstruction = typeof spec.instruction === "string" ? spec.instruction : "";
+    const rework = c.kind === "reroute" && s.step_key !== "__summary";
+    const priorResult = rework ? this.service.result(s).text?.slice(0, 1500) : undefined;
+    const chainId = rework && c.executor_id === s.executor_id ? this.service.reads.task(s.task_id!)?.chain_id : undefined;
     spec.executor_id = c.executor_id;
     if (c.kind === "revision") {
       spec.instruction += "\n用户追加要求（以此为准）：" + c.instruction;
@@ -191,7 +200,15 @@ export class GroupControls {
     const plan = JSON.parse(g.plan_json);
     plan.steps = plan.steps.map((p: { key: string }) => (p.key === s.step_key ? spec : p));
     this.db.write("UPDATE task_groups SET plan_json=? WHERE id=?", JSON.stringify(plan), g.id);
-    this.prepare(g, { ...s, executor_id: c.executor_id, spec_json: json });
+    const carried =
+      rework && (priorInstruction !== spec.instruction || priorResult)
+        ? {
+            ...(chainId ? { chainId } : {}),
+            ...(priorInstruction !== spec.instruction ? { prior: priorInstruction } : {}),
+            ...(priorResult ? { result: priorResult } : {}),
+          }
+        : undefined;
+    this.prepare(g, { ...s, executor_id: c.executor_id, spec_json: json }, undefined, carried);
     this.settle(c, c.kind === "revision" ? "revised" : "delivered");
   }
 
@@ -201,13 +218,13 @@ export class GroupControls {
     )) {
       const g = this.db.all<Group>("SELECT * FROM task_groups WHERE id=?", c.group_id)[0];
       const s = this.db.steps(g.id).find((s) => s.step_key === c.step_key);
-      const task = this.store.task(c.task_id);
+      const task = this.service.reads.task(c.task_id);
       if (g.stop_requested_at || !s || s.task_id !== c.task_id || !task || task.run_id !== c.run_id || !c.run_id) {
         this.settle(c, "discarded");
         continue;
       }
       if (this.busy.has(c.id)) continue;
-      const run = this.store.run(c.run_id);
+      const run = this.service.reads.run(c.run_id);
       const ended = run && ["completed", "failed", "cancelled"].includes(run.status);
       if (c.kind === "replan" && ended) {
         this.store.transaction(() => {
@@ -266,7 +283,7 @@ export class GroupControls {
     this.store.transaction(() => {
       const latest = this.control(c.id);
       if (latest.state !== "checking") return;
-      const task = this.store.task(c.task_id);
+      const task = this.service.reads.task(c.task_id);
       const g = this.db.all<Group>("SELECT * FROM task_groups WHERE id=?", c.group_id)[0];
       if (!task || task.run_id !== c.run_id || g.stop_requested_at) {
         this.settle(c, "discarded");

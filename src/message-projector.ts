@@ -3,6 +3,7 @@ import { activityFactId, linkedMessageId, projectEntry, sourceMessageId, statusF
 import { memoryResult, reconcileMemoryReply } from "./memory-feedback";
 import { parseStartRequest } from "./start-request";
 import type { AgentStore, BubbleRecord, RunRecord } from "./store";
+import type { RunOwner } from "./orchestration";
 
 interface Reply {
   text: string;
@@ -198,12 +199,13 @@ export function collectResults(run: RunRecord, items: RunItemView[]): { summary?
 export class MessageProjector {
   constructor(
     private readonly store: AgentStore,
+    private readonly owners: RunOwner,
     private readonly stamp: () => string,
     private readonly append: (body: string, taskId: string | null, id: string) => BubbleRecord,
   ) {}
 
   showPrimary(run: RunRecord, index: number, body: string, taskId: string | null): void {
-    if (this.store.groups.owns(run.task_id)) return;
+    if (this.owners.owns(run.task_id)) return;
     const plan = readPlan(run.more_messages);
     const legacy = run.more_messages ? null : this.store.meta(`summary_entry:${run.run_id}`);
     const entry = index === 0 ? plan.primary ?? legacy : null;
@@ -231,7 +233,7 @@ export class MessageProjector {
   }
 
   showAdditional(run: RunRecord): void {
-    if (this.store.groups.owns(run.task_id)) return;
+    if (this.owners.owns(run.task_id)) return;
     const plan = readPlan(run.more_messages);
     const prefix = `b-${run.run_id}-`;
     if (plan.messages) {
