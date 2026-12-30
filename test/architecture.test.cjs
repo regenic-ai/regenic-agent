@@ -106,6 +106,15 @@ describe("architecture boundaries", () => {
     assert.equal(source("agent.ts").includes("start_task_group"), false);
   });
 
+  it("leaves decision gates to the user", () => {
+    const { COORDINATOR_TOOL_NAMES } = require("../dist/orchestration/coordinator-tools");
+    assert.equal(COORDINATOR_TOOL_NAMES.has("resolve_gate"), false);
+    const coordinator = source(join("orchestration", "coordinator.ts"));
+    const apply = coordinator.slice(coordinator.indexOf("  apply("), coordinator.indexOf("  private gate("));
+    assert.equal(apply.includes("this.resolve("), false);
+    assert.match(coordinator, /resolver='user'/);
+  });
+
   it("isolates incomplete records", () => {
     assert.equal(source("store.ts").includes('"isolated"'), true);
   });
