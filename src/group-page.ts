@@ -1,4 +1,4 @@
-import { goalImpact } from "./group-impact";
+import { goalImpact, replacementInstruction } from "./group-impact";
 export const groupDialog = `
 <dialog id="group-dialog">
   <form id="group-form">
@@ -122,6 +122,7 @@ export const groupScript = `
     document.querySelector("#goal-close").onclick=()=>goalDialog.close();
     function openGoal(g) {
       const suggestImpact = ${goalImpact.toString()};
+      const replacement = ${replacementInstruction.toString()};
       const steps=g.steps.filter(s=>s.key!=="__summary").map(s=>({...s,label:lastState.executors.find(e=>e.id===s.executor_id)?.label||s.executor_id}));
       const target=goalForm.elements.goal;
       target.value=g.goal;
@@ -130,7 +131,7 @@ export const groupScript = `
       impact.innerHTML=steps.map((s,i)=>'<div><label><input type="checkbox" value="'+escapeAttr(s.key)+'"> '+(i+1)+'. '+escapeText(s.label)+'</label> <small></small><textarea rows="2" maxlength="2000" aria-label="步骤 '+(i+1)+'">'+escapeText(s.instruction)+'</textarea></div>').join("");
       const boxes=Array.from(impact.querySelectorAll("input"));
       const submit=goalForm.querySelector("[type=submit]");
-      const manual=new Set();
+      const manual=new Set(), edited=new Set();
       let submittingGoal=false;
       function preview(auto=false){
         const free=8-g.steps.reduce((n,s)=>n+s.attempt,0);
@@ -140,8 +141,14 @@ export const groupScript = `
           const row=box.closest("div"), pick=suggestions[i], step=steps[i];
           if((auto&&!manual.has(box))||pick.required)box.checked=pick.redo;
           box.disabled=pick.required;
-          row.querySelector("textarea").disabled=!box.checked;
-          row.querySelector("small").textContent=(states[step.state]||"")+" · "+(manual.has(box)?"手动选择":pick.reason);
+          const field=row.querySelector("textarea");
+          if(auto && !edited.has(box)){
+            const proposal=pick.redo && suggestions.filter(item=>item.redo).length===1 &&
+              replacement(g.goal,target.value,step.instruction,pick.anchor);
+            field.value=proposal||step.instruction;
+          }
+          field.disabled=!box.checked;
+          row.querySelector("small").textContent=(states[step.state]||"")+" · "+(manual.has(box)?"手动选择":pick.reason)+(box.checked&&!edited.has(box)&&field.value!==step.instruction?" · 已更新指令，请核对":"");
         });
         const count=boxes.filter(b=>b.checked).length;
         const retiring=steps.filter((s,i)=>boxes[i].checked && ["running","waiting"].includes(s.state)).map(s=>s.label);
@@ -152,7 +159,7 @@ export const groupScript = `
         submit.disabled=submittingGoal||!target.value.trim()||(!count&&target.value.trim()===g.goal)||count+1>free;
       }
       impact.onchange=e=>{if(e.target.type==="checkbox")manual.add(e.target);preview();};
-      impact.oninput=e=>{if(e.target.tagName==="TEXTAREA")manual.add(e.target.closest("div").querySelector("input"));};
+      impact.oninput=e=>{if(e.target.tagName==="TEXTAREA"){const box=e.target.closest("div").querySelector("input");manual.add(box);edited.add(box);}};
       document.querySelector("#suggest-again").onclick=()=>{manual.clear();preview(true);};
       target.oninput=()=>preview(true);
       preview();

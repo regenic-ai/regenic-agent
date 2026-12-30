@@ -124,9 +124,52 @@ export function goalImpact(
         required: false,
       };
     return {
+      anchor: hits[i],
       redo: !!hits[i],
       reason: hits[i] ? "匹配「" + hits[i] + "」" : "未匹配本次变更",
       required: false,
     };
   });
+}
+
+// Propose a replacement only for an explicit, scoped rewrite. The displayed
+// text is the actual instruction sent on confirmation. Partial edits remain
+// editable and keep the existing subject and constraints.
+export function replacementInstruction(
+  before: string,
+  after: string,
+  instruction: string,
+  anchor: string,
+) {
+  const previous = before.trim(),
+    next = after.trim();
+  if (!next.startsWith(previous) || !anchor) return;
+  const delta = next.slice(previous.length).replace(/^[，。；,;\s]+/, "");
+  const clauses = delta
+    .split(/[。；;\n]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const clause = clauses.find(
+    (c) =>
+      c.toLowerCase().includes(anchor.toLowerCase()) &&
+      /改为|替换为|改成|重写为/.test(c),
+  );
+  if (!clause) return;
+  const start = clause.toLowerCase().indexOf(anchor.toLowerCase());
+  const change = clause.slice(start);
+  // A lone new value rarely specifies a whole task. Preserve the prior
+  // assignment and ask for clarification rather than dropping its context.
+  if (!/(输出|返回|只需|仅需|请计算|请核对|请写|请列|请用|请给出)/.test(change))
+    return;
+  const constraints = instruction
+    .split(/[，,。；;\n]/)
+    .filter((c) =>
+      /禁止|不得|不允许|不对外|仅使用|仅限|只读|不外发|不用工具|不要|严禁|不可/.test(
+        c,
+      ),
+    )
+    .map((c) => c.split(/[：:]/)[0].trim())
+    .filter(Boolean);
+  const candidate = [...new Set(constraints), change].join("。");
+  if (candidate.length <= 2000) return candidate;
 }

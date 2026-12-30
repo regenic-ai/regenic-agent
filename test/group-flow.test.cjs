@@ -694,3 +694,21 @@ it("holds delivery without an origin until explicitly bound to an existing conve
   f.finish(2,"recovered");await f.poll();
   assert.equal(f.agent.store.bubble("group-answer-"+id).conversation_id,"c-target");
 });
+
+it("previews and sends the revised assignment without stale worker data, format or marker",async t=>{
+  const {replacementInstruction}=require("../dist/group-impact");
+  const old="仅使用合成数据：乙批共100项，末尾9项失败，逐项输出100行，标记 CB9，不对外发送。";
+  const goal="合计。甲批不变，乙批改为100项中失败3项，只需一行成功数和 CB9-R，不再列表。";
+  const [first,second]=goalImpact("合计",goal,[{instruction:"甲批",state:"ready",label:"DSH"},{instruction:old,state:"running",label:"Cursor"}]);
+  assert.equal(first.redo,false);
+  const revised=replacementInstruction("合计",goal,old,second.anchor);
+  assert.match(revised,/仅使用合成数据.*不对外发送.*乙批改为100项中失败3项.*CB9-R/);
+  assert.doesNotMatch(revised,/末尾9项|100行/);
+  assert.equal(replacementInstruction("合计","合计。乙批改为5",old,"乙批"),undefined);
+  const f=await fixture(t),id=f.agent.createGroup({...plan,goal:"合计",steps:[plan.steps[0],{executor_id:"b",instruction:old}]});
+  await flush();
+  await f.agent.submitGroupAction(id,{...goalChange(f),goal,instructions:{step2:revised}});
+  await f.poll();await f.poll();
+  assert.match(f.starts[2].task,/本步要求：.*失败3项.*CB9-R/);
+  assert.doesNotMatch(f.starts[2].task,/末尾9项|100行/);
+});
