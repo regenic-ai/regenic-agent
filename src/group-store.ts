@@ -1,6 +1,20 @@
 import type { DatabaseSync } from "node:sqlite";
 
+export const attemptStatusSql = `CASE
+  WHEN a.dispatch='cancelled' OR r.status='cancelled' THEN 'cancelled'
+  WHEN r.status='failed' THEN 'failed'
+  WHEN a.dispatch='queued' AND t.status='running' THEN 'queued'
+  ELSE t.status END`;
+
 const schema = `
+CREATE TABLE IF NOT EXISTS group_impact_reviews(
+ id TEXT PRIMARY KEY, group_id TEXT NOT NULL REFERENCES task_groups(id),
+ executor_id TEXT NOT NULL, context_hash TEXT NOT NULL, request_hash TEXT NOT NULL,
+ state TEXT NOT NULL, prompt TEXT, run_id TEXT, result TEXT, deadline INTEGER NOT NULL,
+ UNIQUE(group_id,request_hash)
+);
+CREATE INDEX IF NOT EXISTS gi_state ON group_impact_reviews(state);
+
 CREATE TABLE IF NOT EXISTS task_groups(
   id TEXT PRIMARY KEY NOT NULL, request_key TEXT NOT NULL UNIQUE,
   request_hash TEXT NOT NULL, receipt_json TEXT NOT NULL,
@@ -113,6 +127,10 @@ export class GroupStore {
 
   groups(): Group[] {
     return this.all<Group>("SELECT * FROM task_groups ORDER BY updated_at,id");
+  }
+
+  reviewCount(id:string) {
+    return this.all<{n:number}>("SELECT count(*) n FROM group_impact_reviews WHERE group_id=?",id)[0].n;
   }
 
   owns(taskId?: string | null): boolean {

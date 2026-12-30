@@ -721,3 +721,67 @@ it("respects explicit preservation despite shared output phrases and keeps tool 
   assert.match(revised,/禁用任何工具、搜索、命令、文件操作及外发。乙批改为300项中失败3项/);
   assert.doesNotMatch(revised,/最后9项|300行/);
 });
+
+it("projects Core cancellations in historical attempts and diagnostics without rewriting old tasks",async t=>{
+  const f=await fixture(t),id=f.agent.createGroup(plan);
+  await flush();
+  await f.agent.submitGroupAction(id,goalChange(f));
+  await f.poll();await f.poll();
+  assert.equal(f.group().steps[1].history[0].status,"cancelled");
+  assert.equal(f.agent.diagnostics().events.find(e=>e.run_id==="r1").status,"cancelled");
+  await f.restart();
+  assert.equal(f.group().steps[1].history[0].status,"cancelled");
+  assert.equal(f.group().steps[1].history[1].status,"running");
+});
+it("consults the primary in a separate scoped chain and never authorizes its own suggestion",async t=>{
+  const f=await fixture(t),id=f.agent.createGroup(plan);
+  await flush();f.finish(0,"DO-NOT-EXPORT");await f.poll();
+  const body={goal:"只复核数据的真实性",expected_version:f.group().version};
+  const report=await f.agent.reviewImpact(id,body);
+  await flush();
+  assert.equal(report.state,"active");
+  assert.equal(f.starts.length,3);
+  assert.equal(f.starts[2].executorId,"a");
+  assert.match(f.starts[2].task,/统计.*核查.*只复核数据的真实性/s);
+  assert.doesNotMatch(f.starts[2].task,/DO-NOT-EXPORT/);
+  assert.equal(f.starts[2].clientTools,undefined);
+  assert.equal((await f.agent.reviewImpact(id,body)).id,report.id);
+  await f.restart();
+  f.finish(2,'{"affected":["step2"],"reason":"需要核查"}');await f.poll();await f.poll();
+  const result=f.agent.readImpact(id,report.id);
+  assert.equal(result.state,"ready");
+  assert.deepEqual(result.affected,["step2"]);
+  assert.equal(f.group().goal,plan.goal);
+  assert.equal(f.group().impact_calls,1);
+  assert.equal(f.starts.length,3);
+  assert.equal(f.agent.diagnostics().impact_calls,1);
+  assert.ok(!f.agent.snapshot().bubbles.some(b=>b.body.includes("需要核查")));
+  await f.agent.submitGroupAction(id,{...goalChange(f),goal:body.goal});
+  assert.equal(f.agent.readImpact(id,report.id).state,"fallback");
+});
+it("falls back for a busy primary, untrusted reply, or timeout without affecting workers",async t=>{
+  const f=await fixture(t),id=f.agent.createGroup(plan);
+  await flush();
+  const suggest=goal=>f.agent.reviewImpact(id,{goal,expected_version:f.group().version});
+  await assert.rejects(suggest("改版"),/本地规则/);
+  assert.equal(f.starts.length,2);
+  f.finish(0,"ready");await f.poll();
+  const review=await suggest("改版");await flush();
+  f.finish(2,'{"affected":["step2"],"reason":"ok","action":"stop"}');
+  await f.poll();await f.poll();
+  assert.equal(f.agent.readImpact(id,review.id).state,"fallback");
+  const next=await suggest("重做核对");await flush();
+  f.advance();await f.poll();await f.poll();
+  assert.equal(f.agent.readImpact(id,next.id).state,"fallback");
+  assert.equal(f.runs[3].status,"cancelled");
+  assert.equal(f.runs[1].status,"running");
+  assert.equal(f.group().phase,"running");
+});
+it("limits advice to unique worker keys and one short explanation",()=>{
+ const {parseAdvice}=require("../dist/group-review");
+ const keys=["step1","step2"];
+ for(const affected of [["step1","step1"],["__summary"],["unknown"],null]){
+   assert.equal(parseAdvice(JSON.stringify({affected,reason:"x"}),keys),undefined);
+ }
+ assert.deepEqual(parseAdvice('{"affected":[],"reason":"只调整排版"}',keys).affected,[]);
+});

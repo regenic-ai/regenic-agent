@@ -90,7 +90,7 @@ export class GroupControls {
     }
     if (!steer || revision) {
       if (
-        steps.reduce((n, t) => n + t.current_no, 0) +
+        this.db.reviewCount(g.id)+steps.reduce((n, t) => n + t.current_no, 0) +
           this.db.all(
             "SELECT id FROM group_controls WHERE group_id=? AND kind IN ('reroute','revision') AND state IN ('pending','checking','draining')",
             g.id,
@@ -254,6 +254,8 @@ export class GroupControls {
       } else {
         const receipt = await this.host.cancel(c.run_id!);
         if (receipt.run_id !== c.run_id) throw new Error("wrong run");
+        if(!this.host.closed() && receipt.remote_stop==="unsupported")
+          this.store.setMeta("group_remote_stop:"+c.run_id,"unsupported");
         state = receipt.remote_stop === "unsupported" && c.kind!=="exclude" && c.kind!=="replan" ? "rejected" : "draining";
       }
     } catch (error) {

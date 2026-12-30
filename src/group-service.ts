@@ -2,6 +2,7 @@ import { groupRelease } from "./group-release";
 import { createHash, randomUUID } from "node:crypto";
 import type { AgentStore, BubbleRecord } from "./store";
 import type { ExecutorChoice } from "./capabilities";
+import { attemptStatusSql } from "./group-store";
 import type { Group, Step } from "./group-store";
 import { classifyResult, type Result } from "./group-policy";
 
@@ -227,6 +228,8 @@ export class GroupService {
       origin_bubble_id: g.origin_bubble_id,
       conversation_id: g.conversation_id,
       updated_at: g.updated_at,
+      impact_calls: this.db.reviewCount(g.id),
+      primary: g.parent_run_id ? this.store.run(g.parent_run_id)?.executor_id : g.executor_id,
       generation: g.generation,
       editions: this.editions(g),
       require_sources: JSON.parse(g.plan_json).require_sources === true,
@@ -249,9 +252,9 @@ export class GroupService {
         status_line: s.task_id ? this.store.task(s.task_id)?.status_line : null,
         last_activity: s.task_id ? this.store.run(this.store.task(s.task_id)?.run_id || "")?.last_item_at : null,
         history: this.db.all<{attempt_no:number;executor_id:string;run_id:string|null;status:string;created_at:string}>(
-          `SELECT a.attempt_no,a.executor_id,a.created_at,t.run_id,t.status
-           FROM group_attempts a JOIN tasks t ON t.id=a.task_id
-           WHERE a.group_id=? AND a.step_key=? ORDER BY a.attempt_no`, g.id,s.step_key),
+          `SELECT a.attempt_no,a.executor_id,a.created_at,t.run_id,${attemptStatusSql} AS status
+           FROM group_attempts a JOIN tasks t ON t.id=a.task_id LEFT JOIN runs r ON r.run_id=t.run_id
+           WHERE a.group_id=? AND a.step_key=? ORDER BY a.attempt_no`, g.id,s.step_key).map(h=>({...h,unsupported:!!h.run_id && this.store.meta("group_remote_stop:"+h.run_id)==="unsupported"})),
         control: this.db.all<{ state: string; kind: string; executor_id: string; instruction: string }>(
           "SELECT state,kind,executor_id,instruction FROM group_controls WHERE group_id=? AND step_key=? ORDER BY rowid DESC LIMIT 1",
           g.id,

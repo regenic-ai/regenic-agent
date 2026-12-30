@@ -8,7 +8,9 @@ import type { RunSnapshot, StartRunInput } from "./kernel";
 import { classifyStartFailure } from "./run-reconciler";
 import { parseStartRequest, serializeStartRequest } from "./start-request";
 
+import {ImpactReviews} from "./group-review";
 interface Host extends ControlHost {
+  inspect(id:string):Promise<RunSnapshot>;
   available(id: string): boolean;
   start(request: StartRunInput): Promise<RunSnapshot>;
   attach(snapshot: RunSnapshot, taskId: string): void;
@@ -31,12 +33,15 @@ function deliveryText(text: string): string {
 /** group_attempts is the durable dispatch queue. Never enqueue the same
  * request on the foreground bubble dispatcher or its receipt loop. */
 export class GroupLoop {
+  readonly reviews: ImpactReviews;
   private controls: GroupControls;
+  private lastAdmitted="";
   private readonly inflight = new Set<string>();
   constructor(
     private readonly service: GroupService,
     private readonly host: Host,
   ) {
+    this.reviews=new ImpactReviews(service,host);
     this.controls = new GroupControls(service, host, (g, s) => this.prepare(g, s));
   }
   private get db() {
@@ -244,7 +249,7 @@ export class GroupLoop {
       }
       return;
     }
-    if (steps.reduce((n, s) => n + s.current_no, 0) >= 8) {
+    if (this.db.reviewCount(g.id)+steps.reduce((n, s) => n + s.current_no, 0) >= 8) {
       if(retry || partial)throw new GroupError("已达到执行预算");
       return this.phase(g,"needs_decision");
     }
@@ -299,7 +304,7 @@ export class GroupLoop {
       workers.some(s=>!selected.includes(s) && this.service.result(s).state==="failed"))
       throw new GroupError("请核对启动回执，并选中失败或已排除的步骤",409);
     if(!selected.length && goal===JSON.parse(g.plan_json).goal)throw new GroupError("请修改目标或选择重做步骤");
-    if(steps.reduce((n,s)=>n+s.current_no,0)+selected.length+1>8)throw new GroupError("已达到执行预算");
+    if(this.db.reviewCount(g.id)+steps.reduce((n,s)=>n+s.current_no,0)+selected.length+1>8)throw new GroupError("已达到执行预算");
     const plan=JSON.parse(g.plan_json);
     const edits=body.instructions as Record<string,unknown> | undefined;
     for(const s of [...selected,steps.find(s=>s.step_key==="__summary")!]){
@@ -438,7 +443,7 @@ export class GroupLoop {
           s.task_id !== body.expected_task_id
         )
           throw new GroupError("步骤已变化", 409);
-        if (steps.reduce((n, t) => n + t.current_no, 0) >= 7) throw new GroupError("已达到重试预算");
+        if (this.db.reviewCount(g.id)+steps.reduce((n, t) => n + t.current_no, 0) >= 7) throw new GroupError("已达到重试预算");
         this.prepare(g, s);
         this.phase(g, "running");
       } else throw new GroupError("未知操作");
@@ -460,6 +465,8 @@ export class GroupLoop {
 
   tick(): void {
     if (this.host.closed()) return;
+    this.reviews.tick();
+    const analyses=this.reviews.active();
     this.controls.tick();
     const groups = this.db.groups().filter((g) => g.phase !== "stopped" && g.phase !== "awaiting_approval");
     for (const g of groups)
@@ -476,7 +483,11 @@ export class GroupLoop {
         for (const s of steps) if (s.step_key !== "__summary" && !s.task_id) this.prepare(g, s);
         if (steps.every((s) => s.task_id || s.step_key === "__summary")) this.advance(g, steps);
       });
-    const rows = groups.flatMap((g) =>
+    // Start the next pass after the last admitted group. Within a group
+    // preserve step order, even across a restart.
+    const last=groups.findIndex(g=>g.id===this.lastAdmitted);
+    const rotated=[...groups.slice(last+1),...groups.slice(0,last+1)];
+    const rows = rotated.flatMap((g) =>
       this.db
         .steps(g.id)
         .filter((s) => s.task_id)
@@ -505,11 +516,13 @@ export class GroupLoop {
         if (
           this.service.missingOrigin(g) ||
           !this.host.available(s.executor_id) ||
-          active.length >= 4 ||
-          active.filter((a) => a.g.id === g.id).length >= 2 ||
+          active.length+analyses.length >= 4 ||
+          analyses.some(a=>a.executor_id===s.executor_id) ||
+          active.filter((a) => a.g.id === g.id).length+analyses.filter(a=>a.group_id===g.id).length >= 2 ||
           active.some((a) => a.s.executor_id === s.executor_id)
         )
           continue;
+        this.lastAdmitted=g.id;
         active.push({ g, s });
       }
       const request = parseStartRequest(task.start_request!);

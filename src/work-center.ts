@@ -70,7 +70,7 @@ export const centerScript = `
       const ratio=n=>m.approved ? "（"+Math.round(n*100/m.approved)+"%）" : "";
       area.textContent="累计确认 "+m.approved+" 组 · 完整交付 "+m.delivered+ratio(m.delivered)+
         " · 部分交付 "+m.partial+ratio(m.partial)+" · 已停止 "+m.stopped+
-        " · 干预 "+m.interventions+" 次 · 后续尝试启动 "+m.extra_runs+" 次 · 重复运行 "+m.duplicate_runs+" · 错误路由 "+m.wrong_conversation+" · 交付耗时 P95 "+
+        " · 干预 "+m.interventions+" 次 · 主助手分析 "+m.impact_calls+" 次 · 后续尝试启动 "+m.extra_runs+" 次 · 重复运行 "+m.duplicate_runs+" · 错误路由 "+m.wrong_conversation+" · 交付耗时 P95 "+
         (m.p95_ms===null?"暂无数据":Math.ceil(m.p95_ms/1000)+" 秒");
     }catch{if(generation===metricsGeneration)area.textContent="暂时无法读取统计，请重新展开。";}
   };

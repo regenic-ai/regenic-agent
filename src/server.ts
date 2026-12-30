@@ -71,6 +71,13 @@ async function handle(
       send(response, 201, {group_id,...agent.groupDetail(group_id)});
       return;
     }
+    const impact=url.pathname.match(/^\/api\/task-groups\/([a-f0-9-]+)\/impact(?:\/([a-f0-9-]+))?$/);
+    if(impact && request.method==="POST" && !impact[2]){
+      send(response,202,await agent.reviewImpact(impact[1],body));return;
+    }
+    if(impact && request.method==="GET" && impact[2]){
+      send(response,200,agent.readImpact(impact[1],impact[2]));return;
+    }
     const detail=url.pathname.match(/^\/api\/task-groups\/([a-f0-9-]+)$/);
     if(request.method==="GET" && detail){
       send(response,200,agent.groupDetail(detail[1]));

@@ -200,11 +200,11 @@ export function replacementInstruction(
   const constraints = instruction
     .split(/[，,。；;\n]/)
     .filter((c) =>
-      /禁用|不调用|不搜索|不读写|不使用|禁止|不得|不允许|不对外|仅使用|仅限|只读|不外发|不用工具|不要|严禁|不可/.test(
+      /禁用|不调用|不搜索|不读写|不使用|禁止|不得|不允许|不对外|仅使用|仅用|仅限|只读|不外发|不用工具|不要|严禁|不可/.test(
         c,
       ),
     )
-    .map((c) => c.replace(/^(仅使用合成数据)[：:].*$/, "$1").trim())
+    .map((c) => c.replace(/^(仅使?用合成数据)[：:].*$/, "$1").trim())
     .filter(Boolean);
   const candidate = [...new Set(constraints), change].join("。");
   if (candidate.length <= 2000) return candidate;

@@ -25,7 +25,9 @@ export const groupDialog = `
 <h3>调整目标与分工</h3>
 <label>新的交付目标<textarea name="goal" rows="3" maxlength="2000" required></textarea></label>
 <p>根据目标变化自动勾选，可手动调整。未选步骤继续执行或沿用结果。新目标发给勾选的执行器与汇总方。</p>
-<div id="impact"></div><button type="button" id="suggest-again">恢复自动推荐</button><p id="cost" aria-live="polite"></p><p role="alert"></p>
+<button type="button" id="ask-primary">主助手分析影响</button>
+<small id="impact-scope"></small><p id="impact-note" role="status"></p>
+<div id="impact"></div><button type="button" id="suggest-again">使用本地推荐</button><p id="cost" aria-live="polite"></p><p role="alert"></p>
 <button type="button" id="goal-close">取消</button><button type="submit">确认重做并汇总</button>
 </form></dialog>`;
 
@@ -132,10 +134,62 @@ export const groupScript = `
       const boxes=Array.from(impact.querySelectorAll("input"));
       const submit=goalForm.querySelector("[type=submit]");
       const manual=new Set(), edited=new Set();
-      let submittingGoal=false;
+      const ask=goalForm.querySelector("#ask-primary"), note=goalForm.querySelector("#impact-note");
+      const name=lastState.executors.find(e=>e.id===g.primary)?.label||"主助手";
+      goalForm.querySelector("#impact-scope").textContent=" 将原请求、目标变化、分工和状态发给 "+name+"，计 1 次调用。";
+      let submittingGoal=false, analyzing=false, serial=0, advice=null;
+      note.textContent="本地规则预览。分析只给建议，确认后才会重做。";
+      const manualReset=()=>{serial++;analyzing=false;advice=null;note.textContent="本地规则预览";};
+      goalDialog.onclose=()=>{serial++;};
+      async function consult(){
+        const original=target.value.trim(), ticket=++serial;
+        const path="/api/task-groups/"+g.id+"/impact";
+        analyzing=true;advice=null;
+        note.textContent=name+" 正在结合上下文分析，可切回本地推荐。";
+        preview();
+        try{
+          const current=lastState.task_groups.find(v=>v.id===g.id);
+          if(!current || current.goal!==g.goal || steps.some((s,i)=>s.task_id!==current.steps[i]?.task_id))
+            throw new Error("分工已变化，请重新打开核对");
+          const started=Date.now();
+          let item;
+          while(ticket===serial && goalDialog.open){
+            const response=await fetch(item?path+"/"+item.id:path,item?{cache:"no-store",signal:AbortSignal.timeout(8000)}:{
+              method:"POST",headers:{"content-type":"application/json"},signal:AbortSignal.timeout(10000),
+              body:JSON.stringify({goal:original,expected_version:current.version})
+            });
+            const result=await response.json();
+            if(ticket!==serial||!goalDialog.open)return;
+            if(!response.ok)throw new Error(result.error?.message||"分析服务不可用");
+            item=result;
+            g={...g,impact_calls:item.calls};
+            if(item.state==="ready"){
+              const latest=lastState.task_groups.find(v=>v.id===g.id);
+              if(!latest||latest.goal!==g.goal||steps.some((s,i)=>s.task_id!==latest.steps[i]?.task_id))
+                throw new Error("计划已变化");
+              advice=item;
+              note.textContent="主助手建议 · "+name+"："+item.reason+"。已保留手动选择和必选项。";
+              break;
+            }
+            if(item.state!=="active"||Date.now()-started>46000)throw new Error("未获得有效建议");
+            await new Promise(resolve=>setTimeout(resolve,900));
+          }
+        }catch(e){
+          if(ticket===serial)note.textContent="使用本地规则 · "+e.message;
+        }finally{
+          if(ticket===serial){analyzing=false;preview(true);}
+        }
+      }
+      ask.onclick=consult;
       function preview(auto=false){
-        const free=8-g.steps.reduce((n,s)=>n+s.attempt,0);
+        const free=8-(g.impact_calls||0)-g.steps.reduce((n,s)=>n+s.attempt,0);
         const suggestions=suggestImpact(g.goal,target.value,steps);
+        ask.disabled=analyzing||submittingGoal||free<3||!target.value.trim()||target.value.trim()===g.goal;
+        if(advice)suggestions.forEach((pick,i)=>{
+          if(pick.required||pick.reason==="明确保留"||pick.reason==="共享范围变化")return;
+          pick.redo=advice.affected.includes(steps[i].key);
+          pick.reason=pick.redo?"主助手建议重做":"主助手建议保留";
+        });
         const states={running:"执行中",waiting:"等待回答",queued:"排队中",ready:"已有结果",checking:"核对启动",syncing:"同步中",failed:"失败",stopped:"已停止"};
         boxes.forEach((box,i)=>{
           const row=box.closest("div"), pick=suggestions[i], step=steps[i];
@@ -156,12 +210,12 @@ export const groupScript = `
         const warning=retiring.length?" 将请求停止 "+retiring.join("、")+"，等待结束后替换，旧结果不进入新汇总。":"";
         document.querySelector("#cost").textContent="重做 "+count+" 步，保留 "+(steps.length-count)+" 步。另需 1 次汇总，剩余 "+free+" 次调用。"+warning+(count+1>free?" 超出预算。":"");
         submit.textContent=count?"确认重做并汇总":"仅更新汇总目标";
-        submit.disabled=submittingGoal||!target.value.trim()||(!count&&target.value.trim()===g.goal)||count+1>free;
+        submit.disabled=analyzing||submittingGoal||!target.value.trim()||(!count&&target.value.trim()===g.goal)||count+1>free;
       }
       impact.onchange=e=>{if(e.target.type==="checkbox")manual.add(e.target);preview();};
       impact.oninput=e=>{if(e.target.tagName==="TEXTAREA"){const box=e.target.closest("div").querySelector("input");manual.add(box);edited.add(box);}};
-      document.querySelector("#suggest-again").onclick=()=>{manual.clear();preview(true);};
-      target.oninput=()=>preview(true);
+      document.querySelector("#suggest-again").onclick=()=>{manualReset();manual.clear();preview(true);};
+      target.oninput=()=>{manualReset();preview(true);};
       preview();
       const request=crypto.randomUUID();
       goalForm.onsubmit=async event=>{
@@ -170,15 +224,15 @@ export const groupScript = `
         if(!latest || latest.version!==g.version){
           if(latest && latest.goal===g.goal && steps.every((s,i)=>latest.steps[i]?.task_id===s.task_id) &&
             !latest.steps.some(s=>s.pending) && !["stopped","stopping"].includes(latest.phase)){
-            g=latest;
+            g={...latest,impact_calls:Math.max(g.impact_calls||0,latest.impact_calls||0)};
             steps.forEach((s,i)=>Object.assign(s,g.steps[i]));
-            preview();
+            preview(true);
             alert.textContent="进度已更新，请核对步骤状态和预算后再次确认。";
           }else alert.textContent="计划已变化，请关闭后重新打开核对。";
           return;
         }
         const selected=boxes.filter(b=>b.checked);
-        submittingGoal=true;
+        submittingGoal=true;ask.disabled=true;
         submit.disabled=true;
         try{
           await post("/api/task-groups/"+g.id+"/actions",JSON.stringify({
@@ -225,7 +279,7 @@ export const groupScript = `
       const busy = summary.task_id && ["running","checking","waiting"].includes(summary.state);
       const done=["delivered","partial"].includes(g.phase);
       const folded = foldedGroups.has(g.id) || (done && !expandedGroups.has(g.id));
-      const budget=8-g.steps.reduce((n,s)=>n+s.attempt,0);
+      const budget=8-(g.impact_calls||0)-g.steps.reduce((n,s)=>n+s.attempt,0);
       const issues=g.steps.filter(s=>s.offline||s.state==="failed"||s.state==="waiting");
       const hint=g.steps.some(s=>s.pending&&s.control?.kind==="replan")?"目标已调整，等待旧执行结束。旧结果不会纳入汇总。":g.stale?"来源有更新，请重新核对":g.review?"缺少原始证据，请复核后决定是否汇总":
         issues.map(s=>label(s.executor_id)+(s.offline?" 离线":s.state==="waiting"?" 等你回答":s.excluded?" 已排除":" 未完成")).join(" · ");
@@ -247,7 +301,7 @@ export const groupScript = `
           (s.text && s.key!=="__summary" ? '<details data-progress="group-'+g.id+'-'+s.key+'"><summary>查看结果 · '+((s.evidence||[]).some(e=>e.entry)?"有来源记录":"执行器陈述")+'</summary>'+escapeText(s.text)+'<br><small>运行 '+escapeText(s.run_id || "")+' · 第 '+s.attempt+' 次'+
             (s.evidence || []).filter(e=>e.entry).map(e=>' · '+escapeText(e.entry)+' v'+(e.revision || 0)).join("")+'</small>'+(s.source_thread_id?'<br><button type="button" class="quiet" data-act="thread" data-thread="'+escapeAttr(s.source_thread_id)+'">查看执行会话</button>':'')+'</details>'  : '')+
           (s.history?.length?'<details data-progress="attempts-'+g.id+'-'+s.key+'"><summary>尝试记录 · '+s.history.length+'</summary>'+
-            s.history.map(h=>'<small>第 '+h.attempt_no+' 次 · '+label(h.executor_id)+' · '+escapeText(({running:"运行中",done:"完成",failed:"失败",stopped:"已停止",queued:"排队中"})[h.status]||h.status)+' · '+escapeText(h.created_at.split("#")[0])+' · '+escapeText(h.run_id||"未派发")+'</small>').join("<br>")+'</details>':'')+
+            s.history.map(h=>'<small>第 '+h.attempt_no+' 次 · '+label(h.executor_id)+' · '+escapeText(({running:"运行中",done:"完成",cancelled:"已取消",failed:"失败",stopped:"已停止",queued:"排队中"})[h.status]||h.status)+' · '+escapeText(h.created_at.split("#")[0])+' · '+escapeText(h.run_id||"未派发")+(h.unsupported&&h.status==="running"?" · 远端不支持取消，仍在等待执行结束":"")+'</small>').join("<br>")+'</details>':'')+
           stepControls(g,s,action,label)+
           (budget>1 && s.key!=="__summary" && s.state==="failed" && g.phase==="needs_decision" ? action("retry","重试",s.key) : '')+'</div>').join("")+'</div>'+
         (budget>0 && !busy && g.phase==="needs_decision" && work.every(s=>s.state==="ready") ? action("retry_summary",g.review?"已复核，继续汇总":"重新汇总"):"")+

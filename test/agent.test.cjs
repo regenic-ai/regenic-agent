@@ -8518,6 +8518,21 @@ describe("personal agent", () => {
       kernel.complete(kernel.starts[base+4].returned.run_id,"第二版报告");
       await agent.poll();
       await wait(()=>chrome.evaluate("document.body.innerText.includes('第二版报告') && document.body.innerText.includes('历史交付')"));
+      await chrome.evaluate(`(() => {
+        document.querySelector('[data-op=revise_goal]').click();
+        const goal=document.querySelector('#goal-form [name=goal]');
+        goal.value='另按新的核算方法复算';
+        goal.dispatchEvent(new Event('input'));
+        document.querySelector('#ask-primary').click();
+      })()`);
+      await wait(()=>kernel.starts.length===base+6);
+      kernel.complete(kernel.starts[base+5].returned.run_id,'{"affected":["step2"],"reason":"调整第二项"}');
+      await agent.poll();
+      await wait(()=>chrome.evaluate("document.querySelector('#impact-note').textContent.includes('调整第二项')"));
+      assert.deepEqual(await chrome.evaluate("Array.from(document.querySelectorAll('#impact input'),v=>v.checked)"),[false,true]);
+      assert.equal(kernel.starts.length,base+6);
+      await chrome.evaluate("document.querySelector('#suggest-again').click()");
+      assert.ok(await chrome.evaluate("document.querySelector('#impact-note').textContent.includes('本地规则')"));
     } finally {
       await chrome?.close();
       page.closeAllConnections();

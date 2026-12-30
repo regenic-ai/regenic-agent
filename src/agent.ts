@@ -202,6 +202,7 @@ export class PersonalAgent {
     this.groups = new GroupService(this.store, () => this.stamp(), this.now);
     this.groupLoop = new GroupLoop(this.groups, {
       available: id => this.executors.some(e => e.id === id && e.interactive),
+      inspect: id => this.runtime.invoke("impact-read:"+id, () => this.kernel.getRun(id),"read"),
       start: req => this.runtime.invoke("group:"+req.clientRequestId, () => this.kernel.startRun(req), "background", req.executorId),
       attach: (run,id) => this.rememberRun(run,"task",null,id),
       stop: id => this.stopTask(id,true),
@@ -841,6 +842,12 @@ export class PersonalAgent {
     return run.items_cursor === 1 ? recent(run.last_item_at)
       : !!run.bubble_id && recent(this.store.bubble(run.bubble_id)?.created_at);
   }
+
+  async reviewImpact(id:string,body:Record<string,unknown>){
+    const catalog=await this.runtime.invoke("approve:catalog",()=>this.kernel.listExecutors(),"read");
+    return this.groupLoop.reviews.request(id,body,catalog);
+  }
+  readImpact(id:string,rid:string){return this.groupLoop.reviews.read(id,rid);}
 
   groupDetail(id:string, request?:unknown) {
     const group=this.groups.views(this.executors).find(g=>g.id===id);

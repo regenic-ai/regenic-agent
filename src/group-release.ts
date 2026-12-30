@@ -1,4 +1,5 @@
 import type { ExecutorChoice } from "./capabilities";
+import { attemptStatusSql } from "./group-store";
 import type { GroupStore } from "./group-store";
 
 /** A switch governs new admissions only. Recovery, approvals of existing
@@ -19,8 +20,8 @@ export function groupDiagnostics(db: GroupStore) {
   const groups = db.all<{id:string; phase:string; generation:number; approved_at:string; updated_at:string}>(
     "SELECT id,phase,generation,approved_at,updated_at FROM task_groups WHERE approved_at IS NOT NULL");
   const events = db.all<{group_id:string;step_key:string;attempt_no:number;run_id:string|null;created_at:string;status:string}>(
-    `SELECT a.group_id,a.step_key,a.attempt_no,t.run_id,a.created_at,t.status
-     FROM group_attempts a JOIN tasks t ON t.id=a.task_id ORDER BY a.created_at`);
+    `SELECT a.group_id,a.step_key,a.attempt_no,t.run_id,a.created_at,${attemptStatusSql} AS status
+     FROM group_attempts a JOIN tasks t ON t.id=a.task_id LEFT JOIN runs r ON r.run_id=t.run_id ORDER BY a.created_at`);
   const elapsed = groups.filter(g => ["partial","delivered"].includes(g.phase)).map(g =>
     Date.parse(g.updated_at.split("#")[0]) - Date.parse(g.approved_at.split("#")[0])
   ).filter(ms => ms >= 0).sort((a,b) => a-b);
@@ -34,6 +35,7 @@ export function groupDiagnostics(db: GroupStore) {
       JOIN runs r ON r.task_id=t.id GROUP BY t.id HAVING count(DISTINCT r.run_id)>1)`)[0].n,
     wrong_conversation: db.all<{n:number}>(`SELECT count(*) n FROM task_groups g
       JOIN bubbles b ON b.id='group-answer-'||g.id WHERE b.conversation_id IS NOT g.conversation_id`)[0].n,
+    impact_calls: db.all<{n:number}>("SELECT count(*) n FROM group_impact_reviews")[0].n,
     extra_runs: events.filter(e => e.attempt_no > 1 && e.run_id).length,
     groups: groups.map(({id,phase,generation}) => ({id,phase,generation})), events,
   };
