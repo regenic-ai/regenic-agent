@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Show kernel worktree branches on group steps, open a read-only diff, and ask the user to merge or abandon those checkouts after delivery. Keeping the checkouts leaves a later merge or abandon action on the card, and a redo after merge or abandon starts a new worktree.
+- Let the user save the kernel git workspace root from the plan card, so isolated checkouts can start. A refused worktree start now shows why.
+- Let isolated group steps edit files in their own worktree.
+- Keep worktree diffs on the delivered group card, including while the steps are folded, so the merge decision can be reviewed.
+- After a group is stopped, ask the user to merge, abandon, or keep any isolated worktrees that are still open.
 - Let auto coordination deliver partially inside the approved scope while the group is still running. A summary request with a step still missing goes back to the coordinator instead of opening an empty gate.
 - Move recovered group attempts to the new origin through the answer port, and keep worker question options in their own mail column.
 - Render worker questions with the shared question card, including any options the executor offered.

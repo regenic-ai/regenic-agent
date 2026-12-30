@@ -99,6 +99,8 @@ export interface AgentSnapshot {
   sessions: Array<{ bubble_id: string; thread_id: string; status?: string; executor_id?: string; run_id?: string; dispatched_at?: string }>;
   group_policy: ReturnType<Orchestration["policy"]> & { planners: string[] };
   task_groups: ReturnType<Orchestration["views"]>;
+  /** Kernel git checkout for worktrees. Null when this kernel cannot report it. */
+  workspace: { root: string | null; ready: boolean } | null;
   tasks: TaskRecord[];
   /** Saved schedule triggers. A row can exist without a visible reminder. */
   deliveries: DeliveryRecord[];
@@ -175,6 +177,7 @@ export class PersonalAgent {
   /** Chain reserved while a switch is loading, so messages queued then keep the new conversation. */
   private switchChain: string | null = null;
   private executors: ExecutorChoice[] = [];
+  private workspace: { root: string | null; ready: boolean } | null = null;
   private sequence = 0;
   private readonly messages: MessageProjector;
   private readonly deliveries: DeliverySync;
@@ -206,6 +209,9 @@ export class PersonalAgent {
       steer: (run, clientRequestId, text) => this.runtime.invoke("group-steer:"+clientRequestId, () => this.kernel.steerRun(run,{clientRequestId,text})),
       receipt: (run,id) => this.runtime.invoke("group-receipt:"+id, () => this.kernel.getInput(run,id), "read"),
       cancel: run => this.runtime.invoke("stop:"+run, () => this.kernel.stopRun(run)),
+      worktreeDiff: (name, cursor) => this.runtime.invoke("worktree-diff:"+name, () => this.kernel.worktreeDiff ? this.kernel.worktreeDiff(name, cursor) : Promise.reject(new Error("当前内核不能读取工作区改动")), "read"),
+      mergeWorktree: (name, input) => this.runtime.invoke("worktree-merge:"+input.client_request_id, () => this.kernel.mergeWorktree ? this.kernel.mergeWorktree(name, input) : Promise.reject(new Error("当前内核不能合并工作区"))),
+      abandonWorktree: (name, input) => this.runtime.invoke("worktree-abandon:"+input.client_request_id, () => this.kernel.abandonWorktree ? this.kernel.abandonWorktree(name, input) : Promise.reject(new Error("当前内核不能放弃工作区"))),
       closed: () => this.closed,
       now: () => this.now().getTime(),
     }, {
@@ -868,6 +874,27 @@ export class PersonalAgent {
     return this.orchestration.detail(id, this.executors, request);
   }
 
+  groupDiff(id: string, step: string, cursor?: number) {
+    return this.orchestration.diff(id, step, cursor);
+  }
+
+  async saveWorkspace(root: string): Promise<void> {
+    const path = root.trim();
+    if (!path.startsWith("/")) throw new AgentError("请填写仓库的绝对路径");
+    if (!this.kernel.putWorkspace) throw new AgentError("当前内核不能设置工作区");
+    await this.enqueue(async () => {
+      try {
+        this.workspace = await this.io("putWorkspace", () => this.kernel.putWorkspace!({ root: path }));
+      } catch (error) {
+        if (error instanceof KernelRequestError && (error.code === "invalid_config" || error.code === "invalid" || error.httpStatus === 400)) {
+          throw new AgentError("这个路径不是可用的 git 仓库");
+        }
+        throw error;
+      }
+      this.executors = await this.io("listExecutors", () => this.kernel.listExecutors());
+    });
+  }
+
   diagnostics() { return this.orchestration.diagnostics(); }
 
   private planners(primary: string) {
@@ -975,6 +1002,7 @@ export class PersonalAgent {
       group_policy: { ...this.orchestration.policy(this.executors),
         planners: this.executors.filter(e => this.toolsReady(e) && this.planners(e.id).length).map(e => e.id) },
       task_groups: this.orchestration.views(this.executors),
+      workspace: this.workspace,
       tasks: this.store.tasks().filter(t => !this.orchestration.owns(t.id)),
       deliveries: this.store.deliveries(),
       cards: cards.filter((card) => !hidden.has(card.bubble_id)).map((card) => ({
@@ -3953,11 +3981,24 @@ export class PersonalAgent {
     }
   }
 
+  private async refreshWorkspace(): Promise<void> {
+    if (!this.kernel.getWorkspace) {
+      this.workspace = null;
+      return;
+    }
+    try {
+      this.workspace = await this.io("getWorkspace", () => this.kernel.getWorkspace!(), "read");
+    } catch (error) {
+      if (error instanceof KernelRequestError && error.httpStatus === 404) this.workspace = null;
+    }
+  }
+
   private async runDispatchLoop(): Promise<void> {
     if (this.closed) return;
     await this.enqueue(async () => {
       if (this.closed) return;
       this.executors = await this.io("listExecutors", () => this.kernel.listExecutors());
+      await this.refreshWorkspace();
       this.ensureExecutor();
       await this.pump();
     });

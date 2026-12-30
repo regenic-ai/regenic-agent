@@ -429,6 +429,27 @@ export class Coordinator {
     return { status: "gate_opened" };
   }
 
+  /** After delivery or stop, ask the user to merge or abandon isolated worktrees. */
+  offerWorktree(
+    g: Group,
+    workspaces: Array<{ name: string; run_id: string; branch: string; head: string; target: string }>,
+    stopped = false,
+  ): void {
+    if (this.openGate(g.id) || !workspaces.length) return;
+    const target = workspaces[0].target || "当前分支";
+    this.gate(
+      g,
+      "worktree",
+      null,
+      (stopped
+        ? "本组已停止。独立工作区里可能还有改动。请先查看各步改动，再决定是否合并到 "
+        : "步骤已在独立工作区完成。请先查看各步改动，再决定是否合并到 ") + target + "。",
+      ["合并到 " + target, "放弃这些改动", "先保留"],
+      { action: "worktree", workspaces },
+    );
+    this.db.write("UPDATE task_groups SET version=version+1,updated_at=? WHERE id=?", this.service.stamp(), g.id);
+  }
+
   private gate(g: Group, kind: string, stepKey: string | null, question: string, options: string[], proposal: unknown) {
     this.db.write(
       "INSERT INTO group_gates(id,group_id,kind,step_key,question,options_json,proposal_json,state,created_at) VALUES(?,?,?,?,?,?,?,'open',?)",

@@ -21,6 +21,8 @@ import type {
   ScheduleToolReceipt,
   StartRunInput,
   SteerInput,
+  WorkspaceView,
+  WorktreeDiff,
   ThreadActivityFact,
   ThreadActivityPage,
   ThreadSourceMessage,
@@ -497,6 +499,44 @@ export function createHttpKernel(options: {
       const cursor = typeof body.cursor === "number" ? body.cursor : after;
       return { items, cursor };
     },
+    getWorkspace: async () => workspaceRootFrom(await call(
+      request, origin, options.personalKey, "GET", "/v1/me/workspace",
+    )),
+    putWorkspace: async (input) => workspaceRootFrom(await call(
+      request, origin, options.personalKey, "PUT", "/v1/me/workspace", input,
+    )),
+    worktreeDiff: async (name, cursor) => {
+      const query = cursor && cursor > 0 ? `?cursor=${cursor}` : "";
+      return diffFrom(await call(
+        request,
+        origin,
+        options.personalKey,
+        "GET",
+        `/v1/me/worktrees/${encodeURIComponent(name)}/diff${query}`,
+      ));
+    },
+    mergeWorktree: async (name, input) => {
+      const body = asRecord(await call(
+        request,
+        origin,
+        options.personalKey,
+        "POST",
+        `/v1/me/worktrees/${encodeURIComponent(name)}/merge`,
+        input,
+      ));
+      return { merged: true as const, head: stringField(body.head) };
+    },
+    abandonWorktree: async (name, input) => {
+      await call(
+        request,
+        origin,
+        options.personalKey,
+        "POST",
+        `/v1/me/worktrees/${encodeURIComponent(name)}/abandon`,
+        input,
+      );
+      return { abandoned: true as const };
+    },
     getRun: async (runId) => snapshotFrom(await call(
       request, origin, options.personalKey, "GET", `/v1/me/runs/${encodeURIComponent(runId)}`,
     )),
@@ -581,7 +621,7 @@ async function call(
   request: typeof fetch,
   origin: string,
   personalKey: string,
-  method: "GET" | "POST" | "PATCH",
+  method: "GET" | "POST" | "PUT" | "PATCH",
   path: string,
   payload?: unknown,
 ): Promise<unknown> {
@@ -639,6 +679,44 @@ function snapshotFrom(value: unknown): RunSnapshot {
           return call ? [call] : [];
         })
       : [],
+    ...(workspaceFrom(record.workspace) ? { workspace: workspaceFrom(record.workspace) } : {}),
+  };
+}
+
+function workspaceFrom(value: unknown): RunSnapshot["workspace"] {
+  const record = asRecord(value);
+  const path = stringField(record.path);
+  const branch = stringField(record.branch);
+  const base = stringField(record.base);
+  const head = stringField(record.head);
+  if (!path || !branch || !base || !head) return undefined;
+  const target = stringField(record.target);
+  return { path, branch, base, head, ...(target ? { target } : {}) };
+}
+
+function workspaceRootFrom(value: unknown): WorkspaceView {
+  const record = asRecord(value);
+  const root = stringField(record.root);
+  return { root: root || null, ready: record.ready === true };
+}
+
+function diffFrom(value: unknown): WorktreeDiff {
+  const record = asRecord(value);
+  return {
+    name: stringField(record.name),
+    base: stringField(record.base),
+    head: stringField(record.head),
+    files: Array.isArray(record.files)
+      ? record.files.flatMap((item) => {
+          const file = asRecord(item);
+          const path = stringField(file.path);
+          const status = stringField(file.status);
+          return path ? [{ path, status: status || "M" }] : [];
+        })
+      : [],
+    diff: typeof record.diff === "string" ? record.diff : "",
+    cursor: typeof record.cursor === "number" ? record.cursor : 0,
+    next_cursor: typeof record.next_cursor === "number" ? record.next_cursor : null,
   };
 }
 

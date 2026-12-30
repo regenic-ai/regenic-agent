@@ -21,6 +21,11 @@ export const groupDialog = `
     <label>最多新增步骤<input name="max_added" type="number" min="0" max="4" value="0"></label>
     <label><input type="checkbox" name="allow_partial"> 允许协调者在授权范围内部分交付</label>
     <label><input type="checkbox" name="serialize"> 步骤会改同一工作区，改为依次执行</label>
+    <div id="workspace-setup" hidden>
+      <p class="group-warning">当前不能隔离工作区。填写 git 仓库的绝对路径后，步骤可以在独立工作区里执行。</p>
+      <label>git 仓库路径<input name="workspace_root" maxlength="1024" placeholder="/Users/you/project" aria-label="git 仓库路径"></label>
+      <button type="button" id="save-workspace">保存工作区</button>
+    </div>
     <p>每位执行器将收到目标和自己的指令。汇总执行器会收到所有入选结果。请仅选择可信执行器，原生工具沿用其现有权限。</p>
     <p role="alert"></p>
     <button type="button" id="group-close">取消</button>
@@ -60,6 +65,22 @@ export const groupScript = `
     }
     addWorker.onclick = workerRow;
     document.querySelector("#group-close").onclick = () => dialog.close();
+    document.querySelector("#save-workspace").onclick = async () => {
+      const root = groupForm.elements.workspace_root.value.trim();
+      const alert = groupForm.querySelector("[role=alert]");
+      if (!root) {
+        alert.textContent = "请填写仓库的绝对路径";
+        return;
+      }
+      try {
+        await post("/api/workspace", JSON.stringify({ root }));
+        await update();
+        document.querySelector("#workspace-setup").hidden = !(lastState.workspace && !lastState.workspace.ready);
+        alert.textContent = lastState.workspace?.ready ? "" : "工作区仍不可用";
+      } catch (error) {
+        alert.textContent = error.message;
+      }
+    };
     document.querySelector("#group-open").onclick = () => openGroupForm(null);
     function openGroupForm(plan) {
       editingPlan = plan;
@@ -77,6 +98,7 @@ export const groupScript = `
       groupForm.elements.sources.value = "";
       groupForm.elements.acceptance.value = "";
       document.querySelector("#shared-requirements").open=false;
+      document.querySelector("#workspace-setup").hidden = !(lastState.workspace && !lastState.workspace.ready);
       groupForm.elements.summary.innerHTML = groupChoices;
       groupForm.elements.summary.value = executor.value;
       groupForm.elements.autonomy.value = plan?.autonomy === "manual" || plan?.autonomy === "auto" ? plan.autonomy : "assisted";
@@ -296,7 +318,7 @@ export const groupScript = `
           '<label>最多启动 <input name="max_starts" type="number" min="8" max="24" value="'+(g.max_starts||8)+'" aria-label="最多启动次数"></label>'+
           '<label>最多新增 <input name="max_added" type="number" min="0" max="4" value="'+(g.max_added||0)+'" aria-label="最多新增步骤"></label>'+
           '<label><input name="allow_partial" type="checkbox"'+(g.allow_partial?" checked":"")+'> 允许部分交付</label>'+
-          (g.workspace_warning?'<p class="group-warning" data-workspace-warning>当前不能隔离工作区。若这些步骤会改同一仓库，可能互相覆盖。</p><label><input name="serialize" type="checkbox"'+(g.serialize?" checked":"")+'> 改为依次执行</label>':'')+
+          (g.workspace_warning?'<p class="group-warning" data-workspace-warning>当前不能隔离工作区。若这些步骤会改同一仓库，可能互相覆盖。</p>'+(lastState.workspace&&!lastState.workspace.ready?'<label>git 仓库路径<input name="workspace_root" maxlength="1024" placeholder="/Users/you/project" aria-label="git 仓库路径"></label><button type="button" class="quiet" data-act="workspace">保存工作区</button>':'')+'<label><input name="serialize" type="checkbox"'+(g.serialize?" checked":"")+'> 改为依次执行</label>':'')+
           '<small data-plan-pace>预计 '+(work.length+1)+' 次调用，含重试和协调最多 '+(g.max_starts||8)+' 次 · '+(available ? (g.serialize || count<=1 ? '步骤将按顺序执行' : '最多同时执行两步') : '有执行器不可用，请调整分工')+(g.autonomy!=="manual"?' · 确认后协调者可在此范围内自行安排':'')+'</small><br>'+
           (available ? action("approve","确认并开始") : "")+action("edit","调整计划")+action("decline","放弃")+'</section>';
       }
@@ -304,6 +326,8 @@ export const groupScript = `
       const busy = summary.task_id && ["running","checking","waiting"].includes(summary.state);
       const done=["delivered","partial"].includes(g.phase);
       const folded = foldedGroups.has(g.id) || (done && !expandedGroups.has(g.id));
+      const trees = g.worktree_open === false ? [] : work.filter(s => s.workspace);
+      const diffControls = (s) => '<button type="button" class="quiet" data-act="group" data-id="'+g.id+'" data-version="'+g.version+'" data-op="diff" data-key="'+s.key+'">查看改动</button><pre data-diff="'+g.id+'-'+s.key+'" hidden></pre><button type="button" class="quiet" data-act="group" data-id="'+g.id+'" data-version="'+g.version+'" data-op="diff_more" data-key="'+s.key+'" hidden>继续查看改动</button>';
       const budget=(g.max_starts||8)-(g.impact_calls||0)-(g.coordinator_calls||0)-g.steps.reduce((n,s)=>n+s.attempt,0);
       const issues=g.steps.filter(s=>s.offline||(!g.holds_user&&(s.state==="failed"||s.state==="waiting")));
       const hint=g.steps.some(s=>s.pending&&s.control?.kind==="replan")?"目标已调整，等待旧执行结束。旧结果不会纳入汇总。":g.stale?"来源有更新，请重新核对":g.review?"缺少原始证据，请复核后决定是否汇总":
@@ -318,16 +342,19 @@ export const groupScript = `
         (hint?'<p class="group-warning">'+escapeText(hint)+'</p>':'')+
         (g.holds_user||g.coordinating?'<p>协调者正在处理新的事件。</p>':'')+
         (g.gate?'<div class="card group-gate" data-card="'+escapeAttr("gate-"+g.gate.id)+'" data-gate="'+escapeAttr(g.gate.id)+'" data-group="'+g.id+'" data-version="'+g.version+'">'+renderQuestion({id:"gate-"+g.gate.id,payload:g.gate.payload},"")+'</div>':'')+
+        (trees.length?'<div data-worktree-review>'+trees.map((s)=>'<div><small data-workspace>步骤 '+(work.indexOf(s)+1)+' · 工作区 · '+escapeText(s.workspace.branch)+(s.workspace.target?' · 合并到 '+escapeText(s.workspace.target):'')+'</small> '+diffControls(s)+'</div>').join("")+'</div>':'')+
         (g.activity?.length?'<details data-progress="activity-'+g.id+'"><summary>活动 · '+escapeText(g.activity.at(-1).body)+'</summary>'+(g.activity_omitted?'<small>更早的 '+g.activity_omitted+' 条已省略</small><br>':'')+g.activity.map(item=>'<small>'+escapeText((item.at||"").split("#")[0].replace("T"," ").slice(11,19))+' UTC · '+escapeText(item.body)+'</small>').join("<br>")+'</details>':'')+
         (done?'<div>第 '+g.generation+' 版 · 查看依据 '+sources+'</div>':'')+history+
         ((done||["running","needs_decision","synthesizing"].includes(g.phase))&&budget>=1&&!g.steps.some(s=>s.pending)?action("revise_goal",done?"调整目标并重做":"调整目标"):"")+
+        ((done||g.phase==="stopped")&&g.worktree_kept&&!g.gate?('<p>工作区改动仍保留。</p>'+action("review_worktree","合并或放弃改动")):"")+
         '<div class="group-rows" '+(folded?' hidden':'')+'>'+
         g.steps.filter(s=>s.key!=="__summary"||!g.revising||s.pending).map((s,i) => '<div>'+(i<work.length?(i+1)+'. ':'')+escapeText(s.instruction)+'<small> · '+label(s.executor_id)+' · '+(!s.task_id && g.phase==="stopped" ? "已取消" : (s.excluded||states[s.state]))+'</small>' +
           (!s.task_id&&s.depends_on?.length?'<small> · 依赖步骤 '+s.depends_on.join('、')+'</small>':'')+
           (s.question?'<div class="card group-question" data-card="'+escapeAttr("question-"+s.question.id)+'" data-worker-question="'+escapeAttr(s.question.id)+'" data-group="'+g.id+'" data-version="'+g.version+'">'+renderQuestion({id:"question-"+s.question.id,payload:s.question.payload},"").replace("提交回答",g.holds_user?"由我回答":"提交回答")+'</div>':'')+
           (s.offline?'<small> · 等待重新连接，尚未派发</small>':'')+
-          (s.state==="stopped"&&s.status_line?'<small> · '+escapeText(s.status_line)+'</small>':'')+
+          ((s.state==="stopped"||s.state==="failed")&&s.status_line?'<small> · '+escapeText(s.status_line)+'</small>':'')+
           (s.last_activity&&s.state==="running"&&Date.now()-Date.parse(s.last_activity.split("#")[0])>900000?'<small> · 已超过 15 分钟无进展，请核对执行器</small>':'')+
+          (s.workspace&&g.worktree_open!==false?'<br><small data-workspace>工作区 · '+escapeText(s.workspace.branch)+(s.workspace.target?' · 合并到 '+escapeText(s.workspace.target):'')+'</small>':'')+
           (s.text && s.key!=="__summary" ? '<details data-progress="group-'+g.id+'-'+s.key+'"><summary>查看结果 · '+((s.evidence||[]).some(e=>e.entry)?"有来源记录":"执行器陈述")+'</summary>'+escapeText(s.text)+'<br><small>运行 '+escapeText(s.run_id || "")+' · 第 '+s.attempt+' 次'+
             (s.evidence || []).filter(e=>e.entry).map(e=>' · '+escapeText(e.entry)+' v'+(e.revision || 0)).join("")+'</small>'+(s.artifacts?'<br><small>产物'+(s.artifacts.branch?' · '+escapeText(s.artifacts.branch):'')+(s.artifacts.files?.length?' · '+s.artifacts.files.map(escapeText).join('、'):'')+'</small>':'')+(s.source_thread_id?'<br><button type="button" class="quiet" data-act="thread" data-thread="'+escapeAttr(s.source_thread_id)+'">查看执行会话</button>':'')+'</details>'  : '')+
           (s.history?.length?'<details data-progress="attempts-'+g.id+'-'+s.key+'"><summary>尝试记录 · '+s.history.length+'</summary>'+

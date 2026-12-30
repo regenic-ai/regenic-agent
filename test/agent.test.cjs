@@ -872,6 +872,7 @@ describe("personal agent", () => {
       const workers = kernel.starts.filter((start) => start.clientTools?.some((t) => t.name === "report_result"));
       assert.equal(workers.length, 2);
       assert.match(workers[0].task, /协作步骤工具/);
+      assert.match(workers[0].task, /不要写入、外发或委派工作/);
       const runId = workers[0].returned.run_id;
       kernel.pending(runId, "report_result", { outcome: "succeeded", summary: "库存 34" });
       await agent.poll();
@@ -908,6 +909,221 @@ describe("personal agent", () => {
       await agent.poll();
       const reported = agent.snapshot().task_groups.find((item) => item.id === parallel.id).steps[0];
       assert.deepEqual(reported.artifacts, { branch: "worker/stock", files: ["inventory.md"] });
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("shows kernel worktrees, serves their diff, and merges only after the user decides", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      kernel.worktree = true;
+      await agent.poll();
+      const g = await approvedGroup(agent, kernel, [{ instruction: "改库存" }, { instruction: "改合同" }]);
+      assert.equal(g.workspace_warning, false);
+      const workers = kernel.starts.filter((start) => start.workspace);
+      assert.equal(workers.length, 2);
+      assert.equal(workers[0].workspace.name, g.id + "-step1");
+      assert.equal(workers[1].workspace.name, g.id + "-step2");
+      assert.match(workers[0].task, /可以改当前工作区里的文件/);
+      assert.equal(workers[0].task.includes("不要写入"), false);
+      kernel.complete(workers[0].returned.run_id, "已改 " + workers[0].workspace.name);
+      await agent.poll();
+      const ready = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      await agent.submitGroupAction(g.id, {
+        action: "follow_up",
+        step_key: ready.steps[0].key,
+        text: "再核对一遍库存",
+        expected_task_id: ready.steps[0].task_id,
+        expected_run_id: ready.steps[0].run_id,
+        expected_version: ready.version,
+        client_request_id: "follow-" + g.id,
+      });
+      await agent.poll();
+      const follow = kernel.starts.filter((start) => start.task.includes("本次跟进")).at(-1);
+      assert.match(follow.task, /可以改当前工作区里的文件/);
+      assert.equal(follow.task.includes("不要写入"), false);
+      kernel.complete(follow.returned.run_id, "已复核 " + workers[0].workspace.name);
+      kernel.complete(workers[1].returned.run_id, "已改 " + workers[1].workspace.name);
+      await agent.poll();
+      const summary = kernel.starts.at(-1);
+      assert.match(summary.task, /禁止外发和写入/);
+      kernel.complete(summary.returned.run_id, "汇总结论");
+      await agent.poll();
+      const delivered = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(delivered.phase, "delivered");
+      assert.equal(delivered.worktree_open, true);
+      assert.equal(delivered.steps[0].workspace.branch, "regenic/" + g.id + "-step1");
+      assert.equal(delivered.steps[0].workspace.target, "main");
+      assert.equal(delivered.gate.options[0], "合并到 main");
+      assert.match(delivered.gate.question, /请先查看各步改动/);
+      assert.match(agentPageHtml(), /data-worktree-review/);
+      const diff = await agent.groupDiff(g.id, "step1");
+      assert.match(diff.diff, /from-/);
+      assert.equal(diff.next_cursor, 200);
+      const nextDiff = await agent.groupDiff(g.id, "step1", diff.next_cursor);
+      assert.match(nextDiff.diff, /page-two/);
+      assert.equal(nextDiff.next_cursor, null);
+      await agent.submitGroupAction(g.id, {
+        action: "resolve_gate",
+        gate_id: delivered.gate.id,
+        resolution: delivered.gate.options[0],
+        expected_version: delivered.version,
+        client_request_id: "merge-" + g.id,
+      });
+      assert.equal(kernel.merges.length >= 2, true);
+      assert.equal(kernel.merges[0].target, "main");
+      assert.equal(kernel.merges[0].expected_head, "headcommit");
+      const merged = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(merged.gate, null);
+      assert.equal(merged.worktree_open, false);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("lets the user reopen a kept worktree decision and starts a new checkout after merge", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      kernel.worktree = true;
+      await agent.poll();
+      const g = await approvedGroup(agent, kernel, [{ instruction: "改库存" }, { instruction: "改合同" }]);
+      for (const start of kernel.starts.filter((item) => item.workspace && (item.workspace.name.endsWith("-step1") || item.workspace.name.endsWith("-step2")))) {
+        kernel.complete(start.returned.run_id, "已改");
+      }
+      await agent.poll();
+      kernel.complete(kernel.starts.at(-1).returned.run_id, "汇总结论");
+      await agent.poll();
+      let current = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      await agent.submitGroupAction(g.id, {
+        action: "resolve_gate",
+        gate_id: current.gate.id,
+        resolution: "先保留",
+        expected_version: current.version,
+        client_request_id: "keep-" + g.id,
+      });
+      current = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(current.gate, null);
+      assert.equal(current.worktree_kept, true);
+      assert.equal((kernel.merges ?? []).length, 0);
+      await agent.submitGroupAction(g.id, {
+        action: "review_worktree",
+        expected_version: current.version,
+        client_request_id: "review-" + g.id,
+      });
+      current = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(current.gate.options[0], "合并到 main");
+      await agent.submitGroupAction(g.id, {
+        action: "resolve_gate",
+        gate_id: current.gate.id,
+        resolution: current.gate.options[0],
+        expected_version: current.version,
+        client_request_id: "merge-kept-" + g.id,
+      });
+      current = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      await agent.submitGroupAction(g.id, {
+        action: "revise_goal",
+        goal: "再改一次库存和合同",
+        affected: ["step1", "step2"],
+        expected_version: current.version,
+        client_request_id: "redo-" + g.id,
+      });
+      await agent.poll();
+      const redo = kernel.starts.filter((start) => start.workspace?.name.includes("-r"));
+      assert.equal(redo.length >= 2, true);
+      assert.equal(redo.some((start) => start.workspace.name === g.id + "-step1"), false);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("asks to close isolated worktrees after a group is stopped", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      kernel.worktree = true;
+      await agent.poll();
+      const g = await approvedGroup(agent, kernel, [{ instruction: "改库存" }, { instruction: "改合同" }]);
+      const running = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      await agent.submitGroupAction(g.id, {
+        action: "stop",
+        expected_version: running.version,
+        client_request_id: "stop-" + g.id,
+      });
+      await agent.poll();
+      const stopped = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(stopped.phase, "stopped");
+      assert.equal(stopped.worktree_open, true);
+      assert.match(stopped.gate.question, /本组已停止/);
+      assert.equal(stopped.gate.options[1], "放弃这些改动");
+      await agent.submitGroupAction(g.id, {
+        action: "resolve_gate",
+        gate_id: stopped.gate.id,
+        resolution: "放弃这些改动",
+        expected_version: stopped.version,
+        client_request_id: "abandon-stopped-" + g.id,
+      });
+      const closed = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(closed.gate, null);
+      assert.equal(closed.worktree_open, false);
+      assert.equal((kernel.abandons ?? []).length >= 2, true);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("saves a git workspace root so isolated checkouts can start", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      kernel.workspace = { root: null, ready: false };
+      kernel.getWorkspace = async () => kernel.workspace;
+      kernel.putWorkspace = async ({ root }) => {
+        if (root !== "/tmp/repo") throw new KernelRequestError(400, "invalid_config", "root must be a git checkout");
+        kernel.workspace = { root, ready: true };
+        kernel.worktree = true;
+        return kernel.workspace;
+      };
+      await agent.poll();
+      assert.equal(agent.snapshot().workspace.ready, false);
+      await agent.postMessage("协作核查", "workspace-plan");
+      kernel.pending(kernel.starts.at(-1).returned.run_id, "start_task_group", {
+        goal: "核查结论",
+        steps: [{ instruction: "改库存" }, { instruction: "改合同" }],
+      });
+      await agent.poll();
+      const planned = agent.snapshot().task_groups.at(-1);
+      assert.equal(planned.workspace_warning, true);
+      await assert.rejects(() => agent.saveWorkspace("repo"), /绝对路径/);
+      await assert.rejects(() => agent.saveWorkspace("/tmp/not-git"), /git 仓库/);
+      await agent.saveWorkspace("/tmp/repo");
+      await agent.poll();
+      const ready = agent.snapshot();
+      assert.equal(ready.workspace.root, "/tmp/repo");
+      assert.equal(ready.workspace.ready, true);
+      const current = ready.task_groups.find((item) => item.id === planned.id);
+      assert.equal(current.workspace_warning, false);
+      agent.groupAction(planned.id, {
+        action: "approve",
+        client_request_id: "approve-" + planned.id,
+        expected_version: current.version,
+      });
+      await agent.poll();
+      assert.equal(kernel.starts.filter((start) => start.workspace).length >= 2, true);
+      assert.match(agentPageHtml(), /保存工作区/);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("shows why a worktree start was refused", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      kernel.worktree = true;
+      kernel.worktreeError = "worktree_limit";
+      await agent.poll();
+      const g = await approvedGroup(agent, kernel, [{ instruction: "改库存" }, { instruction: "改合同" }]);
+      const failed = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(failed.steps[0].state, "failed");
+      assert.equal(failed.steps[0].status_line, "同时打开的工作区已达上限");
     } finally {
       agent.close();
     }
@@ -1129,6 +1345,7 @@ describe("personal agent", () => {
       assert.equal(follow.chainId, first.chainId);
       assert.match(follow.task, /补上仓库名称/);
       assert.match(follow.task, /库存 34/);
+      assert.match(follow.task, /不要写入、外发或委派工作/);
       assert.equal(agent.snapshot().task_groups.find((item) => item.id === g.id).steps[0].state, "running");
     } finally {
       agent.close();
@@ -9561,12 +9778,26 @@ describe("kernel http client", () => {
         }]));
         return;
       }
+      if (request.url === "/v1/me/workspace" && request.method === "GET") {
+        response.end(JSON.stringify({ root: null, ready: false }));
+        return;
+      }
+      if (request.url === "/v1/me/workspace" && request.method === "PUT") {
+        let raw = "";
+        request.on("data", (chunk) => { raw += chunk; });
+        request.on("end", () => {
+          const body = JSON.parse(raw);
+          response.end(JSON.stringify({ root: body.root, ready: true }));
+        });
+        return;
+      }
       response.end(JSON.stringify({
         run_id: "run-1",
         chain_id: "front-1",
         executor_id: "inst-http",
         status: "waiting_human",
         source: { thread_id: "sess-http" },
+        workspace: { path: "/tmp/wt", branch: "regenic/g-step1", base: "aaa", head: "bbb", target: "main" },
         questions: [{
           question_id: "q_bbbbbbbbbbbbbbbbbbbbbbbb",
           prompt: {
@@ -9606,6 +9837,10 @@ describe("kernel http client", () => {
       assert.equal(run.questions[0].items[3].id, "shown");
       assert.equal(run.questions[0].items[3].read_only, true);
       assert.equal(run.source_thread_id, "sess-http");
+      assert.equal(run.workspace.branch, "regenic/g-step1");
+      assert.equal(run.workspace.target, "main");
+      assert.deepEqual(await kernel.getWorkspace(), { root: null, ready: false });
+      assert.deepEqual(await kernel.putWorkspace({ root: "/tmp/repo" }), { root: "/tmp/repo", ready: true });
     } finally {
       server.close();
     }
@@ -10533,9 +10768,10 @@ class FakeKernel {
 
   async listExecutors() {
     await this.gate("list");
+    const worktree = this.worktree === true;
     return [
-      { id: "inst-a", label: "DSH", interactive: true, steer: false, continue: false, cancel: false, prompts: true, client_tools: true },
-      { id: "inst-b", label: "Cursor", interactive: true, steer: true, continue: true, cancel: true, prompts: true, client_tools: true },
+      { id: "inst-a", label: "DSH", interactive: true, steer: false, continue: false, cancel: false, prompts: true, client_tools: true, worktree },
+      { id: "inst-b", label: "Cursor", interactive: true, steer: true, continue: true, cancel: true, prompts: true, client_tools: true, worktree },
     ];
   }
 
@@ -10573,6 +10809,9 @@ class FakeKernel {
       this.rejectNextStart = null;
       throw rejected;
     }
+    if (input.workspace && this.worktreeError) {
+      throw new KernelRequestError(409, this.worktreeError, "This repository already has 8 open worktrees.");
+    }
     const prior = this.starts.find((item) => item.clientRequestId === input.clientRequestId);
     if (prior) {
       if (prior.task !== input.task || prior.chainId !== input.chainId || prior.executorId !== input.executorId
@@ -10589,6 +10828,20 @@ class FakeKernel {
       questions: [],
       pending_calls: [],
     };
+    if (input.workspace) {
+      run.workspace = {
+        path: "/tmp/regenic-wt/" + input.workspace.name,
+        branch: "regenic/" + input.workspace.name,
+        base: "basecommit",
+        head: "headcommit",
+        target: "main",
+      };
+      this.worktrees = this.worktrees ?? new Map();
+      this.worktrees.set(input.workspace.name, {
+        ...run.workspace,
+        diff: "diff --git a/shared.txt b/shared.txt\n+from-" + input.workspace.name + "\n",
+      });
+    }
     this.runs.set(run.run_id, run);
     this.starts.push({ ...input, returned: run });
     if (this.loseNextStart) {
@@ -10641,6 +10894,48 @@ class FakeKernel {
     const items = this.itemLog.get(runId) ?? [];
     items.push(item);
     this.itemLog.set(runId, items);
+  }
+
+  async worktreeDiff(name, cursor) {
+    const tree = this.worktrees?.get(name);
+    if (!tree) {
+      const error = new Error("missing worktree");
+      error.httpStatus = 404;
+      error.code = "not_found";
+      throw error;
+    }
+    if (cursor) {
+      return {
+        name,
+        base: tree.base,
+        head: tree.head,
+        files: [],
+        diff: "+page-two\n",
+        cursor,
+        next_cursor: null,
+      };
+    }
+    return {
+      name,
+      base: tree.base,
+      head: tree.head,
+      files: [{ path: "shared.txt", status: "M" }],
+      diff: tree.diff,
+      cursor: 0,
+      next_cursor: 200,
+    };
+  }
+
+  async mergeWorktree(name, input) {
+    this.merges = this.merges ?? [];
+    this.merges.push({ name, ...input });
+    return { merged: true, head: input.expected_head };
+  }
+
+  async abandonWorktree(name, input) {
+    this.abandons = this.abandons ?? [];
+    this.abandons.push({ name, ...input });
+    return { abandoned: true };
   }
 
   async getRun(runId) {
