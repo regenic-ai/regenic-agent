@@ -712,3 +712,12 @@ it("previews and sends the revised assignment without stale worker data, format 
   assert.match(f.starts[2].task,/本步要求：.*失败3项.*CB9-R/);
   assert.doesNotMatch(f.starts[2].task,/末尾9项|100行/);
 });
+it("respects explicit preservation despite shared output phrases and keeps tool restrictions",()=>{
+  const old="仅使用合成数据，禁用任何工具、搜索、命令、文件操作及外发。乙批共300项，最后9项失败。逐项列出300行核对表。";
+  const goal="合计。甲批不变，乙批改为300项中失败3项，乙批执行器只需返回一行乙批成功数与 CB10-R，不再列表，禁止推测其他批次或计算合计。";
+  const picks=goalImpact("合计",goal,[{instruction:"计算甲批，返回一行，不得附加其他内容",label:"DSH",state:"ready"},{instruction:old,label:"Cursor",state:"running"}]);
+  assert.deepEqual(picks.map(v=>v.redo),[false,true]);
+  const revised=require("../dist/group-impact").replacementInstruction("合计",goal,old,picks[1].anchor);
+  assert.match(revised,/禁用任何工具、搜索、命令、文件操作及外发。乙批改为300项中失败3项/);
+  assert.doesNotMatch(revised,/最后9项|300行/);
+});

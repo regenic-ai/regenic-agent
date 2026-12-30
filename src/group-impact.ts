@@ -84,7 +84,41 @@ export function goalImpact(
       }
     }
   };
+  // A named replacement outweighs incidental overlap in formatting words.
+  // "甲批不变，乙批改为…返回一行" must not match 甲批 via "回一".
+  const subjects = change.split(/[，,。；;\n]/).flatMap((part) => {
+    const m = part.match(/([^，,。；;\n]+?)(?:改为|替换为|改成|重写为)/);
+    return m ? [m[1].trim()] : [];
+  });
+  const preserved = (
+    added.match(/[^，,。；;\n]+(?:不变|无需重做|保持原样|不调整|不修改)/g) || []
+  )
+    .map((s) =>
+      s
+        .replace(/(?:保持不变|不变|无需重做|保持原样|不调整|不修改)$/, "")
+        .trim(),
+    )
+    .filter((s) => s.length >= 2);
   mark(change);
+  const anchored = steps.map((s, i) =>
+    subjects.find(
+      (v) =>
+        v.length >= 2 &&
+        texts[i].includes(v) &&
+        texts.filter((t) => t.includes(v)).length === 1,
+    ),
+  );
+  const keep = steps.map((s, i) =>
+    preserved.some(
+      (v) =>
+        texts[i].includes(v) && texts.filter((t) => t.includes(v)).length === 1,
+    ),
+  );
+  if (!scope)
+    hits.forEach((_, i) => {
+      if (anchored[i]) hits[i] = anchored[i]!;
+      else if (keep[i]) hits[i] = "";
+    });
   // Ignore a shared title or executor when the user explicitly scopes the change.
   const explicit = hits.map((hit) => hit === "步骤编号");
   if (
@@ -117,6 +151,8 @@ export function goalImpact(
     if (scope) return { redo: true, reason: "共享范围变化", required: false };
     if (format)
       return { redo: false, reason: "仅改变汇总格式", required: false };
+    if (keep[i] && !hits[i])
+      return { redo: false, reason: "明确保留", required: false };
     if (!hits.some(Boolean))
       return {
         redo: true,
@@ -164,11 +200,11 @@ export function replacementInstruction(
   const constraints = instruction
     .split(/[，,。；;\n]/)
     .filter((c) =>
-      /禁止|不得|不允许|不对外|仅使用|仅限|只读|不外发|不用工具|不要|严禁|不可/.test(
+      /禁用|不调用|不搜索|不读写|不使用|禁止|不得|不允许|不对外|仅使用|仅限|只读|不外发|不用工具|不要|严禁|不可/.test(
         c,
       ),
     )
-    .map((c) => c.split(/[：:]/)[0].trim())
+    .map((c) => c.replace(/^(仅使用合成数据)[：:].*$/, "$1").trim())
     .filter(Boolean);
   const candidate = [...new Set(constraints), change].join("。");
   if (candidate.length <= 2000) return candidate;

@@ -5,6 +5,10 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0-alpha.11] - 2026-12-30
+
+- Prioritize explicit preservation over incidental formatting matches. Preserve access restrictions and scope worker responses to their assigned step.
+
 ## [0.3.0-alpha.10] - 2026-12-30
 
 - Preview explicit scoped instruction replacements and separate inherited background from the latest worker assignment.

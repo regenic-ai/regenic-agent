@@ -76,7 +76,7 @@ node --experimental-sqlite scripts/group-live.cjs dsh codex claude
 REGENIC_LIVE=1 node --experimental-sqlite scripts/group-live.cjs dsh codex claude
 ~~~
 
-回滚前先放弃所有待确认计划，再排空或确认停止活动组，备份 agent.db。旧版助手无法识别组任务归属。此预览的版本号为 0.3.0-alpha.10，尚未对外发布。
+回滚前先放弃所有待确认计划，再排空或确认停止活动组，备份 agent.db。旧版助手无法识别组任务归属。此预览的版本号为 0.3.0-alpha.11，尚未对外发布。
 
 ## 0.3.0-alpha.8 使用与灰度
 
@@ -100,7 +100,7 @@ REGENIC_LIVE=1 node --experimental-sqlite scripts/group-live.cjs dsh codex claud
 
 GET /api/task-groups/:id 查看快照和可用数。POST /api/task-groups/:id/steps/:key/actions 支持 stop、exclude、retry、reroute、steer。沿用组操作的客户端请求 ID、版本和目标校验，重复请求复用操作编号，版本冲突返回 409 与新快照。
 
-## 0.3.0-alpha.10 运行中调整目标
+## 0.3.0-alpha.11 运行中调整目标
 
 1. 在执行、等待决定或汇总期间点「调整目标」，也可从已交付卡片进入。在原目标后补充变化，例如“甲批不变，乙批失败数改为 3”。
 2. 助手在本地比较前后文本。优先看步骤编号、执行器名称和各步骤独有的词，数字变化会回看本句的对象。共享范围变化或无法定位时建议全部复核。明确只变汇总格式时可不选分支。建议不会触发模型调用或自动授权。请核对勾选项并改写有冲突的步骤指令，必要时点「恢复自动推荐」。
