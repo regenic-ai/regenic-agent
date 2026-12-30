@@ -8478,6 +8478,16 @@ describe("personal agent", () => {
       await wait(() => chrome.evaluate("!!document.querySelector('.group-card [data-fold]')"));
       await chrome.evaluate("document.querySelector('[data-fold]').click()");
       assert.equal(await chrome.evaluate("document.querySelector('.group-rows').hidden"),true);
+      assert.deepEqual(await chrome.evaluate(`(() => {
+        document.querySelector('[data-op=revise_goal]').click();
+        const form=document.querySelector('#goal-form');
+        form.elements.goal.value += '。第2步要求重新计算';
+        form.elements.goal.dispatchEvent(new Event('input'));
+        const choices=Array.from(form.querySelectorAll('input'),box=>box.checked);
+        document.querySelector('#goal-close').click();
+        return choices;
+      })()`),[false,true]);
+      assert.equal(kernel.starts.length,base+2);
       kernel.complete(kernel.starts[base].returned.run_id, "worker-a");
       kernel.complete(kernel.starts[base+1].returned.run_id, "worker-b");
       await agent.poll();

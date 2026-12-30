@@ -6,6 +6,12 @@ export const centerHtml = `
   <details id="wc-stats"><summary>协作统计</summary><div role="status" id="wc-metrics"></div></details>
   <div id="wc-list"></div>
 </dialog>
+<dialog id="receive-dialog" aria-label="恢复协作任务">
+  <form><p></p><label>接收会话<select required></select></label>
+    <p>确认后将在所选会话显示任务并恢复派发。</p>
+    <div role="alert"></div><button type="button">取消</button><button class="wc-primary" type="submit">确认恢复</button>
+  </form>
+</dialog>
 <dialog id="control-dialog" aria-label="调整步骤">
   <form id="control-form">
     <div class="wc-head"><strong></strong><button type="button" class="quiet" id="control-close" aria-label="关闭调整">×</button></div>
@@ -18,7 +24,7 @@ export const centerHtml = `
 </dialog>`;
 
 export const centerCss = `
-  #work-center,#control-dialog {color:var(--ink);background:var(--elevated);border:1px solid var(--line);padding:22px;
+  #work-center,#receive-dialog,#control-dialog {color:var(--ink);background:var(--elevated);border:1px solid var(--line);padding:22px;
     width:min(92vw,640px);max-height:85vh;border-radius:18px;box-shadow:var(--shadow-pop);overflow:auto}
   #wc-count {font-size:12px;color:var(--warn)}
   #control-dialog {width:min(92vw,460px)}
@@ -75,6 +81,10 @@ export const centerScript = `
     const title=id=>state.conversations?.find(c=>c.id===id)?.title;
     const label=id=>state.executors.find(e=>e.id===id)?.label || id;
     for(const group of state.task_groups || []){
+      if(group.missing_origin){
+        rows.push({category:"attention",status:"选择接收会话",conversation:"",group:group.id,at:group.updated_at,goal:group.goal,text:"",info:"原消息不可用，已暂停派发"});
+        continue;
+      }
       if(!title(group.conversation_id))continue;
       const steps=group.steps.filter(s=>s.key!=="__summary");
       const waiting=group.steps.some(s=>s.state==="waiting");
@@ -100,7 +110,7 @@ export const centerScript = `
       if(!bubble || !title(bubble.conversation_id))continue;
       rows.push({category:"attention",status:card.type==="send"?"待发送确认":"等你回复",conversation:bubble.conversation_id,at:bubble.created_at,goal:bubble.body||"待处理事项",card:card.id,info:"对话"});
     }
-    return rows.map(r=>({...r,title:title(r.conversation)})).sort((a,b)=>(b.at||"").localeCompare(a.at||""));
+    return rows.map(r=>({...r,title:title(r.conversation)||"待恢复"})).sort((a,b)=>(b.at||"").localeCompare(a.at||""));
   }
   const groupReadPending=new Set();
   function paintWork(state){
@@ -129,6 +139,29 @@ export const centerScript = `
   centerList.onclick=async e=>{
     const entry=e.target.closest(".wc-entry");if(!entry)return;
     const {conversation:id,group,task,cardId}=entry.dataset;
+    if(!id && group){
+      const g=lastState.task_groups.find(item=>item.id===group && item.missing_origin);
+      const targets=lastState.conversations.filter(c=>!c.archived);
+      if(!g||!targets.length)return;
+      const dialog=document.querySelector("#receive-dialog");
+      const form=dialog.querySelector("form"), select=form.querySelector("select");
+      form.querySelector("p").textContent=g.goal;
+      form.querySelector("[role=alert]").textContent="";
+      select.innerHTML='<option value="">请选择接收会话</option>'+targets.map(c=>'<option value="'+escapeAttr(c.id)+'">'+escapeText(c.title||c.id)+'</option>').join("");
+      form.querySelector("button").onclick=()=>dialog.close();
+      const key=crypto.randomUUID();
+      form.onsubmit=async event=>{
+        event.preventDefault();
+        const target=targets.find(c=>c.id===select.value);
+        if(!target)return;
+        try{
+          await post("/api/task-groups/"+group+"/actions",JSON.stringify({action:"rebind",expected_version:g.version,client_request_id:key,conversation_id:target.id}));
+          dialog.close();center.close();await update();await openChat(target.id,false);
+        }catch(err){form.querySelector("[role=alert]").textContent=err.message;}
+      };
+      dialog.showModal();
+      return;
+    }
     center.close();
     await openChat(id,false);
     if(view.id!==id)return;
@@ -174,7 +207,7 @@ export const centerScript = `
     if(s.key==="__summary")return ((g.phase==="needs_decision" && s.state==="failed") || (g.phase==="synthesizing" && s.offline)) &&
       lastState.executors.some(e=>e.interactive && e.id!==s.executor_id)?action("reroute","改投汇总",s.key):"";
     const c=s.control;
-    const note=c?'<small class="control-note">'+(c.kind==="exclude"?"停止并排除":c.kind==="revision"?"追加修订":c.kind==="steer"?"追加要求":"改投至 "+label(c.executor_id))+" · "+({pending:"等待提交",checking:"核对中",draining:"等待旧任务结束",delivered:"已受理",revised:"已安排修订",rejected:"未受理",discarded:"已取消"})[c.state]+'</small>':"";
+    const note=c?'<small class="control-note">'+(c.kind==="replan"?"调整目标":c.kind==="exclude"?"停止并排除":c.kind==="revision"?"追加修订":c.kind==="steer"?"追加要求":"改投至 "+label(c.executor_id))+" · "+({pending:"等待提交",checking:"核对中",draining:"等待旧任务结束",delivered:"已受理",revised:"已安排修订",rejected:"未受理",discarded:"已取消"})[c.state]+'</small>':"";
     if(s.pending || (g.generation&&!g.revising) || !["running","needs_decision"].includes(g.phase) || !s.task_id)return note;
     const executor=lastState.executors.find(e=>e.id===s.executor_id);
     const steer=s.state==="running" && executor?.steer && s.run_id ? action("steer","追加要求",s.key):"";

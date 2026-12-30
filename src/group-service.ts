@@ -200,6 +200,27 @@ export class GroupService {
     });
   }
 
+  missingOrigin(g:Group) {
+    return !this.store.conversation(g.conversation_id) ||
+      this.store.bubble(g.origin_bubble_id)?.conversation_id!==g.conversation_id;
+  }
+
+  rebind(g:Group, target:unknown) {
+    const conversation=typeof target==="string" && this.store.conversation(target);
+    if (!this.missingOrigin(g) || !conversation || conversation.archived ||
+        this.store.bubble("group-answer-"+g.id) || g.phase!=="needs_decision")
+      throw new GroupError("请核对任务和接收会话，已有交付不能转移",409);
+    const origin="group-origin-"+randomUUID();
+    this.store.insertBubble({
+      id:origin,conversation_id:conversation.id,role:"user",kind:"text",
+      body:"恢复协作任务 · "+JSON.parse(g.plan_json).goal,created_at:this.stamp(),
+      client_id:null,task_id:null,turn_state:"done",note:null,client_request_id:null,
+      steer_run_id:null,start_request:null,seq:null,
+    });
+    this.db.write("UPDATE task_groups SET origin_bubble_id=?,conversation_id=? WHERE id=?",origin,conversation.id,g.id);
+    this.db.write("UPDATE tasks SET origin_bubble_id=? WHERE id IN (SELECT task_id FROM group_attempts WHERE group_id=?)",origin,g.id);
+  }
+
   views(catalog: ExecutorChoice[] = []) {
     return this.db.groups().map((g) => ({
       id: g.id,
@@ -209,11 +230,12 @@ export class GroupService {
       generation: g.generation,
       editions: this.editions(g),
       require_sources: JSON.parse(g.plan_json).require_sources === true,
-      stale: !!g.generation && this.db.all("SELECT 1 FROM group_summaries WHERE group_id=? AND generation=? AND state='invalidated'",g.id,g.generation).length>0,
+      stale: this.store.meta("replan:"+g.id)!==String(g.generation) && !!g.generation && this.db.all("SELECT 1 FROM group_summaries WHERE group_id=? AND generation=? AND state='invalidated'",g.id,g.generation).length>0,
       revising: this.store.meta("replan:"+g.id)===String(g.generation),
       review: !!this.store.meta("group_review:"+g.id),
       unread: !!this.store.meta("group_unread:"+g.id),
       goal: JSON.parse(g.plan_json).goal as string,
+      missing_origin: g.phase==="needs_decision" && this.missingOrigin(g) && !this.store.bubble("group-answer-"+g.id),
       automatic: !!g.parent_run_id,
       phase: g.phase,
       version: g.version,
@@ -238,6 +260,7 @@ export class GroupService {
         pending: s.task_id ? this.pendingControl(s.task_id) : false,
         task_id: s.task_id,
         ...this.result(s),
+        source_thread_id: s.task_id ? this.store.run(this.store.task(s.task_id)?.run_id || "")?.source_thread_id : null,
         run_id: s.task_id ? this.store.task(s.task_id)?.run_id : null,
       })),
     }));

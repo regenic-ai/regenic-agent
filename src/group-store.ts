@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS group_actions(
 `;
 
 export interface Group {
+  approved_at: string | null;
   id: string;
   updated_at: string;
   parent_run_id: string | null;

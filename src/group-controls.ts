@@ -18,7 +18,7 @@ type Control = {
   step_key: string;
   task_id: string;
   run_id: string | null;
-  kind: "steer" | "reroute" | "revision" | "exclude";
+  kind: "steer" | "reroute" | "revision" | "exclude" | "replan";
   state: string;
   instruction: string;
   executor_id: string;
@@ -128,6 +128,22 @@ export class GroupControls {
     if (stage === "ready") this.replace(g, s, this.control(id));
   }
 
+  // The new spec is already durable. Keep the old attempt attached until
+  // Core reports a terminal state, including after a restart or lost receipt.
+  retire(g: Group, s: Step, cancel: boolean) {
+    const task = this.store.task(s.task_id!)!;
+    if (s.dispatch === "queued") {
+      this.db.write("UPDATE group_attempts SET dispatch='cancelled' WHERE task_id=?", s.task_id);
+      this.store.updateTask(s.task_id!, { status:"stopped", status_line:"目标已调整" });
+      return false;
+    }
+    if (!task.run_id || !["running","waiting"].includes(this.service.result(s).state)) return false;
+    this.db.write(`INSERT INTO group_controls(id,group_id,step_key,task_id,run_id,kind,state,instruction,executor_id,created_at)
+      VALUES(?,?,?,?,?,'replan',?,'目标已调整',?,?)`, "gc-"+randomUUID(),g.id,s.step_key,s.task_id,task.run_id,
+      cancel ? "pending" : "draining",s.executor_id,this.service.stamp());
+    return true;
+  }
+
   private control(id: string) {
     return this.db.all<Control>("SELECT * FROM group_controls WHERE id=?", id)[0];
   }
@@ -193,6 +209,13 @@ export class GroupControls {
       if (this.busy.has(c.id)) continue;
       const run = this.store.run(c.run_id);
       const ended = run && ["completed", "failed", "cancelled"].includes(run.status);
+      if (c.kind === "replan" && ended) {
+        this.store.transaction(() => {
+          if (s.step_key !== "__summary") this.prepare(g,s);
+          this.settle(c,"delivered");
+        });
+        continue;
+      }
       if(c.kind==="exclude" && ended){
         this.store.transaction(()=>this.exclude(c));
         continue;
@@ -231,7 +254,7 @@ export class GroupControls {
       } else {
         const receipt = await this.host.cancel(c.run_id!);
         if (receipt.run_id !== c.run_id) throw new Error("wrong run");
-        state = receipt.remote_stop === "unsupported" && c.kind!=="exclude" ? "rejected" : "draining";
+        state = receipt.remote_stop === "unsupported" && c.kind!=="exclude" && c.kind!=="replan" ? "rejected" : "draining";
       }
     } catch (error) {
       const status = (error as { httpStatus?: number }).httpStatus;
@@ -247,6 +270,7 @@ export class GroupControls {
         this.settle(c, "discarded");
         return;
       }
+      if (c.kind === "replan" && state === "rejected") state = "draining";
       if (state === "checking" || state === "pending") {
         this.db.write("UPDATE group_controls SET state=?,retry_at=? WHERE id=?", state, this.host.now() + 2500, c.id);
         return;

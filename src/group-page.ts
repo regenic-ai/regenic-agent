@@ -1,3 +1,4 @@
+import { goalImpact } from "./group-impact";
 export const groupDialog = `
 <dialog id="group-dialog">
   <form id="group-form">
@@ -23,8 +24,8 @@ export const groupDialog = `
 <dialog id="goal-dialog"><form id="goal-form">
 <h3>调整目标与分工</h3>
 <label>新的交付目标<textarea name="goal" rows="3" maxlength="2000" required></textarea></label>
-<p>选择需要重做的步骤，可修改对应指令。未选步骤沿用现有结果，新目标将发给所选执行器和汇总方。</p>
-<div id="impact"></div><p id="cost"></p><p role="alert"></p>
+<p>根据目标变化自动勾选，可手动调整。未选步骤继续执行或沿用结果。新目标发给勾选的执行器与汇总方。</p>
+<div id="impact"></div><button type="button" id="suggest-again">恢复自动推荐</button><p id="cost" aria-live="polite"></p><p role="alert"></p>
 <button type="button" id="goal-close">取消</button><button type="submit">确认重做并汇总</button>
 </form></dialog>`;
 
@@ -120,24 +121,57 @@ export const groupScript = `
     const impact=document.querySelector("#impact");
     document.querySelector("#goal-close").onclick=()=>goalDialog.close();
     function openGoal(g) {
-      const steps=g.steps.filter(s=>s.key!=="__summary");
-      const free=8-g.steps.reduce((n,s)=>n+s.attempt,0);
-      goalForm.elements.goal.value=g.goal;
-      goalForm.querySelector("[role=alert]").textContent="";
-      impact.innerHTML=steps.map((s,i)=>'<div><label><input type="checkbox" value="'+escapeAttr(s.key)+'" '+(s.state==="ready"?"":"checked disabled")+'> '+(i+1)+'. '+escapeText(lastState.executors.find(e=>e.id===s.executor_id)?.label||s.executor_id)+'</label><textarea rows="2" maxlength="2000" aria-label="步骤 '+(i+1)+'">'+escapeText(s.instruction)+'</textarea></div>').join("");
+      const suggestImpact = ${goalImpact.toString()};
+      const steps=g.steps.filter(s=>s.key!=="__summary").map(s=>({...s,label:lastState.executors.find(e=>e.id===s.executor_id)?.label||s.executor_id}));
+      const target=goalForm.elements.goal;
+      target.value=g.goal;
+      const alert=goalForm.querySelector("[role=alert]");
+      alert.textContent="";
+      impact.innerHTML=steps.map((s,i)=>'<div><label><input type="checkbox" value="'+escapeAttr(s.key)+'"> '+(i+1)+'. '+escapeText(s.label)+'</label> <small></small><textarea rows="2" maxlength="2000" aria-label="步骤 '+(i+1)+'">'+escapeText(s.instruction)+'</textarea></div>').join("");
       const boxes=Array.from(impact.querySelectorAll("input"));
       const submit=goalForm.querySelector("[type=submit]");
-      function preview(){
+      const manual=new Set();
+      let submittingGoal=false;
+      function preview(auto=false){
+        const free=8-g.steps.reduce((n,s)=>n+s.attempt,0);
+        const suggestions=suggestImpact(g.goal,target.value,steps);
+        const states={running:"执行中",waiting:"等待回答",queued:"排队中",ready:"已有结果",checking:"核对启动",syncing:"同步中",failed:"失败",stopped:"已停止"};
+        boxes.forEach((box,i)=>{
+          const row=box.closest("div"), pick=suggestions[i], step=steps[i];
+          if((auto&&!manual.has(box))||pick.required)box.checked=pick.redo;
+          box.disabled=pick.required;
+          row.querySelector("textarea").disabled=!box.checked;
+          row.querySelector("small").textContent=(states[step.state]||"")+" · "+(manual.has(box)?"手动选择":pick.reason);
+        });
         const count=boxes.filter(b=>b.checked).length;
-        boxes.forEach(b=>b.closest("div").querySelector("textarea").disabled=!b.checked);
-        document.querySelector("#cost").textContent="重做 "+count+" 步，保留 "+(steps.length-count)+" 步。另需 1 次汇总，剩余 "+free+" 次调用。";
-        submit.disabled=!count||count+1>free;
+        const retiring=steps.filter((s,i)=>boxes[i].checked && ["running","waiting"].includes(s.state)).map(s=>s.label);
+        if(g.phase==="synthesizing")retiring.push("旧汇总");
+        const warning=retiring.length?" 将请求停止 "+retiring.join("、")+"，等待结束后替换，旧结果不进入新汇总。":"";
+        document.querySelector("#cost").textContent="重做 "+count+" 步，保留 "+(steps.length-count)+" 步。另需 1 次汇总，剩余 "+free+" 次调用。"+warning+(count+1>free?" 超出预算。":"");
+        submit.textContent=count?"确认重做并汇总":"仅更新汇总目标";
+        submit.disabled=submittingGoal||!target.value.trim()||(!count&&target.value.trim()===g.goal)||count+1>free;
       }
-      impact.onchange=preview;preview();
+      impact.onchange=e=>{if(e.target.type==="checkbox")manual.add(e.target);preview();};
+      impact.oninput=e=>{if(e.target.tagName==="TEXTAREA")manual.add(e.target.closest("div").querySelector("input"));};
+      document.querySelector("#suggest-again").onclick=()=>{manual.clear();preview(true);};
+      target.oninput=()=>preview(true);
+      preview();
       const request=crypto.randomUUID();
       goalForm.onsubmit=async event=>{
         event.preventDefault();if(submit.disabled)return;
+        const latest=lastState.task_groups.find(v=>v.id===g.id);
+        if(!latest || latest.version!==g.version){
+          if(latest && latest.goal===g.goal && steps.every((s,i)=>latest.steps[i]?.task_id===s.task_id) &&
+            !latest.steps.some(s=>s.pending) && !["stopped","stopping"].includes(latest.phase)){
+            g=latest;
+            steps.forEach((s,i)=>Object.assign(s,g.steps[i]));
+            preview();
+            alert.textContent="进度已更新，请核对步骤状态和预算后再次确认。";
+          }else alert.textContent="计划已变化，请关闭后重新打开核对。";
+          return;
+        }
         const selected=boxes.filter(b=>b.checked);
+        submittingGoal=true;
         submit.disabled=true;
         try{
           await post("/api/task-groups/"+g.id+"/actions",JSON.stringify({
@@ -145,7 +179,7 @@ export const groupScript = `
             affected:selected.map(b=>b.value),instructions:Object.fromEntries(selected.map(b=>[b.value,b.closest("div").querySelector("textarea").value]))
           }));
           goalDialog.close();await update();
-        }catch(e){goalForm.querySelector("[role=alert]").textContent=e.message;preview();}
+        }catch(e){submittingGoal=false;alert.textContent=e.message;await update();preview();}
       };
       goalDialog.showModal();
     }
@@ -186,10 +220,10 @@ export const groupScript = `
       const folded = foldedGroups.has(g.id) || (done && !expandedGroups.has(g.id));
       const budget=8-g.steps.reduce((n,s)=>n+s.attempt,0);
       const issues=g.steps.filter(s=>s.offline||s.state==="failed"||s.state==="waiting");
-      const hint=g.stale?"来源有更新，请重新核对":g.review?"缺少原始证据，请复核后决定是否汇总":
+      const hint=g.steps.some(s=>s.pending&&s.control?.kind==="replan")?"目标已调整，等待旧执行结束。旧结果不会纳入汇总。":g.stale?"来源有更新，请重新核对":g.review?"缺少原始证据，请复核后决定是否汇总":
         issues.map(s=>label(s.executor_id)+(s.offline?" 离线":s.state==="waiting"?" 等你回答":s.excluded?" 已排除":" 未完成")).join(" · ");
       const sources=work.map((s,i)=>s.state==="ready"?action("source","[S"+(i+1)+"] "+label(s.executor_id),s.key):"").join("");
-      const history=(g.editions||[]).filter(v=>v.generation!==g.generation).map(v=>'<details data-progress="version-'+g.id+'-'+v.generation+'"><summary>历史交付 · 第 '+v.generation+' 版</summary>'+escapeText(v.text||"来源已变化，旧内容不可用")+'</details>').join("");
+      const history=(g.editions||[]).filter(v=>g.revising||v.generation!==g.generation).map(v=>'<details data-progress="version-'+g.id+'-'+v.generation+'"><summary>历史交付 · 第 '+v.generation+' 版</summary>'+escapeText(v.text||"来源已变化，旧内容不可用")+'</details>').join("");
       return '<section class="group-card" data-group-id="'+g.id+'"><b>协作任务 · '+phases[g.phase]+' · '+work.filter(s=>s.state==="ready").length+'/'+work.length+'</b>'+
         '<progress aria-label="可用结果" value="'+work.filter(s=>s.state==="ready").length+'" max="'+work.length+'"></progress>' +
         '<button class="quiet" type="button" data-fold="'+g.id+'" aria-expanded="'+!folded+'">'+(folded?'展开步骤':'收起步骤')+'</button>'+
@@ -197,14 +231,14 @@ export const groupScript = `
         (budget===0&&g.phase==="needs_decision"?'<p class="group-warning">调用预算已用完，请保留已有结果并停止本组。</p>':'')+
         (hint?'<p class="group-warning">'+escapeText(hint)+'</p>':'')+
         (done?'<div>第 '+g.generation+' 版 · 查看依据 '+sources+'</div>':'')+history+
-        (done&&budget>=2?action("revise_goal","调整目标并重做"):"")+
+        ((done||["running","needs_decision","synthesizing"].includes(g.phase))&&budget>=1&&!g.steps.some(s=>s.pending)?action("revise_goal",done?"调整目标并重做":"调整目标"):"")+
         '<div class="group-rows" '+(folded?' hidden':'')+'>'+
-        g.steps.map((s,i) => '<div>'+(i<work.length?(i+1)+'. ':'')+escapeText(s.instruction)+'<small> · '+label(s.executor_id)+' · '+(!s.task_id && g.phase==="stopped" ? "已取消" : (s.excluded||states[s.state]))+'</small>' +
+        g.steps.filter(s=>s.key!=="__summary"||!g.revising||s.pending).map((s,i) => '<div>'+(i<work.length?(i+1)+'. ':'')+escapeText(s.instruction)+'<small> · '+label(s.executor_id)+' · '+(!s.task_id && g.phase==="stopped" ? "已取消" : (s.excluded||states[s.state]))+'</small>' +
           (s.offline?'<small> · 等待重新连接，尚未派发</small>':'')+
           (s.state==="stopped"&&s.status_line?'<small> · '+escapeText(s.status_line)+'</small>':'')+
           (s.last_activity&&s.state==="running"&&Date.now()-Date.parse(s.last_activity.split("#")[0])>900000?'<small> · 已超过 15 分钟无进展，请核对执行器</small>':'')+
           (s.text && s.key!=="__summary" ? '<details data-progress="group-'+g.id+'-'+s.key+'"><summary>查看结果 · '+((s.evidence||[]).some(e=>e.entry)?"有来源记录":"执行器陈述")+'</summary>'+escapeText(s.text)+'<br><small>运行 '+escapeText(s.run_id || "")+' · 第 '+s.attempt+' 次'+
-            (s.evidence || []).filter(e=>e.entry).map(e=>' · '+escapeText(e.entry)+' v'+(e.revision || 0)).join("")+'</small></details>'  : '')+
+            (s.evidence || []).filter(e=>e.entry).map(e=>' · '+escapeText(e.entry)+' v'+(e.revision || 0)).join("")+'</small>'+(s.source_thread_id?'<br><button type="button" class="quiet" data-act="thread" data-thread="'+escapeAttr(s.source_thread_id)+'">查看执行会话</button>':'')+'</details>'  : '')+
           (s.history?.length?'<details data-progress="attempts-'+g.id+'-'+s.key+'"><summary>尝试记录 · '+s.history.length+'</summary>'+
             s.history.map(h=>'<small>第 '+h.attempt_no+' 次 · '+label(h.executor_id)+' · '+escapeText(({running:"运行中",done:"完成",failed:"失败",stopped:"已停止",queued:"排队中"})[h.status]||h.status)+' · '+escapeText(h.created_at.split("#")[0])+' · '+escapeText(h.run_id||"未派发")+'</small>').join("<br>")+'</details>':'')+
           stepControls(g,s,action,label)+

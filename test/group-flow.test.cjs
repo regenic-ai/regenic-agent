@@ -603,3 +603,94 @@ it("keeps a late completion out of the summary after exclusion", async t => {
   assert.equal(f.starts.length,3);
   assert.doesNotMatch(JSON.stringify(f.starts[2]),/LATE-DISCARD/);
 });
+
+const {goalImpact}=require("../dist/group-impact");
+it("suggests affected branches, shared scope and summary-only formatting locally",()=>{
+  const rows=[{label:"DSH",instruction:"甲批失败6项",state:"ready"},{label:"Cursor",instruction:"乙批失败5项",state:"running"}];
+  const pick=(goal,old="合计")=>goalImpact(old,goal,rows).map(v=>v.redo);
+  assert.deepEqual(pick("合计。乙批失败改为3项"),[false,true]);
+  assert.deepEqual(pick("甲批失败6项，乙批失败3项","甲批失败6项，乙批失败5项"),[false,true]);
+  assert.deepEqual(pick("合计。第1步重做"),[true,false]);
+  assert.deepEqual(pick("合计。Cursor 重新核查"),[false,true]);
+  assert.deepEqual(pick("合计。时间范围改为昨天，含乙批"),[true,true]);
+  assert.deepEqual(pick("合计。仅汇总改用表格"),[false,false]);
+  assert.deepEqual(pick("合计。甲批不变，乙批改为3项"),[false,true]);
+  assert.deepEqual(pick("合计。只改第2步，参考甲批"),[false,true]);
+  assert.deepEqual(pick("其他任务"),[true,true]);
+});
+
+function goalChange(f,affected=["step2"]){
+  return {action:"revise_goal",goal:"乙批改为3",affected,client_request_id:"live-change",expected_version:f.group().version};
+}
+it("drains a running branch across restart while its sibling finishes, ignoring late results",async t=>{
+  const f=await fixture(t),id=f.agent.createGroup(plan);
+  await flush();
+  const stopped=[];
+  f.kernel.stopRun=async rid=>{stopped.push(rid);return {...await f.kernel.getRun(rid),remote_stop:"requested"}};
+  const op=goalChange(f);
+  await f.agent.submitGroupAction(id,op);await flush();
+  assert.deepEqual(stopped,["r1"]);
+  assert.equal(f.group().steps[1].pending,true);
+  f.finish(0,"REUSE");await f.poll();
+  await f.restart();
+  await f.agent.submitGroupAction(id,op);
+  assert.equal(f.starts.length,2);
+  f.finish(1,"OBSOLETE");await f.poll();await f.poll();
+  assert.equal(f.starts.length,3);
+  assert.match(f.starts[2].task,/乙批改为3/);
+  assert.equal(f.group().steps[0].attempt,1);
+  f.finish(2,"NEW");await f.poll();await f.poll();
+  assert.equal(f.starts.length,4);
+  assert.match(f.starts[3].task,/REUSE.*NEW/s);
+  assert.doesNotMatch(f.starts[3].task,/OBSOLETE/);
+  f.finish(3,"DONE");await f.poll();
+  assert.equal(f.group().phase,"delivered");
+});
+it("does not publish the old in-flight summary when only the reporting goal changes",async t=>{
+  const f=await fixture(t),id=f.agent.createGroup(plan);
+  await flush();f.finish(0,"first");f.finish(1,"second");await f.poll();
+  f.kernel.stopRun=async rid=>({...await f.kernel.getRun(rid),remote_stop:"unsupported"});
+  await f.agent.submitGroupAction(id,{...goalChange(f,[]),goal:"仅汇总改用表格"});await flush();
+  f.finish(2,"BAD-SUMMARY");await f.poll();await f.poll();
+  assert.equal(f.starts.length,4);
+  assert.match(f.starts[3].task,/仅汇总改用表格.*first.*second/s);
+  assert.ok(!f.agent.snapshot().bubbles.some(b=>b.body.includes("BAD-SUMMARY")));
+  f.finish(3,"NEW-SUMMARY");await f.poll();
+  assert.equal(f.group().editions.length,1);
+  assert.equal(f.group().phase,"delivered");
+});
+it("replaces a queued step before dispatch without interrupting the running step",async t=>{
+  const f=await fixture(t),id=f.agent.createGroup({...plan,steps:plan.steps.map(s=>({...s,executor_id:"a"}))});
+  await flush();await f.agent.submitGroupAction(id,goalChange(f));await flush();
+  assert.equal(f.starts.length,1);
+  f.finish(0,"first");await f.poll();await f.poll();
+  assert.equal(f.starts.length,2);
+  assert.match(f.starts[1].task,/乙批改为3/);
+  assert.equal(f.group().steps[1].history[0].run_id,null);
+});
+it("stopping during a goal transition prevents replacements",async t=>{
+  const f=await fixture(t),id=f.agent.createGroup(plan);
+  await flush();
+  await f.agent.submitGroupAction(id,goalChange(f,["step1","step2"]));
+  f.action("stop");
+  await f.poll();await f.poll();
+  assert.equal(f.starts.length,2);
+  assert.equal(f.group().phase,"stopped");
+});
+it("holds delivery without an origin until explicitly bound to an existing conversation",async t=>{
+  const f=await fixture(t),id=f.agent.createGroup(plan);
+  await flush();
+  const db=f.agent.store.groups;
+  const bind=()=>({action:"rebind",conversation_id:"c-target",expected_version:f.group().version,client_request_id:"bind"});
+  f.agent.store.ensureConversation("c-target",new Date().toISOString());
+  assert.throws(()=>f.agent.groupAction(id,bind()),/核对/);
+  db.write("UPDATE task_groups SET origin_bubble_id='missing' WHERE id=?",id);
+  f.finish(0,"one");f.finish(1,"two");await f.poll();
+  assert.equal(f.starts.length,2);
+  assert.equal(f.group().missing_origin,true);
+  assert.throws(()=>f.agent.groupAction(id,{...bind(),conversation_id:"missing"}),/核对/);
+  f.agent.groupAction(id,bind());await flush();
+  assert.equal(f.starts.length,3);
+  f.finish(2,"recovered");await f.poll();
+  assert.equal(f.agent.store.bubble("group-answer-"+id).conversation_id,"c-target");
+});
