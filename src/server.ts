@@ -1,3 +1,4 @@
+import { GroupError } from "./group-service";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { AgentError, type PersonalAgent } from "./agent";
 import { KernelRequestError } from "./kernel";
@@ -68,7 +69,43 @@ async function handle(
       send(response, 200, agent.snapshot());
       return;
     }
+    if (request.method === "GET" && url.pathname === "/api/task-groups/diagnostics") {
+      send(response, 200, agent.diagnostics());
+      return;
+    }
     const body = request.method === "POST" ? await readJson(request) : {};
+    if (request.method === "POST" && url.pathname === "/api/task-groups") {
+      const group_id=agent.createGroup(body);
+      send(response, 201, {group_id,...agent.groupDetail(group_id)});
+      return;
+    }
+    const impact=url.pathname.match(/^\/api\/task-groups\/([a-f0-9-]+)\/impact(?:\/([a-f0-9-]+))?$/);
+    if(impact && request.method==="POST" && !impact[2]){
+      send(response,202,await agent.reviewImpact(impact[1],body));return;
+    }
+    if(impact && request.method==="GET" && impact[2]){
+      send(response,200,agent.readImpact(impact[1],impact[2]));return;
+    }
+    const detail=url.pathname.match(/^\/api\/task-groups\/([a-f0-9-]+)$/);
+    if(request.method==="GET" && detail){
+      send(response,200,agent.groupDetail(detail[1]));
+      return;
+    }
+    const group = url.pathname.match(/^\/api\/task-groups\/([a-f0-9-]+)(?:\/steps\/(step[1-4]|__summary))?\/actions$/);
+    if (request.method === "POST" && group) {
+      const step=group[2];
+      if(step && (!["retry","reroute","steer","exclude","stop"].includes(String(body.action)) ||
+        (body.step_key!==undefined && body.step_key!==step)))throw new GroupError("步骤与操作不匹配");
+      const action=step && body.action==="stop"?"stop_step":body.action;
+      try {
+        await agent.submitGroupAction(group[1],step?{...body,step_key:step,action}:body);
+        send(response,202,{accepted:true,...agent.groupDetail(group[1],body.client_request_id)});
+      } catch(error) {
+        if(!(error instanceof GroupError) || error.status!==409)throw error;
+        send(response,409,{error:{code:"group_error",message:error.message},...agent.groupDetail(group[1])});
+      }
+      return;
+    }
     const card = url.pathname.match(/^\/api\/cards\/([^/]+)\/(answer|confirm|cancel|dismiss|continue|release|leave)$/);
     if (request.method === "POST" && url.pathname === "/api/messages") {
       await agent.acceptMessages(messageList(body), stringField(body.conversation_id) || undefined, stringField(body.executor_id) || undefined);
@@ -202,6 +239,10 @@ async function handle(
     }
     send(response, 404, { error: { code: "not_found", message: "Not found" } });
   } catch (error) {
+    if (error instanceof GroupError) {
+      send(response, error.status, {error:{code:"group_error",message:error.message}});
+      return;
+    }
     if (error instanceof AgentError) {
       send(response, 400, { error: { code: "invalid", message: error.message } });
       return;

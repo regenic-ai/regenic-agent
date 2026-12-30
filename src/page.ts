@@ -118,6 +118,9 @@ const ICON_NEW = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8.5 2.5H
 const ICON_SIDE = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M6 2.8v10.4" stroke="currentColor" stroke-width="1.4"/></svg>';
 const ICON_MEMORY = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5h8a.5.5 0 0 1 .5.5v10.6a.3.3 0 0 1-.5.2L8 11l-4 2.8a.3.3 0 0 1-.5-.2V3a.5.5 0 0 1 .5-.5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
 
+import {centerHtml,centerCss,centerScript} from "./work-center";
+import { groupDialog, groupScript } from "./group-page";
+
 export function agentPageHtml(): string {
   return `<!doctype html>
 <html lang="zh">
@@ -126,7 +129,44 @@ export function agentPageHtml(): string {
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>助手</title>
   <style>
-${AGENT_PAGE_CSS}  </style>
+${AGENT_PAGE_CSS}
+${centerCss}
+    .group-warning,#goal-form [role=alert] {color:var(--warn)}
+    #goal-dialog {background:var(--elevated);color:var(--ink);border:1px solid var(--line);border-radius:16px;padding:20px;width:min(460px,85vw);max-height:83vh;overflow:auto}
+    #goal-dialog::backdrop {background:#10182055}
+    #goal-form textarea {box-sizing:border-box;display:block;width:100%;font:inherit;color:var(--ink);background:var(--bg);padding:8px;border:1px solid var(--line);border-radius:8px;margin:6px 0 12px}
+    #goal-form textarea:disabled {opacity:.6}
+    #goal-form button {padding:8px 12px;background:var(--wash);color:var(--ink);border-radius:10px}
+    #goal-form button[type=submit] {float:right;color:var(--bg);background:var(--ink)}
+    #goal-form button:disabled {opacity:.45}
+    #group-dialog,.group-card {padding:16px;border:1px solid #8885;border-radius:14px;color:var(--ink);background:var(--elevated);overflow-wrap:anywhere}
+    #group-dialog {width:min(440px,90vw);max-height:85vh;overflow:auto;box-shadow:var(--shadow-pop)}
+    #group-form button {padding:7px 12px;border-radius:9px;color:var(--ink);background:var(--wash)}
+    #group-form button[type=submit] {color:var(--bg);background:var(--ink);float:right}
+    #group-form button:disabled {opacity:.45}
+    #group-form textarea,#group-form select {color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:9px}
+    #group-form [role=alert] {color:var(--warn)}
+    #group-steps>div {border-top:1px solid var(--line);padding:6px 0}
+    #turn-mode {font:inherit;color:var(--ink);background:var(--wash);border:0;border-radius:8px;padding:4px;max-width:84px}
+    .group-card .group-rows>div {margin:10px 0}
+    .group-card progress {display:block;width:100%;height:6px;accent-color:var(--live);margin:10px 0}
+    .group-card.plan {padding:18px;box-shadow:var(--shadow)}
+    .group-card.plan>div {border-top:1px solid var(--line);padding-top:8px}
+    .group-card.plan p {font-size:14px;margin:8px 0}
+    .group-card.plan button {padding:7px 10px;margin:8px 4px 0 0}
+    .group-card.plan [data-op="approve"] {background:var(--ink);color:var(--bg);border-radius:9px}
+    .group-card summary {color:var(--live);cursor:pointer;font-size:13px}
+    .group-card small {color:var(--muted)}
+    #group-dialog::backdrop {background:#10182055}
+    #shared-requirements {margin:14px 0}
+    #shared-requirements summary {color:var(--live);cursor:pointer}
+    #shared-requirements input:not([type=checkbox]) {box-sizing:border-box;width:100%;padding:8px;margin-top:5px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+    #group-form textarea,#group-form select {display:block;width:100%;box-sizing:border-box;font:inherit;margin:6px 0;padding:6px}
+    #group-form label,.group-card>div {display:block;margin:10px 0}
+    #group-form p,.group-card small {font-size:13px;opacity:.8}
+    .group-card {margin:10px 0;white-space:pre-wrap}
+    .group-card details {max-height:220px;overflow:auto}
+  </style>
 </head>
 <body>
   <aside id="sidebar" aria-label="对话列表">
@@ -136,6 +176,7 @@ ${AGENT_PAGE_CSS}  </style>
     </div>
     <div class="side-scroll">
       <div class="side-list"><div class="side-item"><button data-nav="new" type="button">${ICON_NEW}<span class="item-title">新对话</span></button></div></div>
+      <div class="side-list"><div class="side-item"><button id="wc-open" data-nav="work" type="button"><svg width="18" height="18" viewBox="0 0 20 20" aria-hidden="true"><path d="M2 5h16v12H2zM7 5V2h6v3M2 10h16M9 10v2h2v-2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg><span class="item-title">工作中心</span><span id="wc-count"></span></button></div></div>
       <div class="side-label">对话</div>
       <nav class="side-list" id="threads" aria-label="对话"></nav>
       <div id="sources-section" hidden>
@@ -186,6 +227,8 @@ ${AGENT_PAGE_CSS}  </style>
       <div class="composer-bottom">
         <div class="composer-tools">
           <select id="executor" aria-label="选择执行器" hidden></select>
+          <select id="turn-mode" aria-label="任务模式" title="选择本条消息的执行方式"><option value="auto">自动</option><option value="single">单任务</option></select>
+          <button id="group-open" class="quiet" type="button">协作</button>
           <button id="schedule-scope" class="quiet" type="button" hidden></button>
           <span id="send-wait" class="note" role="status">正在连接…</span>
         </div>
@@ -193,6 +236,8 @@ ${AGENT_PAGE_CSS}  </style>
       </div>
     </form></div>
   </div>
+  ${groupDialog}
+  ${centerHtml}
   <script>
     const retainCardChoices = ${retainCardChoices.toString()};
     const validateAnswers = ${validateAnswers.toString()};
@@ -608,6 +653,8 @@ ${AGENT_PAGE_CSS}  </style>
       feedback.textContent = message;
       feedback.hidden = !message;
     }
+    ${centerScript}
+    ${groupScript}
     async function post(path, body) {
       const response = await fetch(path, {
         method: "POST", headers: { "content-type": "application/json" },
@@ -722,6 +769,7 @@ ${AGENT_PAGE_CSS}  </style>
       }
       if (nav === "archive") {
         const id = button.dataset.id || "";
+        if((lastState.task_groups||[]).some(g=>g.conversation_id===id&&!["stopped","delivered","partial"].includes(g.phase)))return report("请先处理或停止会话中的协作任务，再归档。");
         button.disabled = true;
         await fetch("/api/conversations/" + encodeURIComponent(id) + "/archive", { method: "POST" });
         if (view.kind === "chat" && view.id === id) openChat("c-" + crypto.randomUUID(), true);
@@ -779,7 +827,7 @@ ${AGENT_PAGE_CSS}  </style>
       const text = draft.value.trim();
       if (!text || !ready) return;
       outgoing.push({
-        clientId: crypto.randomUUID(),
+        clientId: (document.querySelector("#turn-mode").value === "single" ? "single-turn-" : "") + crypto.randomUUID(),
         text,
         conversationId: view.id,
         executorId: lastState.executor_id,
@@ -948,6 +996,34 @@ ${AGENT_PAGE_CSS}  </style>
     chat.onclick = async (event) => {
       const button = event.target.closest("button[data-act]");
       if (!button) return;
+      if (button.dataset.act === "group") {
+        const data = button.dataset;
+        const group = lastState.task_groups.find(g => g.id === data.id);
+        if (!group || group.version !== Number(data.version)) return update();
+        if (data.op === "steer" || data.op === "reroute") return openControl(group,group.steps.find(s=>s.key===data.key),data.op);
+        if(data.op==="revise_goal")return openGoal(group);
+        if(data.op==="source"){
+          const card=button.closest(".group-card");
+          const rows=card.querySelector(".group-rows");
+          if(rows.hidden)card.querySelector("[data-fold]").click();
+          const source=card.querySelector('details[data-progress="group-'+group.id+'-'+data.key+'"]');
+          if(source){source.open=true;source.scrollIntoView({block:"center"});}
+          return;
+        }
+        if(group.review && ["retry_summary","partial"].includes(data.op) && !confirm("部分结果没有原始证据。确认仅依据执行器陈述继续汇总？"))return;
+        if(["exclude","stop_step"].includes(data.op)){
+          const target=group.steps.find(s=>s.key===data.key);
+          if(!target || !confirm("仅排除这一步？"+target.instruction.slice(0,120)+"。其他步骤继续。运行中会请求停止，不支持取消时等待远端结束。部分汇总需另行确认。"))return;
+        }
+        if (data.op === "edit") return openGroupForm(group);
+        if (data.op === "stop" && !confirm("停止以下未完成步骤？已完成的材料将保留，远端可能仍在运行。"+group.steps.filter(s=>!["ready","failed","stopped"].includes(s.state)).map(s=>s.instruction.slice(0,50)).join("、"))) return;
+        const step = group.steps.find(s=>s.key === data.key);
+        await submitAction(button,"/api/task-groups/"+data.id+"/actions",JSON.stringify({
+          action:data.op, expected_version:group.version, step_key:data.key, expected_task_id:step?.task_id, expected_run_id:step?.run_id,
+          client_request_id:crypto.randomUUID()
+        }));
+        return;
+      }
       if (button.dataset.act === "restore-draft") {
         const original = known.find((entry) => entry.id === button.dataset.bubble);
         if (!original || !inConversation(lastState, original)) return;
@@ -1216,6 +1292,7 @@ ${AGENT_PAGE_CSS}  </style>
     function paint() {
       const state = lastState;
       if (!state) return;
+      paintWork(state);
       const key = viewKey();
       const switched = key !== paintedView;
       const nearBottom = atLatest();
@@ -1237,6 +1314,14 @@ ${AGENT_PAGE_CSS}  </style>
       const mismatch = state.active_conversation && view.id !== state.active_conversation;
       if (!switchingAgent) executor.value = current ? current.id : "";
       executor.disabled = Boolean(switchingAgent || awaitingState || activating || mismatch);
+      const mode = document.querySelector("#turn-mode");
+      const canPlan = !state.group_policy || state.group_policy.planners.includes(current?.id);
+      mode.options[0].disabled = !canPlan;
+      mode.value = canPlan ? (mode.dataset.choice || "auto") : "single";
+      mode.disabled = executor.disabled || !canPlan;
+      mode.onchange = () => {mode.dataset.choice = mode.value;};
+      mode.title = canPlan ? "自动允许提出协作计划，单任务只使用当前执行器" : "当前执行器未开放自动规划";
+      document.querySelector("#group-open").hidden = state.group_policy?.mode === "off";
       known = state.bubbles;
       ready = !executor.disabled;
       syncSend();
@@ -1515,7 +1600,7 @@ ${AGENT_PAGE_CSS}  </style>
         const stop = task.status === "running"
           ? ' <button class="quiet" data-act="stop" data-task="' + escapeAttr(task.id) + '" type="button">停止</button>'
           : "";
-        return '<div class="task">' + escapeText(task.title) + " · " + escapeText(task.status_line || task.status) + stop + "</div>";
+        return '<div class="task" data-task-id="' + escapeAttr(task.id) + '">' + escapeText(task.title) + " · " + escapeText(task.status_line || task.status) + stop + "</div>";
       }).join("") + renderConversation(visible, state.cards, state.activities || [], state.sessions || []) + followup;
     }
     // Several accepted additions can be processed together or in successive
@@ -1610,6 +1695,7 @@ ${AGENT_PAGE_CSS}  </style>
           if (bubbles[i].projection.entry_kind !== "status") { progress = true; break; }
         }
         html += renderBubble(bubble, cards, activities, appended, progress);
+        if (bubble.role === "user") html += (lastState.task_groups || []).filter(g => g.origin_bubble_id === bubble.id).map(groupCard).join("");
         if (bubble.role === "user" && bubble.turn_state === "done") {
           const spent = turnDuration(bubble, extra, bubbles, byBubble.get(bubble.id)?.[0]?.dispatched_at);
           if (spent) html += '<div class="turn-time">用时 ' + spent + "</div>";
@@ -1887,7 +1973,10 @@ ${AGENT_PAGE_CSS}  </style>
       const source = card.type === "unresolved" && open
         ? " unresolved"
         : card.type === "session" || (!open && card.type !== "schedule") ? " settled" : "";
-      const kicker = open ? cardKicker(card) : "";
+      const owner=card.run_id && (lastState.task_groups||[]).find(g=>g.steps.some(s=>s.run_id===card.run_id));
+      const step=owner?.steps?.find(s=>s.run_id===card.run_id);
+      const attribution=step ? escapeText(owner.goal.slice(0,50)+" · "+(step.key==="__summary"?"汇总":"步骤 "+(owner.steps.indexOf(step)+1))+" · "+(lastState.executors.find(e=>e.id===step.executor_id)?.label||step.executor_id))+" · " : "";
+      const kicker = open ? attribution+cardKicker(card) : "";
       const answeredGroup = card.status === "done" && Array.isArray(card.payload?.answer)
         && card.payload.answer.filter((entry) => entry.selected?.length || entry.custom).length > 1;
       const lead = card.type === "schedule" || ((open || answeredGroup) && card.type === "question" && repeatsPrompt(card, body))

@@ -1,6 +1,6 @@
 {
   "name": "@regenic-ai/regenic-agent",
-  "version": "0.2.14",
+  "version": "0.3.0-alpha.12",
   "description": "A personal agent app for Regenic, powered by installed executors.",
   "keywords": [
     "regenic-plugin",
@@ -23,6 +23,7 @@
   "files": [
     "dist",
     "regenic-extension.json",
+    "docs/GROUP_TASKS.zh-CN.md",
     "README.md",
     "README.zh-CN.md",
     "CHANGELOG.md",

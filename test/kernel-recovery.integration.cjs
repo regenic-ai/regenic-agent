@@ -66,6 +66,8 @@ describe("sealed DSH answer through the real kernel", { skip: harness ? false : 
         message: { content: [{ type: "text", text: "补回的回答" }] },
       }));
       setRunThread(agentDir, "run-historical", threadId);
+      // Do not backdate the two CAS rows until Core has committed the start receipt.
+      await waitFor(null, () => readRunCount(agentDir) === 2);
       ageRuns(database);
       await waitForInbox(origin, "补回的回答");
       agent.close();

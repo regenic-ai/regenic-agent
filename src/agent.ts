@@ -1,3 +1,7 @@
+import { GroupLoop } from "./group-loop";
+import { groupDiagnostics, groupRelease } from "./group-release";
+import { PLAN_TOOL, plannerCatalog, plannerGuide, routePlan } from "./group-planner";
+import { GroupService, GroupError, fingerprint } from "./group-service";
 import { memoryLabel, memoryResult, recordMemoryResult } from "./memory-feedback";
 import { MemoryService, snapshotKey, type MemoryMode } from "./memory-service";
 import { CommandCommitter } from "./command-commit";
@@ -96,6 +100,8 @@ export interface AgentSnapshot {
   }>;
   /** Source session the kernel attached to a front message. Not inferred from time. */
   sessions: Array<{ bubble_id: string; thread_id: string; status?: string; executor_id?: string; run_id?: string; dispatched_at?: string }>;
+  group_policy: ReturnType<typeof groupRelease> & { planners: string[] };
+  task_groups: ReturnType<GroupService["views"]>;
   tasks: TaskRecord[];
   /** Saved schedule triggers. A row can exist without a visible reminder. */
   deliveries: DeliveryRecord[];
@@ -118,6 +124,8 @@ export interface AgentSnapshot {
  */
 export class PersonalAgent {
   private readonly dataDir: string;
+  private readonly groupLoop: GroupLoop;
+  private readonly groups: GroupService;
   private readonly store: AgentStore;
   private readonly memory: MemoryFiles;
   private readonly learned: MemoryService;
@@ -191,6 +199,19 @@ export class PersonalAgent {
     this.timeZone = options.timeZone?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai";
     this.createId = options.createId ?? randomUUID;
     this.store = new AgentStore(join(options.dataDir, "agent.db"));
+    this.groups = new GroupService(this.store, () => this.stamp(), this.now);
+    this.groupLoop = new GroupLoop(this.groups, {
+      available: id => this.executors.some(e => e.id === id && e.interactive),
+      inspect: id => this.runtime.invoke("impact-read:"+id, () => this.kernel.getRun(id),"read"),
+      start: req => this.runtime.invoke("group:"+req.clientRequestId, () => this.kernel.startRun(req), "background", req.executorId),
+      attach: (run,id) => this.rememberRun(run,"task",null,id),
+      stop: id => this.stopTask(id,true),
+      steer: (run, clientRequestId, text) => this.runtime.invoke("group-steer:"+clientRequestId, () => this.kernel.steerRun(run,{clientRequestId,text})),
+      receipt: (run,id) => this.runtime.invoke("group-receipt:"+id, () => this.kernel.getInput(run,id), "read"),
+      cancel: run => this.runtime.invoke("stop:"+run, () => this.kernel.stopRun(run)),
+      closed: () => this.closed,
+      now: () => this.now().getTime(),
+    });
     this.committer = new CommandCommitter(this.store, () => this.now());
     this.dispatchLoop = new IndependentLoop(() => this.runDispatchLoop());
     this.observeLoop = new IndependentLoop(() => this.runObserveLoop());
@@ -361,6 +382,8 @@ export class PersonalAgent {
   async archiveConversation(conversationId: string): Promise<void> {
     await this.enqueue(async () => {
       if (!this.store.conversation(conversationId)) throw new AgentError("对话不存在");
+      if(this.store.groups.all("SELECT 1 FROM task_groups WHERE conversation_id=? AND phase NOT IN ('delivered','partial','stopped')",conversationId).length)
+        throw new AgentError("请先处理或停止协作任务，再归档");
       this.store.updateConversation(conversationId, { archived: 1 });
     });
   }
@@ -456,6 +479,7 @@ export class PersonalAgent {
     await this.waitLoop(this.reconcileLoop);
     this.dispatchLoop.kick();
     await this.waitLoop(this.dispatchLoop);
+    this.groupLoop.tick();
   }
 
   async answer(cardId: string, answers: QuestionAnswer[]): Promise<void> {
@@ -713,7 +737,8 @@ export class PersonalAgent {
     return bubble;
   }
 
-  async stopTask(taskId: string): Promise<void> {
+  async stopTask(taskId: string, grouped = false): Promise<void> {
+    if (!grouped && this.store.groups.owns(taskId)) throw new AgentError("请从协作任务卡操作");
     await this.enqueue(async () => {
       const task = this.store.tasks().find((item) => item.id === taskId);
       if (!task || task.status === "stopped" || task.status === "done" || task.status === "failed" || task.status === "stopping") return;
@@ -818,6 +843,55 @@ export class PersonalAgent {
       : !!run.bubble_id && recent(this.store.bubble(run.bubble_id)?.created_at);
   }
 
+  async reviewImpact(id:string,body:Record<string,unknown>){
+    const catalog=await this.runtime.invoke("approve:catalog",()=>this.kernel.listExecutors(),"read");
+    return this.groupLoop.reviews.request(id,body,catalog);
+  }
+  readImpact(id:string,rid:string){return this.groupLoop.reviews.read(id,rid);}
+
+  groupDetail(id:string, request?:unknown) {
+    const group=this.groups.views(this.executors).find(g=>g.id===id);
+    if(!group)throw new GroupError("找不到任务",404);
+    const op=typeof request==="string" ? this.store.groups.all<{operation_id:string}>(
+      "SELECT operation_id FROM group_actions WHERE group_id=? AND client_request_id=?",id,request)[0] : undefined;
+    const steps=group.steps.filter(s=>s.key!=="__summary");
+    return {group,ready:steps.filter(s=>s.state==="ready").length,total:steps.length,...op};
+  }
+
+  diagnostics() { return groupDiagnostics(this.store.groups); }
+
+  private planners(primary: string) {
+    const policy = groupRelease(this.executors);
+    return policy.mode === "auto" && policy.allowed.includes(primary)
+      ? plannerCatalog(this.executors.filter(e => policy.allowed.includes(e.id)), primary) : [];
+  }
+
+  createGroup(body: Record<string, unknown>): string {
+    const id = this.groups.create(body, this.executors, this.userBubble("", "", null));
+    this.groupLoop.tick();
+    return id;
+  }
+
+  async submitGroupAction(id: string, body: Record<string, unknown>): Promise<void> {
+    // Check membership again at consent. A previously acknowledged request
+    // must be replayable even if an executor has since gone offline.
+    if (typeof body.client_request_id === "string" && this.store.groups.all(
+      "SELECT 1 FROM group_actions WHERE group_id=? AND client_request_id=?", id, body.client_request_id,
+    ).length) return this.groupAction(id, body);
+    if (body.action === "exclude" || body.action === "stop_step" || body.action === "revise_goal" || body.action === "steer" || body.action === "reroute" || (body.action === "approve" && this.store.groups.all(
+      "SELECT 1 FROM task_groups WHERE id=? AND phase='awaiting_approval'", id,
+    ).length)) {
+      const current = await this.runtime.invoke("approve:catalog", () => this.kernel.listExecutors(), "read");
+      this.groupLoop.action(id, body, current);
+      return;
+    }
+    this.groupAction(id, body);
+  }
+
+  groupAction(id: string, body: Record<string, unknown>): void {
+    this.groupLoop.action(id, body, this.executors);
+  }
+
   snapshot(): AgentSnapshot {
     const cards = this.store.cards();
     // An answer may have been accepted between source polls. Do not offer
@@ -880,7 +954,10 @@ export class PersonalAgent {
       }),
       activities,
       sessions,
-      tasks: this.store.tasks(),
+      group_policy: { ...groupRelease(this.executors),
+        planners: this.executors.filter(e => this.toolsReady(e) && this.planners(e.id).length).map(e => e.id) },
+      task_groups: this.groups.views(this.executors),
+      tasks: this.store.tasks().filter(t => !this.store.groups.owns(t.id)),
       deliveries: this.store.deliveries(),
       cards: cards.filter((card) => !hidden.has(card.bubble_id)).map((card) => ({
         ...card,
@@ -927,6 +1004,7 @@ export class PersonalAgent {
     const sections = promptSections({
       envelope: chatEnvelope(this.now(), "（你的消息）", this.timeZone),
       intro: true,
+      planning: executor && this.toolsReady(executor) && this.planners(executor.id).length ? plannerGuide(this.planners(executor.id)) : undefined,
       tools: this.toolsReady(executor),
       memoryMode: memory.memoryMode,
       profile: memory.profile,
@@ -1266,6 +1344,10 @@ export class PersonalAgent {
       return null;
     }
     const envelope = chatEnvelope(this.now(), bubble.body, this.timeZone);
+    // The host journal preserves client_id but drops unknown fields. Keep
+    // the per-message opt-out across restart even on older desktop hosts.
+    const single = bubble.client_id?.startsWith("single-turn-");
+    const choices = this.toolsReady(executor) && !single && !bubble.schedule_ref ? this.planners(executor.id) : [];
     const conversation = turn.resume
       ? undefined
       : recentConversationContext(orderBubbles(this.store.bubbles().filter((item) =>
@@ -1282,6 +1364,7 @@ export class PersonalAgent {
       task: composeInstruction({
         envelope,
         intro: !turn.resume,
+        planning: choices.length ? plannerGuide(choices) : single ? "本轮只用当前执行器，不要发起协作计划。" : undefined,
         tools: this.toolsReady(executor),
         memoryMode: memory.memoryMode,
         profile: memory.profile,
@@ -1294,7 +1377,7 @@ export class PersonalAgent {
         ...(bubble.schedule_ref ? { schedule_ref: bubble.schedule_ref } : {}),
       },
       ...(context ? { context } : {}),
-      ...(this.toolsReady(executor) ? { clientTools: CLIENT_TOOLS } : {}),
+      ...(this.toolsReady(executor) ? { clientTools: choices.length ? [...CLIENT_TOOLS, PLAN_TOOL] : CLIENT_TOOLS } : {}),
       ...(turn.resume ? { continue: true } : {}),
     };
     const payload = serializeStartRequest(request);
@@ -1305,6 +1388,7 @@ export class PersonalAgent {
         target_executor_id: executor.id,
         target_chain_id: turn.chainId,
       });
+      this.store.setMeta(`planning:${bubble.id}`, JSON.stringify(choices.map(c => c.id)));
       this.store.setMeta(`pending_memory:${bubble.id}`, memoryText);
       const command = this.store.commandByBubble(bubble.id);
       if (command && command.state === "queued") {
@@ -2585,7 +2669,8 @@ export class PersonalAgent {
 
   /** stay_quiet ends the turn. A question already waiting in the same batch still gets asked. */
   private callsInOrder(calls: PendingCall[]): PendingCall[] {
-    return [...calls].sort((left, right) => Number(left.name === "stay_quiet") - Number(right.name === "stay_quiet"));
+    const order = (name: string) => name === PLAN_TOOL.name ? -1 : name === "stay_quiet" ? 1 : 0;
+    return [...calls].sort((left, right) => order(left.name) - order(right.name));
   }
 
   private placeForCall(call: PendingCall, run?: RunRecord): CallPlace {
@@ -2612,6 +2697,10 @@ export class PersonalAgent {
   }
 
   private async applyPendingCall(place: CallPlace, call: PendingCall): Promise<void> {
+    if (this.store.groups.owns(place.task_id)) {
+      await this.finishPending(place,call,undefined,"group tasks have no client tools");
+      return;
+    }
     const saved = this.store.meta(`call:${call.call_id}`);
     if (saved) {
       const accepted = await this.submitCall(place.run_id, call.call_id, JSON.parse(saved) as { result?: unknown; error?: string; quiet?: boolean });
@@ -2652,11 +2741,65 @@ export class PersonalAgent {
       await this.openSendCall(place, call);
       return;
     }
+    if (call.name === PLAN_TOOL.name) {
+      await this.proposeGroup(place, call);
+      return;
+    }
     if (call.name === "start_task") {
+      if (this.store.groups.all("SELECT 1 FROM task_groups WHERE parent_run_id=?", place.run_id).length) {
+        await this.finishPending(place, call, undefined, "本轮已提交协作计划，不能另外启动后台任务");
+        return;
+      }
       await this.startTaskCall(place, call);
       return;
     }
     await this.finishPending(place, call, undefined, `unknown tool ${call.name}`);
+  }
+
+  private async proposeGroup(place: CallPlace, call: PendingCall): Promise<void> {
+    const run = this.store.run(place.run_id);
+    const origin = run?.bubble_id ? this.store.bubble(run.bubble_id) : null;
+    const request = origin?.start_request ? parseStartRequest(origin.start_request) : null;
+    if (
+      !run ||
+      run.role !== "front" ||
+      run.run_id !== call.run_id ||
+      !origin ||
+      origin.role !== "user" ||
+      !origin.conversation_id ||
+      origin.schedule_ref ||
+      !request?.clientTools?.some((t) => t.name === PLAN_TOOL.name) ||
+      request.executorId !== run.executor_id ||
+      request.chainId !== run.chain_id ||
+      this.store.meta("turn_stop:" + run.run_id)
+    ) {
+      await this.finishPending(place, call, undefined, "只有已授权的前台对话可提交协作计划");
+      return;
+    }
+    const ids: string[] = JSON.parse(this.store.meta("planning:" + origin.id) || "[]");
+    try {
+      const plan = routePlan(call.arguments, ids, run.executor_id);
+      this.store.transaction(() => {
+        const groupId = this.groups.create(
+          {
+            ...plan,
+            conversation_id: origin.conversation_id,
+            client_request_id: "plan-" + fingerprint([run.run_id, call.call_id]),
+          },
+          this.executors,
+          origin,
+          run.run_id,
+        );
+        const result = { group_id: groupId, state: "awaiting_approval", step_count: plan.steps.length };
+        this.store.setMeta("call:" + call.call_id, JSON.stringify({ result }));
+      });
+    } catch (error) {
+      if (!(error instanceof GroupError)) throw error;
+      await this.finishPending(place, call, undefined, error.message);
+      return;
+    }
+    // A lost tool acknowledgement must replay the exact original response even after approval.
+    await this.submitCall(place.run_id, call.call_id, JSON.parse(this.store.meta("call:" + call.call_id)!));
   }
 
   private async openAskCall(place: CallPlace, call: PendingCall): Promise<void> {
@@ -3786,6 +3929,8 @@ export class PersonalAgent {
     }
     for (const call of this.callsInOrder(calls)) {
       if (this.store.run(call.run_id)) continue;
+      // Planning calls need their durable front run, which may still be reconciling.
+      if (call.name === PLAN_TOOL.name) continue;
       try {
         await this.applyPendingCall(this.placeForCall(call), call);
       } catch {

@@ -11,6 +11,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The assistant appears in the sidebar again when startup recovery takes longer than the host's health check. The app listens and answers `/health` before recovery and the first poll finish, and the page shows 助手正在启动… until it is ready. A failed start is retried in the same process. ([#29](https://github.com/regenic-ai/regenic-agent/issues/29))
 
+## [0.3.0-alpha.12] - 2026-12-30
+
+- Use actual cancellation status in attempt history and diagnostics.
+- Offer scoped, budgeted impact analysis with the original planner, manual overrides and a local fallback.
+- Rotate group dispatch priority and flag unsupported remote cancellation during intervention.
+
+## [0.3.0-alpha.11] - 2026-12-30
+
+- Prioritize explicit preservation over incidental formatting matches. Preserve access restrictions and scope worker responses to their assigned step.
+
+## [0.3.0-alpha.10] - 2026-12-30
+
+- Preview explicit scoped instruction replacements and separate inherited background from the latest worker assignment.
+
+## [0.3.0-alpha.9] - 2026-12-30
+
+- Preview local impact suggestions, revise active work or synthesis, and recover pending replacements across restarts.
+- Restore undelivered groups with a missing origin by explicit selection. Open available source threads and clear superseded result excerpts.
+
+## [0.3.0-alpha.8] - 2026-12-30
+
+- Support stopping or excluding a branch, explicit partial delivery, group snapshots and step action receipts.
+
+## [0.3.0-alpha.7] - 2026-12-30
+
+- Reuse unaffected results across goal revisions and retain pinned version history.
+- Add source navigation, explicit evidence review, partial coverage and unread delivery hints.
+- Hold offline starts, reroute queued summaries, guard active conversations and reject unsupported strict read-only requests.
+
+## [0.3.0-alpha.6] - 2026-12-30
+
+- Add a single-task option, shared acceptance requirements and an approval budget preview.
+- Show collapsible steps, attempt history and delivery diagnostics in the work center.
+- Gate new groups and automatic executor selection while preserving recovery of existing groups.
+
+## [0.3.0-alpha.5] - 2026-12-29
+
+- Keep an in-flight addition bound to its step and run when a sibling finishes.
+- Separate approval from the delivery goal and suppress stale planning status in the final answer.
+
 ## [0.2.14] - 2026-12-28
 
 ### Added

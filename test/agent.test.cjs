@@ -670,6 +670,166 @@ describe("personal agent", () => {
     }
   });
 
+  it("keeps single-turn messages out of automatic planning", async () => {
+    const {agent,kernel}=await openAgent();
+    await agent.postMessage("核查", "single-turn-test");
+    assert.ok(kernel.starts[0].clientTools.every(t=>t.name!=="start_task_group"));
+    agent.close();
+  });
+
+  it("limits planning to admitted executor ids", async t => {
+    const {agent,kernel}=await openAgent();
+    const previous=process.env.REGENIC_GROUP_EXECUTORS;
+    t.after(()=>{if(previous===undefined)delete process.env.REGENIC_GROUP_EXECUTORS;else process.env.REGENIC_GROUP_EXECUTORS=previous;});
+    process.env.REGENIC_GROUP_EXECUTORS=agent.snapshot().executor_id;
+    await agent.postMessage("并行核查", "scoped-turn");
+    assert.doesNotMatch(kernel.starts[0].task,/inst-b/);
+    assert.ok(kernel.starts[0].clientTools.some(t=>t.name==="start_task_group"));
+    agent.close();
+  });
+
+  it("keeps a frozen auto plan dormant on replay and dispatches the approved edit once", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    await agent.postMessage("并行核对再汇总", "auto");
+    const first = kernel.starts[0];
+    const runId = first.returned.run_id;
+    assert.ok(first.clientTools.some((t) => t.name === "start_task_group"));
+    assert.match(first.task, /start_task_group/);
+    assert.match(first.task, /inst-b/);
+    const call = kernel.pending(runId, "start_task_group", {
+      goal: "版本进度",
+      steps: [{ instruction: "查提交" }, { instruction: "查发布", executor_id: "inst-b" }],
+    });
+    kernel.answerError = new Error("lost receipt");
+    await agent.poll();
+    const g = agent.snapshot().task_groups[0];
+    assert.equal(g.phase, "awaiting_approval");
+    assert.deepEqual(
+      g.steps.map((s) => s.executor_id),
+      ["inst-a", "inst-b", "inst-a"],
+    );
+    assert.equal(kernel.starts.length, 1);
+    agent.close();
+    const restarted = new PersonalAgent({ dataDir, kernel });
+    try {
+      await restarted.start();
+      kernel.runs.get(runId).pending_calls = [call];
+      kernel.statusMoves.add(runId);
+      await restarted.poll();
+      assert.equal(kernel.answers.at(-1).input.result.group_id, g.id);
+      assert.equal(restarted.snapshot().task_groups.length, 1);
+      assert.equal(kernel.starts.length, 1);
+      const approve = {
+        action: "approve",
+        client_request_id: "approve",
+        expected_version: g.version,
+        plan: {
+          goal: "新目标",
+          executor_id: "inst-b",
+          steps: [
+            { instruction: "改查提交", executor_id: "inst-a" },
+            { instruction: "改查发布", executor_id: "inst-b" },
+          ],
+        },
+      };
+      restarted.groupAction(g.id, approve);
+      restarted.groupAction(g.id, approve);
+      assert.throws(() => restarted.groupAction(g.id, { ...approve, client_request_id: "other" }), /变化/);
+      await restarted.poll();
+      assert.equal(kernel.starts.length, 3);
+      assert.match(kernel.starts[1].task, /改查提交/);
+      assert.match(kernel.starts[2].task, /改查发布/);
+      for (let i = 1; i <= 2; i++) {
+        assert.equal(kernel.starts[i].clientTools, undefined);
+        kernel.complete(kernel.starts[i].returned.run_id, "材料" + i);
+      }
+      await restarted.poll();
+      assert.equal(kernel.starts.length, 4);
+      assert.equal(kernel.starts[3].executorId, "inst-b");
+      assert.match(kernel.starts[3].task, /新目标/);
+      kernel.complete(kernel.starts[3].returned.run_id, "汇总结论");
+      await restarted.poll();
+      assert.equal(restarted.snapshot().task_groups[0].phase, "delivered");
+      assert.equal(restarted.snapshot().bubbles.filter((b) => b.body === "汇总结论").length, 1);
+    } finally {
+      restarted.close();
+    }
+  });
+
+  it("rejects model approvals, unknown executors and repeat plans; decline stays final", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("比较两个方案", "two");
+      const runId = kernel.starts[0].returned.run_id;
+      const plan = { goal: "对比", steps: [{ instruction: "甲" }, { instruction: "乙" }] };
+      for (const invalid of [
+        { ...plan, approved: true },
+        { ...plan, executor_id: "missing" },
+        { ...plan, steps: [plan.steps[0], plan.steps[0]] },
+      ]) {
+        kernel.pending(runId, "start_task_group", invalid);
+        await agent.poll();
+        assert.ok(kernel.answers.at(-1).input.error);
+        assert.equal(agent.snapshot().task_groups.length, 0);
+      }
+      kernel.pending(runId, "start_task", { title: "另开", instruction: "跳过确认" });
+      kernel.pending(runId, "start_task_group", plan);
+      await agent.poll();
+      const g = agent.snapshot().task_groups[0];
+      assert.equal(g.phase, "awaiting_approval");
+      agent.groupAction(g.id, { action: "decline", client_request_id: "decline", expected_version: g.version });
+      kernel.pending(runId, "start_task_group", plan);
+      await agent.poll();
+      assert.equal(agent.snapshot().task_groups.length, 1);
+      assert.equal(agent.snapshot().task_groups[0].phase, "stopped");
+      assert.equal(kernel.starts.length, 1);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("rechecks the executor catalog on approval and keeps an offline plan editable", async () => {
+    const { agent, kernel, dataDir } = await openAgent();
+    try {
+      await agent.postMessage("请多人协作", "offline-draft");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.pending(runId, "start_task_group", {
+        goal: "核对进度",
+        steps: [{ instruction: "库存" }, { instruction: "合同" }],
+      });
+      await agent.poll();
+      const group = agent.snapshot().task_groups[0];
+      const db = new (require("node:sqlite").DatabaseSync)(join(dataDir, "agent.db"));
+      try {
+        assert.throws(
+          () =>
+            db
+              .prepare(
+                `INSERT INTO group_attempts
+          (group_id,step_key,attempt_no,task_id,executor_id,spec_snapshot_json,created_at)
+          VALUES (?,'step1',1,'unapproved','inst-a','{}','test')`,
+              )
+              .run(group.id),
+          /task group not approved/,
+        );
+      } finally {
+        db.close();
+      }
+      const choices = await kernel.listExecutors();
+      kernel.listExecutors = async () => [choices[0]];
+      const action = { action: "approve", expected_version: group.version, client_request_id: "offline" };
+      await assert.rejects(agent.submitGroupAction(group.id, action), /执行器不可用/);
+      assert.equal(agent.snapshot().task_groups[0].phase, "awaiting_approval");
+      assert.equal(kernel.starts.length, 1);
+      kernel.listExecutors = async () => choices;
+      await agent.submitGroupAction(group.id, action);
+      await agent.poll();
+      assert.equal(kernel.starts.length, 3);
+    } finally {
+      agent.close();
+    }
+  });
+
   it("starts one background task when a start_task result is replayed after restart", async () => {
     const { agent, kernel, dataDir } = await openAgent();
     await agent.postMessage("帮我处理", "task-replay");
@@ -8295,6 +8455,176 @@ describe("personal agent", () => {
       agent.close();
     }
   });
+
+  browserIt("creates a group from the composer and delivers only its synthesis", () => exerciseGroup(false));
+  browserIt("reviews and edits a proposed group in chat before any workers start", () => exerciseGroup(true));
+
+  browserIt("opens another conversation from the work center, steers and reroutes one step", () => exerciseGroup(false,true));
+
+  async function exerciseGroup(automatic, centerTest=false) {
+    const kernel = new FakeKernel();
+    const agent = new PersonalAgent({ kernel, dataDir: await mkdtemp(join(tmpdir(), "group-ui-")) });
+    await agent.start();
+    const server = await startAgentServer({ agent, pageSecret: "test", pollMs: 60000 });
+    const page = require("node:http").createServer(async (req, res) => {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      const result = await fetch(server.url + req.url, {
+        method: req.method, headers: { "x-regenic-page-secret": "test" }, body: raw || undefined,
+      });
+      res.writeHead(result.status, { "content-type": result.headers.get("content-type") });
+      res.end(await result.text());
+    });
+    await new Promise(resolve => page.listen(0, "127.0.0.1", resolve));
+    let chrome;
+    try {
+      chrome = await openChrome(`http://127.0.0.1:${page.address().port}/`);
+      const wait = async check => {
+        for (let i = 0; i < 80; i++) {
+          if (await check()) return;
+          await new Promise(resolve => setTimeout(resolve, 75));
+        }
+        assert.fail(await chrome.evaluate("document.body.innerText"));
+      };
+      await wait(() => chrome.evaluate("!!document.querySelector('#executor option')"));
+      if (centerTest) {
+        const create = (id, goal) => agent.createGroup({
+          conversation_id:id, client_request_id:id, executor_id:"inst-a", goal,
+          steps:[{executor_id:"inst-b",instruction:"核查版本记录"},{executor_id:"inst-a",instruction:"按影响范围分类"}]
+        });
+        const first = create("c-other","复盘本周发布情况");
+        const second = create("c-next","整理产品反馈");
+        await agent.poll();
+        await wait(() => kernel.starts.length === 2);
+        const row = id => '.wc-entry[data-group="'+id+'"]';
+        const click = selector => chrome.evaluate('document.querySelector('+JSON.stringify(selector)+').click()');
+        const exists = selector => chrome.evaluate('!!document.querySelector('+JSON.stringify(selector)+')');
+        await click("#wc-open");
+        await wait(() => exists(row(second)));
+        await click("#wc-stats summary");
+        await wait(() => chrome.evaluate("document.querySelector('#wc-metrics').textContent.includes('累计确认 2 组')"));
+        await click('[data-filter=active]');
+        await chrome.evaluate("document.querySelector('#wc-search').value='发布';document.querySelector('#wc-search').dispatchEvent(new Event('input'))");
+        assert.equal(await exists(row(second)),false);
+        await click(row(first));
+        await wait(() => exists('[data-op=steer]'));
+        await click('[data-op=steer]');
+        await chrome.evaluate("document.querySelector('#control-form textarea').value='补充版本号';document.querySelector('#control-form').requestSubmit()");
+        await wait(() => kernel.inputs.length === 1);
+        assert.equal(kernel.inputs[0].runId,kernel.starts[0].returned.run_id);
+        await wait(async () => !await exists('#control-dialog[open]'));
+        await click("#wc-open");
+        await chrome.evaluate("document.querySelector('#wc-search').value='';document.querySelector('#wc-search').dispatchEvent(new Event('input'))");
+        await click(row(second));
+        await wait(() => exists('[data-group-id="'+second+'"] [data-op=reroute]'));
+        await click('[data-op=reroute]');
+        await chrome.evaluate("document.querySelector('#control-form select').value='inst-a';document.querySelector('#control-form textarea').value='核查用户反馈';document.querySelector('#control-form').requestSubmit()");
+        const step = () => agent.snapshot().task_groups.find(g=>g.id===second).steps[0];
+        await wait(() => step().attempt === 2);
+        assert.equal(step().executor_id,"inst-a");
+        assert.equal(step().instruction,"核查用户反馈");
+        assert.equal(kernel.starts.length,2);
+        return;
+      }
+      if (automatic) {
+        await chrome.evaluate(`(() => {
+          const draft = document.querySelector('#draft');
+          draft.value = '请并行核查版本和反馈';
+          draft.dispatchEvent(new Event('input', {bubbles:true}));
+          document.querySelector('#composer').requestSubmit();
+        })()`);
+        await wait(() => kernel.starts.length === 1);
+        kernel.pending(kernel.starts[0].returned.run_id, "start_task_group", {
+          goal:"复盘报告", steps:[{instruction:"核查版本"},{instruction:"核查反馈"}]
+        });
+        await agent.poll();
+        await wait(() => chrome.evaluate("!!document.querySelector('.plan [data-op=edit]')"));
+        assert.equal(kernel.starts.length,1);
+        await chrome.evaluate(`(() => {
+          document.querySelector('.plan [data-op=edit]').click();
+          const fields = document.querySelectorAll('#group-form textarea');
+          if(fields[0].value !== '复盘报告' || fields[1].value !== '核查版本') throw Error("plan missing");
+          fields[1].value = '核查正式版本';
+          document.querySelector('#group-form').requestSubmit();
+        })()`);
+      } else {
+        await chrome.evaluate(`(() => {
+          document.querySelector('#group-open').click();
+          const fields = document.querySelectorAll('#group-form textarea');
+          document.querySelector('#group-form [name=acceptance]').value='只列三项'; fields[0].value='两步总结'; fields[1].value='第一步'; fields[2].value='第二步';
+          document.querySelector('#group-form').requestSubmit();
+        })()`);
+      }
+      const base = automatic ? 1 : 0;
+      await wait(() => kernel.starts.length === base+2);
+      if (automatic) assert.match(kernel.starts[1].task,/核查正式版本/);
+      else for (const req of kernel.starts) assert.match(req.task,/交付要求：只列三项/);
+      await wait(() => chrome.evaluate("!!document.querySelector('.group-card [data-fold]')"));
+      await chrome.evaluate("document.querySelector('[data-fold]').click()");
+      assert.equal(await chrome.evaluate("document.querySelector('.group-rows').hidden"),true);
+      assert.deepEqual(await chrome.evaluate(`(() => {
+        document.querySelector('[data-op=revise_goal]').click();
+        const form=document.querySelector('#goal-form');
+        form.elements.goal.value += '。第2步要求重新计算';
+        form.elements.goal.dispatchEvent(new Event('input'));
+        const choices=Array.from(form.querySelectorAll('input'),box=>box.checked);
+        document.querySelector('#goal-close').click();
+        return choices;
+      })()`),[false,true]);
+      assert.equal(kernel.starts.length,base+2);
+      kernel.complete(kernel.starts[base].returned.run_id, "worker-a");
+      kernel.complete(kernel.starts[base+1].returned.run_id, "worker-b");
+      await agent.poll();
+      await wait(() => kernel.starts.length === base+3);
+      kernel.complete(kernel.starts[base+2].returned.run_id, "一份完整报告");
+      await agent.poll();
+      await wait(() => chrome.evaluate("document.body.innerText.includes('一份完整报告')"));
+      assert.equal(await chrome.evaluate("document.querySelector('.group-rows').hidden"),true);
+      await chrome.evaluate("document.querySelector('[data-fold]').click()");
+      assert.ok(await chrome.evaluate("document.querySelectorAll('[data-progress^=attempts-]').length>=3"));
+      assert.equal(await chrome.evaluate("document.body.innerText.includes('worker-a')"), false);
+      await chrome.evaluate("document.querySelector('[data-op=source]').click()");
+      assert.ok(await chrome.evaluate("document.body.innerText.includes('worker-a')"));
+      await chrome.evaluate(`(() => {
+        document.querySelector('[data-op=revise_goal]').click();
+        const form=document.querySelector('#goal-form');
+        form.elements.goal.value='调整交付';
+        form.querySelector('input').click();
+        form.querySelector('#impact textarea').value='仅重做首步';
+        form.requestSubmit();
+      })()`);
+      await wait(()=>kernel.starts.length===base+4);
+      assert.match(kernel.starts[base+3].task,/仅重做首步/);
+      kernel.complete(kernel.starts[base+3].returned.run_id,"worker-a2");
+      await agent.poll();
+      await wait(()=>kernel.starts.length===base+5);
+      assert.match(kernel.starts[base+4].task,/worker-a2.*worker-b/s);
+      kernel.complete(kernel.starts[base+4].returned.run_id,"第二版报告");
+      await agent.poll();
+      await wait(()=>chrome.evaluate("document.body.innerText.includes('第二版报告') && document.body.innerText.includes('历史交付')"));
+      await chrome.evaluate(`(() => {
+        document.querySelector('[data-op=revise_goal]').click();
+        const goal=document.querySelector('#goal-form [name=goal]');
+        goal.value='另按新的核算方法复算';
+        goal.dispatchEvent(new Event('input'));
+        document.querySelector('#ask-primary').click();
+      })()`);
+      await wait(()=>kernel.starts.length===base+6);
+      kernel.complete(kernel.starts[base+5].returned.run_id,'{"affected":["step2"],"reason":"调整第二项"}');
+      await agent.poll();
+      await wait(()=>chrome.evaluate("document.querySelector('#impact-note').textContent.includes('调整第二项')"));
+      assert.deepEqual(await chrome.evaluate("Array.from(document.querySelectorAll('#impact input'),v=>v.checked)"),[false,true]);
+      assert.equal(kernel.starts.length,base+6);
+      await chrome.evaluate("document.querySelector('#suggest-again').click()");
+      assert.ok(await chrome.evaluate("document.querySelector('#impact-note').textContent.includes('本地规则')"));
+    } finally {
+      await chrome?.close();
+      page.closeAllConnections();
+      page.close();
+      await server.close();
+      agent.close();
+    }
+  }
 
   browserIt("sends a starter suggestion through the same outgoing queue", async () => {
     const { createServer } = require("node:http");

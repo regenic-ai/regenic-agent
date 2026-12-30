@@ -38,7 +38,7 @@ function validReplies(value: unknown): value is Reply[] {
   );
 }
 
-function readPlan(raw: string | null): ResultPlan {
+export function readPlan(raw: string | null): ResultPlan {
   if (raw) {
     try {
       const saved = JSON.parse(raw);
@@ -203,6 +203,7 @@ export class MessageProjector {
   ) {}
 
   showPrimary(run: RunRecord, index: number, body: string, taskId: string | null): void {
+    if (this.store.groups.owns(run.task_id)) return;
     const plan = readPlan(run.more_messages);
     const legacy = run.more_messages ? null : this.store.meta(`summary_entry:${run.run_id}`);
     const entry = index === 0 ? plan.primary ?? legacy : null;
@@ -230,6 +231,7 @@ export class MessageProjector {
   }
 
   showAdditional(run: RunRecord): void {
+    if (this.store.groups.owns(run.task_id)) return;
     const plan = readPlan(run.more_messages);
     const prefix = `b-${run.run_id}-`;
     if (plan.messages) {
