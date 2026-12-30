@@ -28,6 +28,14 @@ export function parseStartRequest(raw: string): StartRunInput | null {
     ...(context ? { context } : {}),
     ...(Array.isArray(parsed.clientTools) ? { clientTools: parsed.clientTools } : {}),
     ...(parsed.continue ? { continue: true } : {}),
+    ...(parsed.workspace?.kind === "git-worktree" && parsed.workspace.repo && parsed.workspace.base && parsed.workspace.name
+      ? { workspace: {
+        kind: "git-worktree" as const,
+        repo: parsed.workspace.repo,
+        base: parsed.workspace.base,
+        name: parsed.workspace.name,
+      } }
+      : {}),
     ...(parsed.origin?.session_id
       ? { origin: {
         session_id: parsed.origin.session_id,

@@ -46,6 +46,24 @@ export interface RunSnapshot {
   source_thread_id?: string;
   questions: RunQuestion[];
   pending_calls: PendingCall[];
+  /** Isolated checkout the kernel created for this run. Absent on an older kernel. */
+  workspace?: { path: string; branch: string; base: string; head: string; target?: string };
+}
+
+export interface WorktreeDiff {
+  name: string;
+  base: string;
+  head: string;
+  files: Array<{ path: string; status: string }>;
+  diff: string;
+  cursor: number;
+  next_cursor: number | null;
+}
+
+/** Kernel git checkout used for isolated worktrees. */
+export interface WorkspaceView {
+  root: string | null;
+  ready: boolean;
 }
 
 export interface StartRunInput {
@@ -362,6 +380,13 @@ export interface KernelPort {
   getScheduleOperation?(operationId: string): Promise<ScheduleToolReceipt | null>;
   resolveScheduleProposal?(proposalId: string, input: { decision: string; version?: number }): Promise<ScheduleToolReceipt>;
   getRun(runId: string): Promise<RunSnapshot>;
+  /** Saved git checkout for worktrees. Absent when this kernel cannot isolate checkouts. */
+  getWorkspace?(): Promise<WorkspaceView>;
+  putWorkspace?(input: { root: string }): Promise<WorkspaceView>;
+  /** Read-only worktree diff. Absent when this kernel cannot isolate checkouts. */
+  worktreeDiff?(name: string, cursor?: number): Promise<WorktreeDiff>;
+  mergeWorktree?(name: string, input: { target: string; expected_head: string; client_request_id: string }): Promise<{ merged: true; head: string }>;
+  abandonWorktree?(name: string, input: { client_request_id: string }): Promise<{ abandoned: true }>;
   listItems(runId: string, after: number): Promise<{ items: RunItemView[]; cursor: number }>;
   /**
    * Sealed runs whose item log moved past the stored cursor.

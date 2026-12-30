@@ -86,6 +86,12 @@ async function handle(
     if(impact && request.method==="GET" && impact[2]){
       send(response,200,agent.readImpact(impact[1],impact[2]));return;
     }
+    const diff=url.pathname.match(/^\/api\/task-groups\/([a-f0-9-]+)\/steps\/(step[1-4]|__summary)\/diff$/);
+    if(request.method==="GET" && diff){
+      const cursor=Number(url.searchParams.get("cursor")||"0");
+      send(response,200,await agent.groupDiff(diff[1],diff[2],Number.isSafeInteger(cursor)&&cursor>0?cursor:undefined));
+      return;
+    }
     const detail=url.pathname.match(/^\/api\/task-groups\/([a-f0-9-]+)$/);
     if(request.method==="GET" && detail){
       send(response,200,agent.groupDetail(detail[1]));
@@ -153,6 +159,11 @@ async function handle(
     }
     if (request.method === "POST" && card?.[2] === "leave") {
       await agent.leaveUnresolved(decodeURIComponent(card[1] ?? ""));
+      send(response, 200, agent.snapshot());
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/workspace") {
+      await agent.saveWorkspace(stringField(body.root));
       send(response, 200, agent.snapshot());
       return;
     }

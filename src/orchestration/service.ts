@@ -340,6 +340,8 @@ export class GroupService {
       allow_partial: planEnvelope(g.plan_json).allowPartial,
       serialize: JSON.parse(g.plan_json).serialize === true,
       worktree: catalog.some((e) => e.worktree === true),
+      worktree_kept: !!this.store.meta("group_worktree_kept:" + g.id),
+      worktree_open: !["merge", "abandon"].includes(this.store.meta("group_worktree_done:" + g.id) ?? ""),
       workspace_warning: !catalog.some((e) => e.worktree === true) && !fullySerial(this.db.steps(g.id).filter((s) => s.step_key !== "__summary").map((s) => JSON.parse(s.spec_json))),
       coordinating: this.db.all("SELECT 1 FROM group_coordinator_runs WHERE group_id=? AND state='active'", g.id).length > 0,
       holds_user: this.holdsUser?.(g, catalog) === true,
@@ -431,6 +433,17 @@ export class GroupService {
         task_id: s.task_id,
         ...this.result(s),
         artifacts: s.task_id ? this.report(s.task_id)?.artifacts ?? null : null,
+        workspace: (() => {
+          const runId = s.task_id ? this.reads.task(s.task_id)?.run_id : null;
+          const raw = runId ? this.store.meta("group_workspace:" + runId) : "";
+          if (!raw) return null;
+          try {
+            const workspace = JSON.parse(raw) as { name?: string; path?: string; branch?: string; base?: string; head?: string; target?: string };
+            return workspace.branch ? workspace : null;
+          } catch {
+            return null;
+          }
+        })(),
         ...(this.displayState ? { state: this.displayState(g, s) } : {}),
         source_thread_id: s.task_id ? this.reads.run(this.reads.task(s.task_id)?.run_id || "")?.source_thread_id : null,
         run_id: s.task_id ? this.reads.task(s.task_id)?.run_id : null,

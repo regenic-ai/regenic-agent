@@ -230,15 +230,24 @@ export class Orchestration implements ToolOwner, RunOwner {
   async submit(id: string, body: Input, executors: ExecutorChoice[], catalog: () => Promise<ExecutorChoice[]>) {
     if (typeof body.client_request_id === "string" && this.db.all(
       "SELECT 1 FROM group_actions WHERE group_id=? AND client_request_id=?", id, body.client_request_id,
-    ).length) return this.action(id, body, executors);
-    if (["exclude", "stop_step", "revise_goal", "steer", "reroute", "follow_up", "resolve_gate"].includes(body.action as string) ||
+    ).length) {
+      this.action(id, body, executors);
+      if (body.action === "resolve_gate") await this.loop.settleWorktrees(id);
+      return;
+    }
+    if (["exclude", "stop_step", "revise_goal", "steer", "reroute", "follow_up", "resolve_gate", "review_worktree"].includes(body.action as string) ||
       (body.action === "approve" && this.db.all(
         "SELECT 1 FROM task_groups WHERE id=? AND phase='awaiting_approval'", id,
       ).length)) {
       this.action(id, body, await catalog());
-      return;
+    } else {
+      this.action(id, body, executors);
     }
-    this.action(id, body, executors);
+    if (body.action === "resolve_gate") await this.loop.settleWorktrees(id);
+  }
+
+  diff(id: string, step: string, cursor?: number) {
+    return this.loop.diff(id, step, cursor);
   }
 
   async reviewImpact(id: string, body: Input, catalog: () => Promise<ExecutorChoice[]>) {

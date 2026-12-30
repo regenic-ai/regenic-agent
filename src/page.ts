@@ -166,6 +166,7 @@ ${centerCss}
     #group-form p,.group-card small {font-size:13px;opacity:.8}
     .group-card {margin:10px 0;white-space:pre-wrap}
     .group-card details {max-height:220px;overflow:auto}
+    .group-card pre[data-diff] {max-height:220px;overflow:auto;white-space:pre-wrap;font-size:12px;margin:8px 0}
     .group-card .group-gate,.group-card .group-question {margin:10px 0;padding:12px 14px;border-radius:12px;background:var(--wash);white-space:normal}
   </style>
 </head>
@@ -770,7 +771,7 @@ ${centerCss}
       }
       if (nav === "archive") {
         const id = button.dataset.id || "";
-        if((lastState.task_groups||[]).some(g=>g.conversation_id===id&&!["stopped","delivered","partial"].includes(g.phase)))return report("请先处理或停止会话中的协作任务，再归档。");
+        if((lastState.task_groups||[]).some(g=>g.conversation_id===id&&(!["stopped","delivered","partial"].includes(g.phase)||g.gate)))return report("请先处理或停止会话中的协作任务，再归档。");
         button.disabled = true;
         await fetch("/api/conversations/" + encodeURIComponent(id) + "/archive", { method: "POST" });
         if (view.kind === "chat" && view.id === id) openChat("c-" + crypto.randomUUID(), true);
@@ -1023,6 +1024,22 @@ ${centerCss}
           return;
         }
       }
+      if (button.dataset.act === "workspace") {
+        const card = button.closest(".group-card");
+        const root = card?.querySelector("[name=workspace_root]")?.value.trim();
+        if (!root) return report("请填写仓库的绝对路径");
+        button.disabled = true;
+        try {
+          await post("/api/workspace", JSON.stringify({ root }));
+          report("");
+          await update();
+        } catch (error) {
+          report(error.message);
+        } finally {
+          button.disabled = false;
+        }
+        return;
+      }
       if (button.dataset.act === "group") {
         const data = button.dataset;
         const group = lastState.task_groups.find(g => g.id === data.id);
@@ -1041,6 +1058,25 @@ ${centerCss}
         if(["exclude","stop_step"].includes(data.op)){
           const target=group.steps.find(s=>s.key===data.key);
           if(!target || !confirm("仅排除这一步？"+target.instruction.slice(0,120)+"。其他步骤继续。运行中会请求停止，不支持取消时等待远端结束。部分汇总需另行确认。"))return;
+        }
+        if (data.op === "diff" || data.op === "diff_more") {
+          const card = button.closest(".group-card");
+          const pre = card?.querySelector('[data-diff="'+data.id+'-'+data.key+'"]');
+          const more = card?.querySelector('[data-op="diff_more"][data-key="'+data.key+'"]');
+          const cursor = data.op === "diff_more" ? more?.dataset.cursor : "";
+          const res = await fetch("/api/task-groups/"+data.id+"/steps/"+data.key+"/diff"+(cursor?"?cursor="+encodeURIComponent(cursor):""),{cache:"no-store"});
+          const body = await res.json();
+          if (!res.ok) return report(body.error?.message || "无法读取改动");
+          if (pre) {
+            pre.hidden = false;
+            const page = (body.files||[]).map(file=>file.status+" "+file.path).join("\\n")+(body.diff?"\\n\\n"+body.diff:"") || "没有文件改动";
+            pre.textContent = data.op === "diff_more" ? pre.textContent+"\\n"+body.diff : page;
+          }
+          if (more) {
+            more.hidden = body.next_cursor == null;
+            if (body.next_cursor != null) more.dataset.cursor = String(body.next_cursor);
+          }
+          return;
         }
         if (data.op === "edit") return openGroupForm(group);
         if (data.op === "approve") {
@@ -1396,7 +1432,39 @@ ${centerCss}
       const offsets = switched ? saved?.logs : changed ? logPositions() : null;
       const anchor = switched ? saved?.anchor : changed && !nearBottom && readingAnchor();
       const previous = switched ? saved?.reply : lastReply();
+      const workspaceDrafts = [...chat.querySelectorAll('input[name="workspace_root"]')].map((input) => ({
+        id: input.closest(".group-card")?.getAttribute("data-group-id") || "",
+        value: input.value,
+        focused: document.activeElement === input,
+      }));
+      const openDiffs = [...chat.querySelectorAll("pre[data-diff]")].flatMap((pre) => {
+        if (pre.hidden) return [];
+        const more = pre.nextElementSibling;
+        return [{
+          key: pre.getAttribute("data-diff") || "",
+          text: pre.textContent || "",
+          cursor: more && "dataset" in more ? more.dataset.cursor || "" : "",
+          moreHidden: !more || more.hidden,
+        }];
+      });
       retainCardChoices(chat, html);
+      for (const draft of workspaceDrafts) {
+        const field = draft.id ? chat.querySelector('.group-card[data-group-id="' + draft.id + '"] input[name="workspace_root"]') : null;
+        if (!field) continue;
+        field.value = draft.value;
+        if (draft.focused) field.focus();
+      }
+      for (const item of openDiffs) {
+        const pre = item.key ? chat.querySelector('pre[data-diff="' + item.key + '"]') : null;
+        if (!pre) continue;
+        pre.hidden = false;
+        pre.textContent = item.text;
+        const more = pre.nextElementSibling;
+        if (more && more.getAttribute("data-op") === "diff_more") {
+          more.hidden = item.moreHidden;
+          if (item.cursor) more.dataset.cursor = item.cursor;
+        }
+      }
       if (changed) {
         // Keep duration visible when there is no log, otherwise use a single disclosure.
         for (const trail of chat.querySelectorAll(":scope > .turn-time + .source-trail.is-plain")) {

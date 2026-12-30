@@ -1,5 +1,5 @@
 import type { ExecutorChoice } from "../capabilities";
-import type { InputReceipt, RunSnapshot, StartRunInput } from "../kernel";
+import type { InputReceipt, RunSnapshot, StartRunInput, WorktreeDiff } from "../kernel";
 import type { BubbleRecord, RunRecord, TaskRecord } from "../store";
 
 /** Kernel access granted to orchestration. Every call goes through the execution runtime. */
@@ -12,6 +12,10 @@ export interface OrchestrationHost {
   steer(runId: string, clientRequestId: string, text: string): Promise<InputReceipt>;
   receipt(runId: string, clientRequestId: string): Promise<InputReceipt | null>;
   cancel(runId: string): Promise<RunSnapshot>;
+  /** Read-only worktree diff. Absent when this kernel cannot isolate checkouts. */
+  worktreeDiff?(name: string, cursor?: number): Promise<WorktreeDiff>;
+  mergeWorktree?(name: string, input: { target: string; expected_head: string; client_request_id: string }): Promise<{ merged: true; head: string }>;
+  abandonWorktree?(name: string, input: { client_request_id: string }): Promise<{ abandoned: true }>;
   /** Hand a started run to the observe loop. */
   attach(run: RunSnapshot, taskId: string): void;
   stop(taskId: string): Promise<void>;
