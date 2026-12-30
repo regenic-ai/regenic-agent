@@ -5,6 +5,37 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- The assistant appears in the sidebar again when startup recovery takes longer than the host's health check. The app listens and answers `/health` before recovery and the first poll finish, and the page shows 助手正在启动… until it is ready. A failed start is retried in the same process. ([#29](https://github.com/regenic-ai/regenic-agent/issues/29))
+
+## [0.2.14] - 2026-12-28
+
+### Added
+
+- The assistant keeps local memory for facts and preferences. Automatic learning is opt-in. By default a fact is saved only when you ask. You can inspect sources, edit, pin, undo the last update, or delete an entry.
+- A continued session receives memory again only after the selected facts change.
+
+### Fixed
+
+- Chat shows the local memory receipt. If the executor confirms a different result, the reply is corrected from that receipt.
+
+## [0.2.13] - 2026-12-27
+
+### Changed
+
+- Waiting feedback stays on the conversation whose executor and chain are actually running.
+- A queued turn starts its clock when it is dispatched. The original message time stays as written.
+- Free text submitted while a client question is still open waits for the next turn, even if the executor can take follow-up input.
+
+### Fixed
+
+- Answered question cards and the messages attached to them show before the final reply. Stored order is unchanged.
+- Table cells keep escaped pipes and inline code.
+- Unsubmitted question answers stay with the conversation they were typed in.
+
 ## [0.2.12] - 2026-12-26
 
 ### Added
