@@ -1195,6 +1195,12 @@ ${AGENT_PAGE_CSS}  </style>
     async function refresh() {
       const request = ++revision;
       const response = await fetch("/api/state", { signal: AbortSignal.timeout(10000) });
+      if (response.status === 503) {
+        const result = await response.json().catch(() => ({}));
+        const error = new Error(result.error?.message || "助手正在启动…");
+        error.starting = true;
+        throw error;
+      }
       if (!response.ok) throw new Error("读取状态失败");
       const state = await response.json();
       if (request < appliedRevision) return;
@@ -2146,9 +2152,9 @@ ${AGENT_PAGE_CSS}  </style>
     async function update() {
       try {
         await refresh();
-      } catch {
+      } catch (error) {
         sendWait.hidden = false;
-        sendWait.textContent = "连接中断，正在重试…";
+        sendWait.textContent = error?.starting ? error.message : "连接中断，正在重试…";
       }
     }
     function updateTimers() {
