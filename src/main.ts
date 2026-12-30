@@ -1,5 +1,6 @@
 import { PersonalAgent } from "./agent";
 import { createHttpKernel } from "./kernel";
+import { AgentLifecycle } from "./lifecycle";
 import { startAgentServer } from "./server";
 
 async function main(): Promise<void> {
@@ -11,17 +12,18 @@ async function main(): Promise<void> {
   if (!origin || !personalKey || !pageSecret || !dataDir) {
     throw new Error("REGENIC_API_ORIGIN, REGENIC_PERSONAL_API_KEY, REGENIC_EXTENSION_PAGE_SECRET and REGENIC_EXTENSION_DATA_DIR are required");
   }
-  const agent = new PersonalAgent({
+  const lifecycle = new AgentLifecycle(() => new PersonalAgent({
     dataDir,
     kernel: createHttpKernel({ origin, personalKey }),
-  });
-  await agent.start();
+  }));
+  // The host kills an app whose /health stays down for a few seconds, so listen before recovery.
   const server = await startAgentServer({
-    agent,
+    lifecycle,
     pageSecret,
     port: Number.isInteger(port) ? port : 0,
   });
   console.log(`regenic agent listening on ${server.url}`);
+  lifecycle.begin();
 }
 
 void main().catch((error) => {

@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- The assistant appears in the sidebar again when startup recovery takes longer than the host's health check. The app listens and answers `/health` before recovery and the first poll finish, and the page shows 助手正在启动… until it is ready. A failed start is retried in the same process. ([#29](https://github.com/regenic-ai/regenic-agent/issues/29))
+
 ## [0.3.0-alpha.12] - 2026-12-30
 
 - Use actual cancellation status in attempt history and diagnostics.

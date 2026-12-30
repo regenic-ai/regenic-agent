@@ -2,24 +2,21 @@ import { GroupError } from "./group-service";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { AgentError, type PersonalAgent } from "./agent";
 import { KernelRequestError } from "./kernel";
+import { AgentLifecycle } from "./lifecycle";
 import { agentPageHtml } from "./page";
 import type { QuestionAnswer } from "./questions";
 
 export function startAgentServer(options: {
-  agent: PersonalAgent;
   pageSecret: string;
   port?: number;
   pollMs?: number;
-}): Promise<{ url: string; close: () => Promise<void> }> {
+} & ({ agent: PersonalAgent } | { lifecycle: AgentLifecycle })): Promise<{ url: string; close: () => Promise<void> }> {
+  const lifecycle = "lifecycle" in options
+    ? options.lifecycle
+    : AgentLifecycle.ready(options.agent, { pollMs: options.pollMs });
   const server = createServer((request, response) => {
-    void handle(options.agent, options.pageSecret, request, response);
+    void handle(lifecycle, options.pageSecret, request, response);
   });
-  const timer = setInterval(() => {
-    void options.agent.poll().catch((error) => {
-      console.error("agent poll failed", error);
-    });
-  }, options.pollMs ?? 2_000);
-  timer.unref?.();
   return new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(options.port ?? 0, "127.0.0.1", () => {
@@ -28,7 +25,7 @@ export function startAgentServer(options: {
       resolve({
         url: `http://127.0.0.1:${port}`,
         close: () => new Promise((done, fail) => {
-          clearInterval(timer);
+          lifecycle.stopPolling();
           server.close((error) => error ? fail(error) : done());
         }),
       });
@@ -37,7 +34,7 @@ export function startAgentServer(options: {
 }
 
 async function handle(
-  agent: PersonalAgent,
+  lifecycle: AgentLifecycle,
   pageSecret: string,
   request: IncomingMessage,
   response: ServerResponse,
@@ -49,12 +46,23 @@ async function handle(
   const url = new URL(request.url ?? "/", "http://127.0.0.1");
   try {
     if (request.method === "GET" && url.pathname === "/health") {
-      send(response, 200, { ok: true });
+      send(response, 200, { ok: true, phase: lifecycle.phase });
       return;
     }
     if (request.method === "GET" && url.pathname === "/") {
       response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       response.end(agentPageHtml());
+      return;
+    }
+    const agent = lifecycle.agent;
+    if (!agent) {
+      response.setHeader("retry-after", "1");
+      send(response, 503, {
+        phase: lifecycle.phase,
+        error: lifecycle.phase === "failed"
+          ? { code: "start_failed", message: "助手启动失败，正在重试…" }
+          : { code: "starting", message: "助手正在启动…" },
+      });
       return;
     }
     if (request.method === "GET" && url.pathname === "/api/state") {

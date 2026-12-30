@@ -29,6 +29,7 @@ const { createHttpKernel, KernelRequestError } = require("../dist/kernel");
 const { dropStoredOutgoing, readOutgoing, rememberOutgoing } = require("../dist/outbox");
 const { agentPageHtml, retainCardChoices } = require("../dist/page");
 const { validateAnswers } = require("../dist/questions");
+const { AgentLifecycle } = require("../dist/lifecycle");
 const { startAgentServer } = require("../dist/server");
 
 // Never discover or launch the user's desktop browser during ordinary tests.
@@ -6507,6 +6508,89 @@ describe("personal agent", () => {
     } finally {
       await server.close();
       agent.close();
+    }
+  });
+
+  it("answers /health while the agent is still recovering and serves state once it is ready", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const lifecycle = new AgentLifecycle(() => {
+      const agent = new PersonalAgent({ dataDir, kernel: new FakeKernel(), timeZone: "Asia/Shanghai" });
+      const start = agent.start.bind(agent);
+      agent.start = async () => { await gate; await start(); };
+      return agent;
+    }, { pollMs: 60_000, log: () => {} });
+    const server = await startAgentServer({ lifecycle, pageSecret: "page-secret" });
+    const headers = { "x-regenic-page-secret": "page-secret" };
+    try {
+      lifecycle.begin();
+      const health = await fetch(`${server.url}/health`, { headers });
+      assert.equal(health.status, 200);
+      assert.deepEqual(await health.json(), { ok: true, phase: "starting" });
+      const page = await fetch(server.url, { headers });
+      assert.equal(page.status, 200);
+      assert.match(await page.text(), /助手正在启动/);
+      const early = await fetch(`${server.url}/api/state`, { headers });
+      assert.equal(early.status, 503);
+      assert.equal(early.headers.get("retry-after"), "1");
+      assert.equal((await early.json()).error.code, "starting");
+      const write = await fetch(`${server.url}/api/messages`, {
+        method: "POST",
+        headers: { ...headers, "content-type": "application/json" },
+        body: JSON.stringify({ text: "早到", client_id: "early" }),
+      });
+      assert.equal(write.status, 503);
+      release();
+      for (let i = 0; i < 100 && lifecycle.phase !== "ready"; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(lifecycle.phase, "ready");
+      const state = await fetch(`${server.url}/api/state`, { headers });
+      assert.equal(state.status, 200);
+      assert.equal((await state.json()).bubbles.some((bubble) => bubble.client_id === "early"), false);
+    } finally {
+      await server.close();
+      lifecycle.close();
+    }
+  });
+
+  it("reopens the agent after a failed start instead of leaving the process unreachable", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "regenic-agent-"));
+    const opened = [];
+    const lifecycle = new AgentLifecycle(() => {
+      const agent = new PersonalAgent({ dataDir, kernel: new FakeKernel(), timeZone: "Asia/Shanghai" });
+      opened.push(agent);
+      if (opened.length === 1) agent.start = async () => { throw new Error("kernel down"); };
+      return agent;
+    }, { pollMs: 60_000, retryMs: () => 20, log: () => {} });
+    const server = await startAgentServer({ lifecycle, pageSecret: "page-secret" });
+    const headers = { "x-regenic-page-secret": "page-secret" };
+    const logged = console.error;
+    console.error = () => {};
+    try {
+      lifecycle.begin();
+      for (let i = 0; i < 100 && lifecycle.phase !== "failed"; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+      assert.equal(lifecycle.phase, "failed");
+      assert.equal(lifecycle.error, "kernel down");
+      const health = await fetch(`${server.url}/health`, { headers });
+      assert.equal(health.status, 200);
+      const failed = await fetch(`${server.url}/api/state`, { headers });
+      assert.equal(failed.status, 503);
+      assert.equal((await failed.json()).error.code, "start_failed");
+      for (let i = 0; i < 100 && lifecycle.phase !== "ready"; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(lifecycle.phase, "ready");
+      assert.equal(opened.length, 2);
+      assert.equal(lifecycle.agent, opened[1]);
+      assert.equal((await fetch(`${server.url}/api/state`, { headers })).status, 200);
+    } finally {
+      console.error = logged;
+      await server.close();
+      lifecycle.close();
     }
   });
 
