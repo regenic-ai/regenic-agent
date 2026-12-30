@@ -30,6 +30,18 @@ describe("architecture boundaries", () => {
     }
   });
 
+  it("listens before recovery so the host health check never waits on start()", () => {
+    const main = source("main.ts");
+    assert.equal(main.includes("agent.start("), false);
+    assert.equal(main.includes(".poll("), false);
+    const listen = main.indexOf("await startAgentServer(");
+    const begin = main.indexOf("lifecycle.begin(");
+    assert.equal(listen >= 0 && begin > listen, true);
+    const server = source("server.ts");
+    assert.equal(server.includes(".poll("), false);
+    assert.equal(server.includes("setInterval("), false);
+  });
+
   it("lets the scheduler resume dispatch while launched work is still running", () => {
     const loop = source("conversation-loop.ts");
     assert.equal(loop.includes("await Promise.all(batch)"), false);

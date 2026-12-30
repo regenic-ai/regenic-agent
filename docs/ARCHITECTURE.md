@@ -31,7 +31,7 @@ flowchart TB
   P --> DB
 ```
 
-The desktop page posts to `/api/messages` and reads `/api/state`. The [server](../src/server.ts) polls the [agent](../src/agent.ts) every two seconds by default, even while the page is closed if the app process is running. The [kernel client](../src/kernel.ts) owns the connection to Regenic. The page never needs to open an executor session.
+The desktop page posts to `/api/messages` and reads `/api/state`. The [server](../src/server.ts) only routes requests. The process listens first; the [lifecycle](../src/lifecycle.ts) then opens the store, runs startup recovery and the first poll. The host treats `/health` as a liveness check and waits only a few seconds, so `/health` returns 200 from the moment the port is open, with the current phase: `starting`, `ready` or `failed`. Until recovery finishes, other `/api/*` routes return 503 with `Retry-After`, and the page shows 助手正在启动…. A failed start closes that agent and reopens it with backoff instead of exiting. Once ready, the lifecycle polls the [agent](../src/agent.ts) every two seconds by default, even while the page is closed if the app process is running. The [kernel client](../src/kernel.ts) owns the connection to Regenic. The page never needs to open an executor session.
 
 [Conversation sync](../src/conversation-sync.ts) selects runs to read. The agent still drives pagination, retries and persistence. The [projector](../src/message-projector.ts) updates local entries. Replaying sealed results must never send a message, create a task or write a memory.
 

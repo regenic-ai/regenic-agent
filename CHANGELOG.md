@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Move task groups into an orchestration module behind a facade. The core routes planner calls, projection ownership and answer writes through ports, with architecture tests guarding the boundary.
 - Return steps that differ only in punctuation or filler words to the planner. Hint at likely summary or dependent steps on the approval card without changing the plan.
 
+### Fixed
+
+- The assistant appears in the sidebar again when startup recovery takes longer than the host's health check. The app listens and answers `/health` before recovery and the first poll finish, and the page shows 助手正在启动… until it is ready. A failed start is retried in the same process. ([#29](https://github.com/regenic-ai/regenic-agent/issues/29))
+
 ## [0.3.0-alpha.12] - 2026-12-30
 
 - Use actual cancellation status in attempt history and diagnostics.
