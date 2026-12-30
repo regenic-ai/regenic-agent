@@ -1,4 +1,5 @@
-import { goalImpact, replacementInstruction } from "./group-impact";
+import { goalImpact, replacementInstruction } from "./impact";
+import { planWarnings } from "./planner";
 export const groupDialog = `
 <dialog id="group-dialog">
   <form id="group-form">
@@ -15,6 +16,11 @@ export const groupDialog = `
       <label><input type="checkbox" name="strict"> 必须系统级只读（当前执行器未验证，勾选将阻止启动）</label>
     </details>
     <label>汇总执行器<select name="summary"></select></label>
+    <label>协调方式<select name="autonomy"><option value="assisted">协助：协调者可回答提问、跟进已完成步骤，并重试一次失败步骤</option><option value="auto">自动：在批准范围内可新增步骤、重试和部分交付</option><option value="manual">手动：提问和失败都交给我</option></select></label>
+    <label>最多启动次数<input name="max_starts" type="number" min="8" max="24" value="8"></label>
+    <label>最多新增步骤<input name="max_added" type="number" min="0" max="4" value="0"></label>
+    <label><input type="checkbox" name="allow_partial"> 允许协调者在授权范围内部分交付</label>
+    <label><input type="checkbox" name="serialize"> 步骤会改同一工作区，改为依次执行</label>
     <p>每位执行器将收到目标和自己的指令。汇总执行器会收到所有入选结果。请仅选择可信执行器，原生工具沿用其现有权限。</p>
     <p role="alert"></p>
     <button type="button" id="group-close">取消</button>
@@ -38,6 +44,7 @@ export const groupScript = `
     const addWorker = document.querySelector("#add-worker");
     const removeWorker = document.querySelector("#remove-worker");
     let groupRequest, groupConversation, groupChoices, editingPlan;
+    const planHints = ${planWarnings.toString()};
     removeWorker.onclick = () => {
       if (workers.children.length > 2) workers.lastElementChild.remove();
       addWorker.disabled = false;
@@ -45,7 +52,7 @@ export const groupScript = `
     };
     function workerRow() {
       const row = document.createElement("div");
-      row.innerHTML = '<select aria-label="步骤执行器">' + groupChoices + '</select><textarea aria-label="步骤指令" required maxlength="2000" rows="2" placeholder="输入独立的工作步骤"></textarea>';
+      row.innerHTML = '<select aria-label="步骤执行器">' + groupChoices + '</select><textarea aria-label="步骤指令" required maxlength="2000" rows="2" placeholder="输入工作步骤"></textarea><input aria-label="依赖步骤" maxlength="20" placeholder="依赖步骤序号，如 1,2；留空表示可并行">';
       row.querySelector("select").selectedIndex = workers.children.length % row.querySelector("select").options.length;
       workers.append(row);
       addWorker.disabled = workers.children.length >= 4;
@@ -72,6 +79,16 @@ export const groupScript = `
       document.querySelector("#shared-requirements").open=false;
       groupForm.elements.summary.innerHTML = groupChoices;
       groupForm.elements.summary.value = executor.value;
+      groupForm.elements.autonomy.value = plan?.autonomy === "manual" || plan?.autonomy === "auto" ? plan.autonomy : "assisted";
+      groupForm.elements.max_starts.value = plan?.max_starts || (groupForm.elements.autonomy.value === "auto" ? 16 : 8);
+      groupForm.elements.max_added.value = plan?.max_added ?? (groupForm.elements.autonomy.value === "auto" ? 2 : 0);
+      groupForm.elements.allow_partial.checked = !!plan?.allow_partial;
+      groupForm.elements.serialize.checked = !!plan?.serialize;
+      groupForm.elements.autonomy.onchange = () => {
+        if (groupForm.elements.autonomy.value !== "auto") return;
+        if (Number(groupForm.elements.max_starts.value) <= 8) groupForm.elements.max_starts.value = 16;
+        if (Number(groupForm.elements.max_added.value) === 0) groupForm.elements.max_added.value = 2;
+      };
       groupForm.querySelector("[role=alert]").textContent = "";
       workers.replaceChildren();
       if (plan) {
@@ -82,6 +99,7 @@ export const groupScript = `
             workerRow();
             workers.lastElementChild.querySelector("textarea").value = step.instruction;
             workers.lastElementChild.querySelector("select").value = step.executor_id;
+            workers.lastElementChild.querySelector("input").value = (step.depends_on || []).join(",");
           }
         }
       } else { workerRow(); workerRow(); }
@@ -99,15 +117,16 @@ export const groupScript = `
         groupForm.querySelector("[role=alert]").textContent="请填写目标，目标和共享要求合计不超过 2000 字";
         submit.disabled=false;return;
       }
-      const body = {goal,require_sources:groupForm.elements.evidence.checked,strict_readonly:groupForm.elements.strict.checked,conversation_id:groupConversation,client_request_id:groupRequest,
-        executor_id:groupForm.elements.summary.value, steps:Array.from(workers.children,row => ({
-          instruction:row.querySelector("textarea").value, executor_id:row.querySelector("select").value
-        }))};
+      const body = {goal,require_sources:groupForm.elements.evidence.checked,strict_readonly:groupForm.elements.strict.checked,autonomy:groupForm.elements.autonomy.value,max_starts:Number(groupForm.elements.max_starts.value),max_added:Number(groupForm.elements.max_added.value),allow_partial:groupForm.elements.allow_partial.checked,serialize:groupForm.elements.serialize.checked,conversation_id:groupConversation,client_request_id:groupRequest,
+        executor_id:groupForm.elements.summary.value, steps:Array.from(workers.children,row => {
+          const deps = row.querySelector("input").value.split(/[,，\s]+/).filter(Boolean).map(Number);
+          return { instruction:row.querySelector("textarea").value, executor_id:row.querySelector("select").value, ...(deps.length?{depends_on:deps}:{}) };
+        })};
       try {
         if (editingPlan) {
           await post("/api/task-groups/"+editingPlan.id+"/actions", JSON.stringify({
             action:"approve", expected_version:editingPlan.version, client_request_id:groupRequest,
-            plan:{goal,executor_id:body.executor_id,steps:body.steps,require_sources:body.require_sources,strict_readonly:body.strict_readonly}
+            plan:{goal,executor_id:body.executor_id,steps:body.steps,require_sources:body.require_sources,strict_readonly:body.strict_readonly,autonomy:body.autonomy,max_starts:body.max_starts,max_added:body.max_added,allow_partial:body.allow_partial,serialize:body.serialize}
           }));
         } else await post("/api/task-groups", JSON.stringify(body));
         dialog.close();
@@ -257,7 +276,7 @@ export const groupScript = `
     });
     function groupCard(g) {
       const phases = {running:"执行中",needs_decision:"需要处理",synthesizing:"正在汇总",delivered:"已交付",partial:"部分交付",stopped:"已停止",stopping:"停止中"};
-      const states = {running:"执行中",checking:"核对启动",queued:"排队中",waiting:"等你回答",ready:"结果可用",syncing:"正在同步",failed:"未完成",stopped:"已停止"};
+      const states = {running:"执行中",checking:"核对启动",queued:"排队中",blocked:"前置步骤未完成",waiting:g.holds_user?"协调者处理中":"等你回答",ready:"结果可用",syncing:"正在同步",failed:"未完成",stopped:"已停止"};
       const label = id => {
         const name = lastState.executors.find(e => e.id === id)?.label || id;
         return escapeText(lastState.executors.filter(e=>e.label===name).length>1 ? name+" ("+id+")" : name);
@@ -268,19 +287,25 @@ export const groupScript = `
       if (g.phase === "awaiting_approval") {
         const available = g.steps.every(s=>lastState.executors.some(e=>e.id===s.executor_id && e.interactive && (!lastState.group_policy || lastState.group_policy.allowed.includes(e.id))));
         const count = new Set(work.map(s=>s.executor_id)).size;
+        const hints = planHints(work.map(s=>({instruction:s.instruction,depends_on:s.depends_on})));
         return '<section class="group-card plan" data-group-id="'+g.id+'"><b>协作计划 · 等你确认</b><p>'+escapeText(g.goal)+'</p>'+
-          work.map((s,i)=>'<div><b>'+(i+1)+'. '+label(s.executor_id)+'</b><br>'+escapeText(s.instruction)+'</div>').join("")+
+          work.map((s,i)=>'<div><b>'+(i+1)+'. '+label(s.executor_id)+'</b>'+(s.depends_on?.length?'<small> · 等待步骤 '+s.depends_on.join('、')+'</small>':'')+'<br>'+escapeText(s.instruction)+(hints[i]?'<br><small class="group-warning" data-plan-hint>'+escapeText(hints[i])+'</small>':'')+'</div>').join("")+
           '<div>汇总交付 · '+label(summary.executor_id)+(g.require_sources?' · 缺少原始证据时需复核':'')+'</div>'+
           '<p>各执行器接收目标和各自的步骤，汇总执行器接收各步结果。原生工具沿用各自权限。</p>'+
-          '<small>预计 '+(work.length+1)+' 次调用，含重试最多 8 次 · '+(available ? (count>1 ? '最多同时执行两步' : '同一执行器将按顺序执行') : '有执行器不可用，请调整分工')+'</small><br>'+
+          '<label>协调方式 <select name="autonomy" aria-label="协调方式"><option value="assisted"'+(g.autonomy==="assisted"||!g.autonomy?" selected":"")+'>协助：可回答提问、跟进已完成步骤，并重试一次失败步骤</option><option value="auto"'+(g.autonomy==="auto"?" selected":"")+'>自动：在批准范围内可新增步骤、重试和部分交付</option><option value="manual"'+(g.autonomy==="manual"?" selected":"")+'>手动：提问和失败都交给我</option></select></label>'+
+          '<label>最多启动 <input name="max_starts" type="number" min="8" max="24" value="'+(g.max_starts||8)+'" aria-label="最多启动次数"></label>'+
+          '<label>最多新增 <input name="max_added" type="number" min="0" max="4" value="'+(g.max_added||0)+'" aria-label="最多新增步骤"></label>'+
+          '<label><input name="allow_partial" type="checkbox"'+(g.allow_partial?" checked":"")+'> 允许部分交付</label>'+
+          (g.workspace_warning?'<p class="group-warning" data-workspace-warning>当前不能隔离工作区。若这些步骤会改同一仓库，可能互相覆盖。</p><label><input name="serialize" type="checkbox"'+(g.serialize?" checked":"")+'> 改为依次执行</label>':'')+
+          '<small data-plan-pace>预计 '+(work.length+1)+' 次调用，含重试和协调最多 '+(g.max_starts||8)+' 次 · '+(available ? (g.serialize || count<=1 ? '步骤将按顺序执行' : '最多同时执行两步') : '有执行器不可用，请调整分工')+(g.autonomy!=="manual"?' · 确认后协调者可在此范围内自行安排':'')+'</small><br>'+
           (available ? action("approve","确认并开始") : "")+action("edit","调整计划")+action("decline","放弃")+'</section>';
       }
       if (g.automatic && g.phase==="stopped" && !work.some(s=>s.task_id)) return '<section class="group-card" data-group-id="'+g.id+'">已放弃协作计划 · 未执行</section>';
       const busy = summary.task_id && ["running","checking","waiting"].includes(summary.state);
       const done=["delivered","partial"].includes(g.phase);
       const folded = foldedGroups.has(g.id) || (done && !expandedGroups.has(g.id));
-      const budget=8-(g.impact_calls||0)-g.steps.reduce((n,s)=>n+s.attempt,0);
-      const issues=g.steps.filter(s=>s.offline||s.state==="failed"||s.state==="waiting");
+      const budget=(g.max_starts||8)-(g.impact_calls||0)-(g.coordinator_calls||0)-g.steps.reduce((n,s)=>n+s.attempt,0);
+      const issues=g.steps.filter(s=>s.offline||(!g.holds_user&&(s.state==="failed"||s.state==="waiting")));
       const hint=g.steps.some(s=>s.pending&&s.control?.kind==="replan")?"目标已调整，等待旧执行结束。旧结果不会纳入汇总。":g.stale?"来源有更新，请重新核对":g.review?"缺少原始证据，请复核后决定是否汇总":
         issues.map(s=>label(s.executor_id)+(s.offline?" 离线":s.state==="waiting"?" 等你回答":s.excluded?" 已排除":" 未完成")).join(" · ");
       const sources=work.map((s,i)=>s.state==="ready"?action("source","[S"+(i+1)+"] "+label(s.executor_id),s.key):"").join("");
@@ -291,15 +316,20 @@ export const groupScript = `
         '<small>更新于 '+escapeText((g.updated_at||"").split("#")[0].replace("T"," ").slice(0,19))+' UTC</small>'+
         (budget===0&&g.phase==="needs_decision"?'<p class="group-warning">调用预算已用完，请保留已有结果并停止本组。</p>':'')+
         (hint?'<p class="group-warning">'+escapeText(hint)+'</p>':'')+
+        (g.holds_user||g.coordinating?'<p>协调者正在处理新的事件。</p>':'')+
+        (g.gate?'<div class="card group-gate" data-card="'+escapeAttr("gate-"+g.gate.id)+'" data-gate="'+escapeAttr(g.gate.id)+'" data-group="'+g.id+'" data-version="'+g.version+'">'+renderQuestion({id:"gate-"+g.gate.id,payload:g.gate.payload},"")+'</div>':'')+
+        (g.activity?.length?'<details data-progress="activity-'+g.id+'"><summary>活动 · '+escapeText(g.activity.at(-1).body)+'</summary>'+(g.activity_omitted?'<small>更早的 '+g.activity_omitted+' 条已省略</small><br>':'')+g.activity.map(item=>'<small>'+escapeText((item.at||"").split("#")[0].replace("T"," ").slice(11,19))+' UTC · '+escapeText(item.body)+'</small>').join("<br>")+'</details>':'')+
         (done?'<div>第 '+g.generation+' 版 · 查看依据 '+sources+'</div>':'')+history+
         ((done||["running","needs_decision","synthesizing"].includes(g.phase))&&budget>=1&&!g.steps.some(s=>s.pending)?action("revise_goal",done?"调整目标并重做":"调整目标"):"")+
         '<div class="group-rows" '+(folded?' hidden':'')+'>'+
         g.steps.filter(s=>s.key!=="__summary"||!g.revising||s.pending).map((s,i) => '<div>'+(i<work.length?(i+1)+'. ':'')+escapeText(s.instruction)+'<small> · '+label(s.executor_id)+' · '+(!s.task_id && g.phase==="stopped" ? "已取消" : (s.excluded||states[s.state]))+'</small>' +
+          (!s.task_id&&s.depends_on?.length?'<small> · 依赖步骤 '+s.depends_on.join('、')+'</small>':'')+
+          (s.question?'<div class="card group-question" data-card="'+escapeAttr("question-"+s.question.id)+'" data-worker-question="'+escapeAttr(s.question.id)+'" data-group="'+g.id+'" data-version="'+g.version+'">'+renderQuestion({id:"question-"+s.question.id,payload:s.question.payload},"").replace("提交回答",g.holds_user?"由我回答":"提交回答")+'</div>':'')+
           (s.offline?'<small> · 等待重新连接，尚未派发</small>':'')+
           (s.state==="stopped"&&s.status_line?'<small> · '+escapeText(s.status_line)+'</small>':'')+
           (s.last_activity&&s.state==="running"&&Date.now()-Date.parse(s.last_activity.split("#")[0])>900000?'<small> · 已超过 15 分钟无进展，请核对执行器</small>':'')+
           (s.text && s.key!=="__summary" ? '<details data-progress="group-'+g.id+'-'+s.key+'"><summary>查看结果 · '+((s.evidence||[]).some(e=>e.entry)?"有来源记录":"执行器陈述")+'</summary>'+escapeText(s.text)+'<br><small>运行 '+escapeText(s.run_id || "")+' · 第 '+s.attempt+' 次'+
-            (s.evidence || []).filter(e=>e.entry).map(e=>' · '+escapeText(e.entry)+' v'+(e.revision || 0)).join("")+'</small>'+(s.source_thread_id?'<br><button type="button" class="quiet" data-act="thread" data-thread="'+escapeAttr(s.source_thread_id)+'">查看执行会话</button>':'')+'</details>'  : '')+
+            (s.evidence || []).filter(e=>e.entry).map(e=>' · '+escapeText(e.entry)+' v'+(e.revision || 0)).join("")+'</small>'+(s.artifacts?'<br><small>产物'+(s.artifacts.branch?' · '+escapeText(s.artifacts.branch):'')+(s.artifacts.files?.length?' · '+s.artifacts.files.map(escapeText).join('、'):'')+'</small>':'')+(s.source_thread_id?'<br><button type="button" class="quiet" data-act="thread" data-thread="'+escapeAttr(s.source_thread_id)+'">查看执行会话</button>':'')+'</details>'  : '')+
           (s.history?.length?'<details data-progress="attempts-'+g.id+'-'+s.key+'"><summary>尝试记录 · '+s.history.length+'</summary>'+
             s.history.map(h=>'<small>第 '+h.attempt_no+' 次 · '+label(h.executor_id)+' · '+escapeText(({running:"运行中",done:"完成",cancelled:"已取消",failed:"失败",stopped:"已停止",queued:"排队中"})[h.status]||h.status)+' · '+escapeText(h.created_at.split("#")[0])+' · '+escapeText(h.run_id||"未派发")+(h.unsupported&&h.status==="running"?" · 远端不支持取消，仍在等待执行结束":"")+'</small>').join("<br>")+'</details>':'')+
           stepControls(g,s,action,label)+
@@ -308,4 +338,18 @@ export const groupScript = `
         (budget>0 && !busy && g.phase==="needs_decision" && work.some(s=>s.state==="failed") && work.some(s=>s.state==="ready") && work.every(s=>["ready","failed"].includes(s.state)) ? action("partial","用已有结果汇总"):"")+
         (["running","needs_decision","synthesizing"].includes(g.phase) ? action("stop","停止整组"):"")+'</section>';
     }
+    document.addEventListener("change", event => {
+      const field = event.target;
+      if (field?.name === "serialize") {
+        const pace = field.closest(".group-card")?.querySelector("[data-plan-pace]");
+        if (pace) pace.textContent = pace.textContent.replace(field.checked ? "最多同时执行两步" : "步骤将按顺序执行", field.checked ? "步骤将按顺序执行" : "最多同时执行两步");
+        return;
+      }
+      if (!field || field.name !== "autonomy" || field.value !== "auto") return;
+      const root = field.form || field.closest(".group-card");
+      const starts = root?.querySelector("[name=max_starts]");
+      const added = root?.querySelector("[name=max_added]");
+      if (starts && Number(starts.value) <= 8) starts.value = 16;
+      if (added && Number(added.value) === 0) added.value = 2;
+    });
 `;

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Let auto coordination deliver partially inside the approved scope while the group is still running. A summary request with a step still missing goes back to the coordinator instead of opening an empty gate.
+- Move recovered group attempts to the new origin through the answer port, and keep worker question options in their own mail column.
+- Render worker questions with the shared question card, including any options the executor offered.
+- Render group decision gates with the shared question card, and keep the chosen option across refreshes.
+- Show a timed activity stream on the group card, with short worker reports and the coordinator's decision reasons.
+- Let the user follow up a finished group step with the original assignment and last result, resuming the same executor when it can continue.
+- Keep a coordinated group in progress while the coordinator can still handle a worker failure or question, and ask the user only when a person is needed.
+- Carry the previous assignment and last result into a reworked group step, and resume the same executor when it supports continuation.
+- Read group execution state through a read model and run group scheduling on its own loop.
+- Warn when parallel steps share a workspace, let the user serialize them, and keep reported files on the step result until the kernel can isolate worktrees.
+- Let the coordinator follow up finished steps, add work inside an approved envelope, and run in auto mode with a larger start budget.
+- Wake a coordinator on worker questions and step failures. In assisted mode it may answer or retry once, and otherwise opens a decision gate for the user.
+- Let plan steps declare dependencies, start them after their inputs finish and hand them the upstream results.
+- Give tool-capable group workers report, question and progress tools, record every report in a group inbox and let users answer worker questions.
+- Move task groups into an orchestration module behind a facade. The core routes planner calls, projection ownership and answer writes through ports, with architecture tests guarding the boundary.
+- Return steps that differ only in punctuation or filler words to the planner. Hint at likely summary or dependent steps on the approval card without changing the plan.
+
 ### Fixed
 
 - The assistant appears in the sidebar again when startup recovery takes longer than the host's health check. The app listens and answers `/health` before recovery and the first poll finish, and the page shows 助手正在启动… until it is ready. A failed start is retried in the same process. ([#29](https://github.com/regenic-ai/regenic-agent/issues/29))

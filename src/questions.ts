@@ -23,7 +23,7 @@ export interface QuestionAnswer {
 }
 
 export interface QuestionPayload {
-  source: "run" | "schedule";
+  source: "run" | "schedule" | "group";
   proposal_id?: string;
   operation_id?: string;
   version?: number;

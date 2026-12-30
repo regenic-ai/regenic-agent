@@ -1,8 +1,11 @@
-import type { RunRecord } from "./store";
-import { readPlan } from "./message-projector";
-import { arrivedAnswer, resolveOutcome } from "./outcome";
+import type { RunRecord } from "../store";
+import { readPlan } from "../message-projector";
+import { arrivedAnswer, resolveOutcome } from "../outcome";
 
-export type StepState = "queued" | "checking" | "running" | "waiting" | "syncing" | "failed" | "ready" | "stopped";
+export type StepState =
+  | "queued" | "checking" | "running" | "waiting" | "syncing" | "failed" | "ready" | "stopped"
+  /** Not started because a dependency has not produced a usable result. */
+  | "blocked";
 export interface Result {
   state: StepState;
   text?: string;
@@ -28,4 +31,11 @@ export function classifyResult(run: RunRecord, waiting: boolean): Result {
 
 export function canSummarize(states: StepState[], partial: boolean): boolean {
   return states.includes("ready") && states.every((s) => s === "ready" || (partial && s === "failed"));
+}
+
+export function attemptStatus(dispatch: string, taskStatus: string | undefined, runStatus: string | undefined) {
+  if (dispatch === "cancelled" || runStatus === "cancelled") return "cancelled";
+  if (runStatus === "failed") return "failed";
+  if (dispatch === "queued" && taskStatus === "running") return "queued";
+  return taskStatus ?? "queued";
 }

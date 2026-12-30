@@ -1,14 +1,15 @@
 import { randomUUID } from "node:crypto";
-import type { ExecutorChoice } from "./capabilities";
-import type { RunSnapshot, StartRunInput } from "./kernel";
-import { groupRelease } from "./group-release";
+import type { ExecutorChoice } from "../capabilities";
+import type { RunSnapshot, StartRunInput } from "../kernel";
+import { groupRelease } from "./release";
 import {
   GroupService,
   GroupError,
   fingerprint,
+  planEnvelope,
   type Input,
-} from "./group-service";
-import type { Group } from "./group-store";
+} from "./service";
+import type { Group } from "./store";
 
 interface ReviewHost {
   start(request: StartRunInput): Promise<RunSnapshot>;
@@ -118,7 +119,7 @@ export class ImpactReviews {
     )
       throw new GroupError("目标或进度已变化，请复核", 409);
     const primary = g.parent_run_id
-      ? this.service.store.run(g.parent_run_id)?.executor_id
+      ? this.service.reads.run(g.parent_run_id)?.executor_id
       : g.executor_id;
     const policy = groupRelease(catalog);
     if (!primary || policy.mode !== "auto" || !policy.allowed.includes(primary))
@@ -135,8 +136,9 @@ export class ImpactReviews {
       steps.some((s) => s.task_id && this.service.pendingControl(s.task_id)) ||
       steps.reduce((sum, s) => sum + s.current_no, 0) +
         this.db.reviewCount(id) +
+        this.db.coordinatorCount(id) +
         3 >
-        8
+        planEnvelope(this.group(id)!.plan_json).maxStarts
     )
       throw new GroupError("正在核对操作或剩余预算不足，使用本地规则", 409);
     const slots = this.active();

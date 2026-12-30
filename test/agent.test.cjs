@@ -661,7 +661,8 @@ describe("personal agent", () => {
 
   it("keeps kernel paths inside the kernel client", async () => {
     const sourceDir = join(__dirname, "..", "src");
-    const files = await readdir(sourceDir);
+    const files = (await readdir(sourceDir, { recursive: true })).filter((file) => file.endsWith(".ts"));
+    assert.ok(files.some((file) => file.startsWith("orchestration")));
     for (const file of files) {
       if (file === "kernel.ts") continue;
       const source = await readFile(join(sourceDir, file), "utf8");
@@ -740,7 +741,7 @@ describe("personal agent", () => {
       assert.match(kernel.starts[1].task, /改查提交/);
       assert.match(kernel.starts[2].task, /改查发布/);
       for (let i = 1; i <= 2; i++) {
-        assert.equal(kernel.starts[i].clientTools, undefined);
+        assert.deepEqual(kernel.starts[i].clientTools.map((t) => t.name), ["report_result", "ask_coordinator", "note_progress"]);
         kernel.complete(kernel.starts[i].returned.run_id, "材料" + i);
       }
       await restarted.poll();
@@ -783,6 +784,521 @@ describe("personal agent", () => {
       assert.equal(agent.snapshot().task_groups.length, 1);
       assert.equal(agent.snapshot().task_groups[0].phase, "stopped");
       assert.equal(kernel.starts.length, 1);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("rejects normalized duplicates but only hints at summary or dependent steps on the card", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("比较两个仓库", "dedupe");
+      const runId = kernel.starts[0].returned.run_id;
+      kernel.pending(runId, "start_task_group", {
+        goal: "对比",
+        steps: [{ instruction: "请查一下甲仓库存。" }, { instruction: "查甲仓库存" }],
+      });
+      await agent.poll();
+      assert.match(kernel.answers.at(-1).input.error, /步骤 2 与步骤 1 重复/);
+      assert.equal(agent.snapshot().task_groups.length, 0);
+      const instructions = ["查甲仓库存", "根据步骤1的结果查乙仓", "汇总以上结果，输出对比表格"];
+      kernel.pending(runId, "start_task_group", {
+        goal: "对比库存",
+        steps: instructions.map((instruction) => ({ instruction })),
+      });
+      await agent.poll();
+      const g = agent.snapshot().task_groups[0];
+      assert.equal(g.phase, "awaiting_approval");
+      assert.equal(g.goal, "对比库存");
+      assert.deepEqual(g.steps.filter((s) => s.key !== "__summary").map((s) => s.instruction), instructions);
+      const { planWarnings } = require("../dist/orchestration/planner");
+      const hints = planWarnings(instructions);
+      assert.equal(hints[0], "");
+      assert.match(hints[1], /没有声明依赖/);
+      assert.equal(planWarnings([{ instruction: instructions[1], depends_on: [1] }])[0], "");
+      assert.match(hints[2], /最终汇总重复/);
+      assert.deepEqual(
+        planWarnings(["列出金额在1万元以上的订单", "汇总各地区销售数据", "第一步先查库存，第二步再核对合同"]),
+        ["", "", ""],
+      );
+      const html = agentPageHtml();
+      assert.match(html, /const planHints = function planWarnings/);
+      assert.match(html, /自动：在批准范围内可新增步骤、重试和部分交付/);
+      assert.match(html, /最多启动次数/);
+      assert.match(html, /当前不能隔离工作区/);
+      assert.match(html, /改为依次执行/);
+      assert.match(html, /data-plan-pace/);
+      assert.match(html, /协调者处理中/);
+      assert.match(html, /由我回答/);
+      assert.match(html, /跟进已完成步骤/);
+      assert.match(html, /发送跟进/);
+      assert.match(html, /活动 · /);
+      assert.match(html, /UTC · /);
+      assert.match(html, /group-gate/);
+      assert.match(html, /需要你决定/);
+      assert.match(html, /renderQuestion\(\{id:"gate-"/);
+      assert.match(html, /group-question/);
+      assert.match(html, /data-worker-question/);
+      assert.match(html, /renderQuestion\(\{id:"question-"/);
+      for (const [, body] of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) new (require("node:vm").Script)(body);
+    } finally {
+      agent.close();
+    }
+  });
+
+  async function approvedGroup(agent, kernel, steps, approve = {}) {
+    await agent.postMessage("协作核查", "worker-" + Math.random());
+    const runId = kernel.starts.at(-1).returned.run_id;
+    kernel.pending(runId, "start_task_group", { goal: "核查结论", steps });
+    await agent.poll();
+    const g = agent.snapshot().task_groups.at(-1);
+    agent.groupAction(g.id, { action: "approve", client_request_id: "approve-" + g.id, expected_version: g.version, ...approve });
+    await agent.poll();
+    return agent.snapshot().task_groups.find((item) => item.id === g.id);
+  }
+
+  async function finishWorker(agent, kernel, start, outcome, summary) {
+    kernel.pending(start.returned.run_id, "report_result", { outcome, summary });
+    await agent.poll();
+    kernel.runs.get(start.returned.run_id).pending_calls = [];
+    kernel.complete(start.returned.run_id, "");
+    await agent.poll();
+  }
+
+  it("accepts one structured report per attempt and uses it as the step result", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      const g = await approvedGroup(agent, kernel, [{ instruction: "查库存" }, { instruction: "查合同" }]);
+      const workers = kernel.starts.filter((start) => start.clientTools?.some((t) => t.name === "report_result"));
+      assert.equal(workers.length, 2);
+      assert.match(workers[0].task, /协作步骤工具/);
+      const runId = workers[0].returned.run_id;
+      kernel.pending(runId, "report_result", { outcome: "succeeded", summary: "库存 34" });
+      await agent.poll();
+      assert.deepEqual(kernel.answers.at(-1).input.result, { status: "recorded" });
+      kernel.pending(runId, "report_result", { outcome: "succeeded", summary: "改成 35" });
+      await agent.poll();
+      assert.match(kernel.answers.at(-1).input.error, /只能提交一次/);
+      kernel.runs.get(runId).pending_calls = [];
+      kernel.complete(runId, "");
+      kernel.complete(workers[1].returned.run_id, "合同齐全");
+      await agent.poll();
+      const step = agent.snapshot().task_groups.find((item) => item.id === g.id).steps[0];
+      assert.equal(step.state, "ready");
+      assert.equal(step.text, "库存 34");
+      const summary = kernel.starts.at(-1);
+      assert.match(summary.task, /库存 34/);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("records reported files and can serialize a plan that would otherwise run in parallel", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      const parallel = await approvedGroup(agent, kernel, [{ instruction: "查库存" }, { instruction: "查合同" }]);
+      assert.equal(parallel.workspace_warning, true);
+      assert.equal(kernel.starts.filter((start) => start.clientTools?.some((t) => t.name === "report_result")).length, 2);
+      const workers = kernel.starts.filter((start) => start.clientTools?.some((t) => t.name === "report_result"));
+      kernel.pending(workers[0].returned.run_id, "report_result", {
+        outcome: "succeeded",
+        summary: "库存 34",
+        artifacts: { branch: "worker/stock", files: ["inventory.md"] },
+      });
+      await agent.poll();
+      const reported = agent.snapshot().task_groups.find((item) => item.id === parallel.id).steps[0];
+      assert.deepEqual(reported.artifacts, { branch: "worker/stock", files: ["inventory.md"] });
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("starts serialized steps one after another", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      const g = await approvedGroup(agent, kernel, [{ instruction: "查库存" }, { instruction: "查合同" }], { serialize: true });
+      assert.equal(g.serialize, true);
+      assert.deepEqual(g.steps[1].depends_on, [1]);
+      assert.equal(g.steps[1].state, "queued");
+      const workers = kernel.starts.filter((start) => start.clientTools?.some((t) => t.name === "report_result"));
+      assert.equal(workers.length, 1);
+      assert.match(workers[0].task, /查库存/);
+      await finishWorker(agent, kernel, workers[0], "succeeded", "库存 34");
+      const next = kernel.starts.filter((start) => start.clientTools?.some((t) => t.name === "report_result"));
+      assert.equal(next.length, 2);
+      assert.match(next[1].task, /查合同/);
+      assert.match(next[1].task, /库存 34/);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("holds a worker question until the user answers and replays the answer to the worker", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await agent.postMessage("协作核查", "worker-manual");
+      const planRun = kernel.starts.at(-1).returned.run_id;
+      kernel.pending(planRun, "start_task_group", { goal: "核查结论", steps: [{ instruction: "查库存" }, { instruction: "查合同" }] });
+      await agent.poll();
+      const draft = agent.snapshot().task_groups.at(-1);
+      agent.groupAction(draft.id, { action: "approve", client_request_id: "approve-" + draft.id, expected_version: draft.version, autonomy: "manual" });
+      await agent.poll();
+      const g = agent.snapshot().task_groups.find((item) => item.id === draft.id);
+      const runId = kernel.starts.find((start) => start.clientTools?.some((t) => t.name === "ask_coordinator")).returned.run_id;
+      const asked = "按哪个仓库统计？\n选项：见上表";
+      const call = kernel.pending(runId, "ask_coordinator", { question: asked, options: ["甲仓", "乙仓"] });
+      await agent.poll();
+      await agent.poll();
+      assert.equal(kernel.answers.some((a) => a.input.callId === call.call_id), false);
+      let group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      const asking = group.steps.find((s) => s.run_id === runId);
+      assert.equal(asking.state, "waiting");
+      assert.match(asking.question.body, /按哪个仓库统计/);
+      assert.equal(asking.question.question, asked);
+      assert.ok(group.activity.some((item) => item.body.includes("选项：甲仓 / 乙仓")));
+      assert.deepEqual(asking.question.options, ["甲仓", "乙仓"]);
+      assert.equal(asking.question.payload.source, "group");
+      assert.equal(asking.question.payload.items[0].custom, true);
+      assert.deepEqual(asking.question.payload.items[0].options, ["甲仓", "乙仓"]);
+      agent.groupAction(g.id, { action: "answer", client_request_id: "answer-1", expected_version: group.version, question_id: asking.question.id, text: "甲仓" });
+      await agent.poll();
+      const reply = kernel.answers.find((a) => a.input.callId === call.call_id);
+      assert.deepEqual(reply.input.result, { answer: "甲仓" });
+      group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(group.steps.find((s) => s.run_id === runId).question, null);
+      assert.throws(() => agent.groupAction(g.id, { action: "answer", client_request_id: "answer-2", expected_version: group.version, question_id: asking.question.id, text: "乙仓" }), /已经处理/);
+    } finally {
+      agent.close();
+    }
+  });
+
+  async function waitForStart(agent, kernel, predicate) {
+    for (let i = 0; i < 8; i++) {
+      const found = kernel.starts.find(predicate);
+      if (found) return found;
+      await agent.poll();
+    }
+    throw new Error("coordinator run did not start");
+  }
+
+  it("does not wake the coordinator for successful worker results", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      const g = await approvedGroup(agent, kernel, [{ instruction: "查库存" }, { instruction: "查合同" }]);
+      assert.equal(g.autonomy, "assisted");
+      const workers = kernel.starts.filter((start) => start.clientTools?.some((t) => t.name === "report_result"));
+      kernel.pending(workers[0].returned.run_id, "report_result", { outcome: "succeeded", summary: "库存 34" });
+      await agent.poll();
+      kernel.runs.get(workers[0].returned.run_id).pending_calls = [];
+      kernel.complete(workers[0].returned.run_id, "");
+      kernel.complete(workers[1].returned.run_id, "合同齐全");
+      await agent.poll();
+      await agent.poll();
+      assert.equal(kernel.starts.some((start) => start.clientTools?.some((t) => t.name === "answer_worker")), false);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("lets the coordinator answer a worker question", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      const asked = await approvedGroup(agent, kernel, [{ instruction: "查库存" }, { instruction: "查合同" }]);
+      const runId = kernel.starts.find((start) => start.clientTools?.some((t) => t.name === "ask_coordinator")).returned.run_id;
+      const call = kernel.pending(runId, "ask_coordinator", { question: "按哪个仓库统计？" });
+      await agent.poll();
+      const coordinator = await waitForStart(agent, kernel, (start) => start.clientTools?.some((t) => t.name === "answer_worker"));
+      assert.match(coordinator.task, /按哪个仓库统计/);
+      const question = agent.snapshot().task_groups.find((item) => item.id === asked.id).steps.find((s) => s.run_id === runId).question;
+      kernel.pending(coordinator.returned.run_id, "answer_worker", { question_id: question.id, answer: "甲仓", reason: "目标写的是甲仓" });
+      await agent.poll();
+      await agent.poll();
+      assert.deepEqual(kernel.answers.find((a) => a.input.callId === call.call_id).input.result, { answer: "甲仓" });
+      assert.equal(agent.snapshot().task_groups.find((item) => item.id === asked.id).steps.find((s) => s.run_id === runId).question, null);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("retries a failed step once and opens a gate when the coordinator asks again", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      const g = await approvedGroup(agent, kernel, [{ instruction: "查库存" }, { instruction: "查合同" }]);
+      const workers = kernel.starts.filter((start) => start.clientTools?.some((t) => t.name === "report_result"));
+      kernel.pending(workers[0].returned.run_id, "report_result", { outcome: "failed", summary: "库存接口超时" });
+      await agent.poll();
+      kernel.runs.get(workers[0].returned.run_id).pending_calls = [];
+      kernel.complete(workers[0].returned.run_id, "");
+      await agent.poll();
+      await agent.poll();
+      const coordinator = await waitForStart(agent, kernel, (start) => start.clientTools?.some((t) => t.name === "retry_step"));
+      kernel.pending(coordinator.returned.run_id, "retry_step", { step: 1, reason: "同一执行器再试一次" });
+      await agent.poll();
+      const retriedGroup = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.ok(retriedGroup.activity.some((item) => item.at && item.body.includes("步骤 1 失败，已重试：同一执行器再试一次")));
+      assert.ok(retriedGroup.activity.some((item) => item.body.includes("步骤 1 未完成：库存接口超时")));
+      kernel.complete(coordinator.returned.run_id, "已重试");
+      await agent.poll();
+      await agent.poll();
+      const retried = kernel.starts.filter((start) => start.task.includes("查库存") && start.clientTools?.some((t) => t.name === "report_result")).at(-1);
+      assert.match(retried.task, /查库存/);
+      assert.notEqual(retried.returned.run_id, workers[0].returned.run_id);
+      kernel.pending(retried.returned.run_id, "report_result", { outcome: "failed", summary: "仍然超时" });
+      await agent.poll();
+      kernel.runs.get(retried.returned.run_id).pending_calls = [];
+      kernel.complete(retried.returned.run_id, "");
+      kernel.complete(workers[1].returned.run_id, "合同齐全");
+      await agent.poll();
+      await agent.poll();
+      const second = kernel.starts.filter((start) => start.clientTools?.some((t) => t.name === "retry_step")).at(-1);
+      kernel.pending(second.returned.run_id, "retry_step", { step: 1, reason: "再试一次" });
+      await agent.poll();
+      const group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(group.gate.options[0], "按建议重试");
+      assert.equal(group.gate.payload.source, "group");
+      assert.equal(group.gate.payload.title, "需要你决定");
+      assert.equal(group.gate.payload.items[0].emphasized, "按建议重试");
+      assert.deepEqual(group.gate.payload.items[0].options, ["按建议重试", "暂不处理"]);
+      agent.groupAction(g.id, { action: "resolve_gate", client_request_id: "gate-1", expected_version: group.version, gate_id: group.gate.id, resolution: "按建议重试" });
+      await agent.poll();
+      assert.equal(agent.snapshot().task_groups.find((item) => item.id === g.id).gate, null);
+      assert.equal(kernel.starts.filter((start) => start.clientTools?.some((t) => t.name === "report_result") && start.task.includes("查库存")).length, 3);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("keeps an assisted group running while the coordinator can still handle a failure", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      const g = await approvedGroup(agent, kernel, [{ instruction: "查库存" }, { instruction: "查合同" }]);
+      const workers = kernel.starts.filter((start) => start.clientTools?.some((t) => t.name === "report_result"));
+      await finishWorker(agent, kernel, workers[0], "failed", "库存接口超时");
+      let group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(group.phase, "running");
+      assert.equal(group.holds_user, true);
+      const coordinator = await waitForStart(agent, kernel, (start) => start.clientTools?.some((t) => t.name === "retry_step"));
+      kernel.pending(coordinator.returned.run_id, "finish_turn", { note: "先不重试" });
+      await agent.poll();
+      kernel.complete(coordinator.returned.run_id, "先不重试");
+      await agent.poll();
+      await agent.poll();
+      group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(group.holds_user, false);
+      assert.equal(group.phase, "needs_decision");
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("lets the coordinator take a worker question before asking the user", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      const g = await approvedGroup(agent, kernel, [{ instruction: "查库存" }, { instruction: "查合同" }]);
+      const runId = kernel.starts.find((start) => start.clientTools?.some((t) => t.name === "ask_coordinator")).returned.run_id;
+      kernel.pending(runId, "ask_coordinator", { question: "按哪个仓库统计？" });
+      await agent.poll();
+      await agent.poll();
+      const group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      const asking = group.steps.find((s) => s.run_id === runId);
+      assert.equal(asking.state, "waiting");
+      assert.equal(group.holds_user, true);
+      assert.equal(group.phase, "running");
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("lets the coordinator follow up a finished step on the same chain when the executor can continue", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      const g = await approvedGroup(agent, kernel, [
+        { instruction: "查库存", executor_id: "inst-b" },
+        { instruction: "查合同", executor_id: "inst-a" },
+      ]);
+      const first = kernel.starts.find((start) => start.task.includes("查库存") && start.clientTools?.some((t) => t.name === "report_result"));
+      const second = kernel.starts.find((start) => start.task.includes("查合同") && start.clientTools?.some((t) => t.name === "report_result"));
+      await finishWorker(agent, kernel, first, "succeeded", "库存 34");
+      await finishWorker(agent, kernel, second, "failed", "合同接口超时");
+      const coordinator = await waitForStart(agent, kernel, (start) => start.clientTools?.some((t) => t.name === "follow_up"));
+      kernel.pending(coordinator.returned.run_id, "follow_up", { step: 1, instruction: "补上仓库名称", reason: "结果缺少仓库" });
+      await agent.poll();
+      await agent.poll();
+      const follow = kernel.starts.filter((start) => start.task.includes("本次跟进") && start.clientTools?.some((t) => t.name === "report_result")).at(-1);
+      assert.equal(follow.continue, true);
+      assert.equal(follow.chainId, first.chainId);
+      assert.match(follow.task, /补上仓库名称/);
+      assert.match(follow.task, /库存 34/);
+      assert.equal(agent.snapshot().task_groups.find((item) => item.id === g.id).steps[0].state, "running");
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("opens a gate when assisted coordination asks to add a step", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      const g = await approvedGroup(agent, kernel, [{ instruction: "查库存" }, { instruction: "查合同" }]);
+      const workers = kernel.starts.filter((start) => start.clientTools?.some((t) => t.name === "report_result"));
+      await finishWorker(agent, kernel, workers[0], "failed", "库存接口超时");
+      const coordinator = await waitForStart(agent, kernel, (start) => start.clientTools?.some((t) => t.name === "add_task"));
+      kernel.pending(coordinator.returned.run_id, "add_task", { instruction: "核对发票", reason: "还缺发票" });
+      await agent.poll();
+      const group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(group.gate.options[0], "新增这个步骤");
+      agent.groupAction(g.id, { action: "resolve_gate", client_request_id: "add-1", expected_version: group.version, gate_id: group.gate.id, resolution: "新增这个步骤" });
+      await agent.poll();
+      const updated = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(updated.gate, null);
+      assert.equal(updated.steps.filter((s) => s.key !== "__summary").length, 3);
+      assert.equal(updated.steps.some((s) => s.instruction === "核对发票"), true);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("holds the summary in auto mode until the coordinator reviews the finished batch", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      const g = await approvedGroup(agent, kernel, [{ instruction: "查库存" }, { instruction: "查合同" }], { autonomy: "auto" });
+      assert.equal(g.autonomy, "auto");
+      assert.equal(g.max_starts, 16);
+      assert.equal(g.max_added, 2);
+      const workers = kernel.starts.filter((start) => start.clientTools?.some((t) => t.name === "report_result"));
+      await finishWorker(agent, kernel, workers[0], "succeeded", "库存 34");
+      await finishWorker(agent, kernel, workers[1], "succeeded", "合同齐全");
+      const coordinator = await waitForStart(agent, kernel, (start) => start.clientTools?.some((t) => t.name === "follow_up"));
+      assert.equal(kernel.starts.some((start) => start.task.includes("综合交付")), false);
+      kernel.pending(coordinator.returned.run_id, "finish_turn", { note: "可以汇总" });
+      await agent.poll();
+      kernel.complete(coordinator.returned.run_id, "可以汇总");
+      await agent.poll();
+      await agent.poll();
+      assert.equal(kernel.starts.some((start) => start.task.includes("综合交付") && start.task.includes("库存 34")), true);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("lets auto coordination add a step and retry a failure more than once", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      const g = await approvedGroup(agent, kernel, [{ instruction: "查库存" }, { instruction: "查合同" }], { autonomy: "auto", max_added: 1 });
+      const workers = kernel.starts.filter((start) => start.clientTools?.some((t) => t.name === "report_result"));
+      await finishWorker(agent, kernel, workers[0], "failed", "库存接口超时");
+      const first = await waitForStart(agent, kernel, (start) => start.clientTools?.some((t) => t.name === "retry_step"));
+      kernel.pending(first.returned.run_id, "retry_step", { step: 1, reason: "再试一次" });
+      await agent.poll();
+      kernel.complete(first.returned.run_id, "已重试");
+      await agent.poll();
+      await agent.poll();
+      const retried = kernel.starts.filter((start) => start.task.includes("查库存") && start.clientTools?.some((t) => t.name === "report_result")).at(-1);
+      await finishWorker(agent, kernel, retried, "failed", "仍然超时");
+      kernel.complete(workers[1].returned.run_id, "合同齐全");
+      await agent.poll();
+      const second = kernel.starts.filter((start) => start.clientTools?.some((t) => t.name === "retry_step")).at(-1);
+      kernel.pending(second.returned.run_id, "retry_step", { step: 1, reason: "预算内再试" });
+      await agent.poll();
+      assert.equal(agent.snapshot().task_groups.find((item) => item.id === g.id).gate, null);
+      kernel.complete(second.returned.run_id, "再次重试");
+      await agent.poll();
+      await agent.poll();
+      assert.equal(kernel.starts.filter((start) => start.clientTools?.some((t) => t.name === "report_result") && start.task.includes("查库存")).length, 3);
+      const third = kernel.starts.filter((start) => start.task.includes("查库存") && start.clientTools?.some((t) => t.name === "report_result")).at(-1);
+      await finishWorker(agent, kernel, third, "succeeded", "库存 34");
+      await waitForStart(agent, kernel, (start) => start.clientTools?.some((t) => t.name === "add_task") && start.returned.run_id !== first.returned.run_id && start.returned.run_id !== second.returned.run_id);
+      const review = kernel.starts.filter((start) => start.clientTools?.some((t) => t.name === "add_task")).at(-1);
+      assert.equal(kernel.starts.some((start) => start.task.includes("综合交付")), false);
+      kernel.pending(review.returned.run_id, "add_task", { instruction: "核对发票", reason: "补一张发票" });
+      await agent.poll();
+      await agent.poll();
+      const updated = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(updated.gate, null);
+      assert.equal(updated.steps.some((s) => s.instruction === "核对发票"), true);
+    } finally {
+      agent.close();
+    }
+  });
+
+  async function failFirstFinishSecond(agent, kernel, workers) {
+    kernel.pending(workers[0].returned.run_id, "report_result", { outcome: "failed", summary: "库存接口超时" });
+    kernel.pending(workers[1].returned.run_id, "report_result", { outcome: "succeeded", summary: "合同齐全" });
+    await agent.poll();
+    for (const w of workers) {
+      kernel.runs.get(w.returned.run_id).pending_calls = [];
+      kernel.complete(w.returned.run_id, "");
+    }
+    await agent.poll();
+  }
+
+  it("lets auto coordination deliver partially inside the approved scope while the group stays running", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      const g = await approvedGroup(agent, kernel, [{ instruction: "查库存" }, { instruction: "查合同" }], { autonomy: "auto", allow_partial: true });
+      const workers = kernel.starts.filter((start) => start.clientTools?.some((t) => t.name === "report_result"));
+      await failFirstFinishSecond(agent, kernel, workers);
+      const coordinator = await waitForStart(agent, kernel, (start) => start.clientTools?.some((t) => t.name === "finalize"));
+      assert.equal(agent.snapshot().task_groups.find((item) => item.id === g.id).phase, "running");
+      const call = kernel.pending(coordinator.returned.run_id, "finalize", { partial: true, reason: "库存接口持续超时" });
+      await agent.poll();
+      assert.deepEqual(kernel.answers.find((a) => a.input.callId === call.call_id).input.result, { status: "partial" });
+      const group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(group.gate, null);
+      assert.ok(group.activity.some((item) => item.body.includes("协调者部分交付：库存接口持续超时")));
+      kernel.complete(coordinator.returned.run_id, "已部分交付");
+      await agent.poll();
+      await agent.poll();
+      assert.equal(kernel.starts.some((start) => start.task.includes("综合交付") && start.task.includes("合同齐全")), true);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("asks the coordinator for partial when it requests a summary with a step still missing", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      const g = await approvedGroup(agent, kernel, [{ instruction: "查库存" }, { instruction: "查合同" }], { autonomy: "auto", allow_partial: true });
+      const workers = kernel.starts.filter((start) => start.clientTools?.some((t) => t.name === "report_result"));
+      await failFirstFinishSecond(agent, kernel, workers);
+      const coordinator = await waitForStart(agent, kernel, (start) => start.clientTools?.some((t) => t.name === "finalize"));
+      const call = kernel.pending(coordinator.returned.run_id, "finalize", { reason: "可以汇总了" });
+      await agent.poll();
+      assert.match(kernel.answers.find((a) => a.input.callId === call.call_id).input.error, /partial/);
+      const group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(group.gate, null);
+      assert.equal(kernel.starts.some((start) => start.task.includes("综合交付")), false);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("opens a partial gate in assisted mode and delivers after the user agrees", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      const g = await approvedGroup(agent, kernel, [{ instruction: "查库存" }, { instruction: "查合同" }]);
+      const workers = kernel.starts.filter((start) => start.clientTools?.some((t) => t.name === "report_result"));
+      await failFirstFinishSecond(agent, kernel, workers);
+      const coordinator = await waitForStart(agent, kernel, (start) => start.clientTools?.some((t) => t.name === "finalize"));
+      kernel.pending(coordinator.returned.run_id, "finalize", { partial: true, reason: "库存接口持续超时" });
+      await agent.poll();
+      const group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.deepEqual(group.gate.options, ["用已有结果汇总", "暂不处理"]);
+      agent.groupAction(g.id, { action: "resolve_gate", client_request_id: "partial-1", expected_version: group.version, gate_id: group.gate.id, resolution: "用已有结果汇总" });
+      await agent.poll();
+      assert.equal(kernel.starts.some((start) => start.task.includes("综合交付") && start.task.includes("合同齐全")), true);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("rejects worker tools from runs that did not declare them", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      await approvedGroup(agent, kernel, [{ instruction: "查库存" }, { instruction: "查合同" }]);
+      const front = kernel.starts[0].returned.run_id;
+      kernel.pending(front, "report_result", { outcome: "succeeded", summary: "越权" });
+      await agent.poll();
+      assert.match(kernel.answers.at(-1).input.error, /unknown tool|没有声明/);
     } finally {
       agent.close();
     }
@@ -9076,6 +9592,7 @@ describe("kernel http client", () => {
       assert.equal(executors[0].interactive, true);
       assert.equal(executors[0].steer, false);
       assert.equal(executors[0].continue, false);
+      assert.equal(executors[0].worktree, false);
       const run = await kernel.getRun("run-1");
       assert.equal(run.questions[0].items[0].options[0], "继续");
       assert.equal(run.questions[0].items[0].multi, true);

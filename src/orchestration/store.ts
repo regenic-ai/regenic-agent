@@ -1,11 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
 
-export const attemptStatusSql = `CASE
-  WHEN a.dispatch='cancelled' OR r.status='cancelled' THEN 'cancelled'
-  WHEN r.status='failed' THEN 'failed'
-  WHEN a.dispatch='queued' AND t.status='running' THEN 'queued'
-  ELSE t.status END`;
-
 const schema = `
 CREATE TABLE IF NOT EXISTS group_impact_reviews(
  id TEXT PRIMARY KEY, group_id TEXT NOT NULL REFERENCES task_groups(id),
@@ -77,6 +71,29 @@ CREATE TABLE IF NOT EXISTS group_controls(
 CREATE UNIQUE INDEX IF NOT EXISTS group_pending_control ON group_controls(task_id)
   WHERE state IN ('pending','checking','draining');
 CREATE INDEX IF NOT EXISTS group_control_step ON group_controls(group_id,step_key);
+CREATE TABLE IF NOT EXISTS group_mail(
+  id TEXT PRIMARY KEY NOT NULL, group_id TEXT NOT NULL REFERENCES task_groups(id),
+  kind TEXT NOT NULL CHECK(kind IN ('result','failure','question','progress','answer')),
+  task_id TEXT, step_key TEXT, call_id TEXT, body TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('open','answered','closed')),
+  answer TEXT, dedupe_key TEXT NOT NULL, created_at TEXT NOT NULL, options_json TEXT,
+  UNIQUE(group_id,dedupe_key)
+);
+CREATE INDEX IF NOT EXISTS group_mail_task ON group_mail(task_id,kind,state);
+CREATE TABLE IF NOT EXISTS group_gates(
+  id TEXT PRIMARY KEY NOT NULL, group_id TEXT NOT NULL REFERENCES task_groups(id),
+  kind TEXT NOT NULL, step_key TEXT, question TEXT NOT NULL, options_json TEXT NOT NULL,
+  proposal_json TEXT, state TEXT NOT NULL CHECK(state IN ('open','resolved')),
+  resolution TEXT, resolver TEXT, created_at TEXT NOT NULL, resolved_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS group_gate_open ON group_gates(group_id) WHERE state='open';
+CREATE TABLE IF NOT EXISTS group_coordinator_runs(
+  id TEXT PRIMARY KEY NOT NULL, group_id TEXT NOT NULL REFERENCES task_groups(id),
+  task_id TEXT NOT NULL UNIQUE, executor_id TEXT NOT NULL, mail_ids_json TEXT NOT NULL,
+  context_hash TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('active','done','fallback')),
+  run_id TEXT, reason TEXT, deadline INTEGER NOT NULL, created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS group_coordinator_state ON group_coordinator_runs(state);
 CREATE TABLE IF NOT EXISTS group_actions(
   group_id TEXT NOT NULL REFERENCES task_groups(id), client_request_id TEXT NOT NULL,
   operation_id TEXT NOT NULL UNIQUE, actor TEXT NOT NULL, action TEXT NOT NULL, payload_hash TEXT NOT NULL,
@@ -115,6 +132,8 @@ export interface Step {
 export class GroupStore {
   constructor(private readonly db: DatabaseSync) {
     db.exec(schema);
+    if (!this.all<{ name: string }>("PRAGMA table_info(group_mail)").some((c) => c.name === "options_json"))
+      db.exec("ALTER TABLE group_mail ADD COLUMN options_json TEXT");
   }
 
   write(sql: string, ...params: (string | number | null)[]): void {
@@ -134,7 +153,12 @@ export class GroupStore {
   }
 
   owns(taskId?: string | null): boolean {
-    return !!taskId && !!this.db.prepare("SELECT 1 FROM group_attempts WHERE task_id=?").get(taskId);
+    return !!taskId && (!!this.db.prepare("SELECT 1 FROM group_attempts WHERE task_id=?").get(taskId) ||
+      !!this.db.prepare("SELECT 1 FROM group_coordinator_runs WHERE task_id=?").get(taskId));
+  }
+
+  coordinatorCount(id: string) {
+    return this.all<{ n: number }>("SELECT count(*) n FROM group_coordinator_runs WHERE group_id=?", id)[0].n;
   }
 
   steps(id: string): Step[] {
