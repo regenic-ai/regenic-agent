@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Let a step or the coordinator propose an outbound message. Messages that do not go to the originating conversation wait for the user to approve, edit, or reject them, and a failed send can be retried without sending the successful ones again.
 - Let a collaboration deliver to a writable external address chosen by display name. External sends go through the core outbox, keep the same message id while a receipt is checked, and mark structured content that the address does not accept.
 - Keep a sent external delivery unchanged when the summary later changes, and ask the user to send the new text as a separate message. If the user rejects or abandons that delivery, the group asks where to send it instead of staying in summary.
+- Treat an unknown kernel send outcome as still checking, reject structured content until an address declares a format, and tell steps to propose outbound messages instead of sending them.
 
 - When merging step worktrees hits a conflict, name the step and the conflicting files, keep the steps that already merged, and let the user abandon or keep only the rest. The summary step no longer gets its own worktree.
 

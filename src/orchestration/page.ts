@@ -297,13 +297,9 @@ export const groupScript = `
       b.textContent=rows.hidden?"展开步骤":"收起步骤";
     });
     function payloadPreview(payload) {
-      const rows = payload && typeof payload === "object" && Array.isArray(payload.rows) ? payload.rows : null;
-      if (!rows || !rows.length) return "";
-      const columns = [...new Set(rows.flatMap(row => row && typeof row === "object" ? Object.keys(row) : []))];
-      if (!columns.length) return "";
-      return '<table data-payload-preview><thead><tr>'+columns.map(name=>'<th>'+escapeText(name)+'</th>').join("")+'</tr></thead><tbody>'+
-        rows.map(row=>'<tr>'+columns.map(name=>'<td>'+escapeText(row && typeof row === "object" && row[name] != null ? String(row[name]) : "")+'</td>').join("")+'</tr>').join("")+
-        '</tbody></table>';
+      if (payload == null) return "";
+      const text = typeof payload === "string" ? payload : JSON.stringify(payload);
+      return text ? '<pre data-payload-preview>'+escapeText(text)+'</pre>' : "";
     }
     function outboundBlock(g) {
       const items = g.outbound || [];

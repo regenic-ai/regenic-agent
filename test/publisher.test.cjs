@@ -112,9 +112,9 @@ it("sends a thread message through the outbox and replays the same id while chec
       },
       async receipt() { return receipt; },
     },
-    () => [{ id: "ops-desk", label: "交付运营沟通群", accepts: { text: true, attachments: false, structured: null } }],
+    () => [{ id: "dsh:sess-a", label: "交付运营沟通群", accepts: { text: true, attachments: false, structured: null } }],
   );
-  const proposed = publisher.propose({ flowId: "g1", from: "step:step1", address: "thread:ops-desk", body: "发给外部", dedupe: "ext" });
+  const proposed = publisher.propose({ flowId: "g1", from: "step:step1", address: "thread:dsh:sess-a", body: "发给外部", dedupe: "ext" });
   publisher.approve("g1", [proposed.id]);
   assert.equal(log.get(proposed.id).state, "sending");
   await publisher.flush();
@@ -142,14 +142,14 @@ it("keeps a sent external delivery unchanged and proposes a new message for a la
       async send(input) { return { status: "accepted", client_request_id: input.clientRequestId, address_id: input.addressId }; },
       async receipt() { return { status: "accepted" }; },
     },
-    () => [{ id: "ops-desk", label: "交付运营沟通群", accepts: { text: true, attachments: false, structured: null } }],
+    () => [{ id: "dsh:sess-a", label: "交付运营沟通群", accepts: { text: true, attachments: false, structured: null } }],
   );
-  publisher.deliverFinal("g1", "final-1", "c-origin", "第一版", "thread:ops-desk");
+  publisher.deliverFinal("g1", "final-1", "c-origin", "第一版", "thread:dsh:sess-a");
   const first = log.get("final-1");
   publisher.approve("g1", [first.id]);
   await publisher.flush();
   assert.equal(log.get("final-1").state, "sent");
-  publisher.deliverFinal("g1", "final-1", "c-origin", "第二版", "thread:ops-desk");
+  publisher.deliverFinal("g1", "final-1", "c-origin", "第二版", "thread:dsh:sess-a");
   assert.equal(log.get("final-1").body, "第一版");
   assert.equal(log.get("final-1").state, "sent");
   const revision = log.list("g1").find((row) => row.kind === "outbound" && row.id !== "final-1");

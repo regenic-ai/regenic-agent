@@ -87,14 +87,6 @@ export function addressGuide(
 export function payloadProblem(payload: unknown, structured: unknown): string | null {
   if (payload === undefined || payload === null) return null;
   if (structured == null) return "这个地址不接收结构化内容";
-  if (!structured || typeof structured !== "object" || !Array.isArray((structured as { columns?: unknown }).columns))
-    return "这个地址的格式说明无效";
-  const rows = payload && typeof payload === "object" ? (payload as { rows?: unknown }).rows : undefined;
-  if (!Array.isArray(rows)) return "结构化内容需要 rows";
-  for (const column of (structured as { columns: Array<{ name?: string; required?: boolean }> }).columns) {
-    if (!column?.required || !column.name) continue;
-    if (rows.some((row) => !row || typeof row !== "object" || (row as Record<string, unknown>)[column.name!] == null || (row as Record<string, unknown>)[column.name!] === ""))
-      return "缺少字段 " + column.name;
-  }
-  return null;
+  // The kernel has not declared a machine-readable format yet. Do not invent one.
+  return "这个地址的格式说明无效";
 }

@@ -166,9 +166,8 @@ describe("architecture boundaries", () => {
       assert.equal(text.includes("/v1/me/replies"), false, name);
     }
     assert.equal(source(join("orchestration", "ports.ts")).includes("OutboxPort"), true);
-    assert.equal(source(join("orchestration", "publisher.ts")).includes("this.outbox.send"), true);
+    assert.equal(source("agent.ts").includes("sendAddressMessage"), true);
     assert.equal(source("agent.ts").includes("flow_messages"), false);
-    assert.equal(source(join("orchestration", "publisher.ts")).includes('status: "sent"'), true);
   });
 
   it("leaves decision gates to the user", () => {
