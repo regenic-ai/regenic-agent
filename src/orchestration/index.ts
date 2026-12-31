@@ -167,18 +167,17 @@ export class Orchestration implements ToolOwner, RunOwner {
 
   /** Saved answers for questions whose worker call is still pending. */
   answeredCalls(): { callId: string; runId: string }[] {
-    return this.db.all<{ call_id: string; task_id: string | null }>(
-      "SELECT call_id,task_id FROM group_mail WHERE kind='question' AND state='answered'")
+    return this.service.mailbox.answered()
       .filter((row) => !!row.call_id && !!this.store.meta("call:" + row.call_id))
       .flatMap((row) => {
         const runId = row.task_id ? this.service.reads.task(row.task_id)?.run_id : null;
-        return runId ? [{ callId: row.call_id, runId }] : [];
+        return runId && row.call_id ? [{ callId: row.call_id, runId }] : [];
       });
   }
 
   /** The worker call was settled, so its question can no longer be answered. */
   settleCall(callId: string): void {
-    this.db.write("UPDATE group_mail SET state='closed' WHERE call_id=? AND kind='question' AND state IN ('open','answered')", callId);
+    this.service.mailbox.settleCall(callId);
   }
 
   apply(turn: ToolTurn, _name: string, args: Record<string, unknown>): unknown {
