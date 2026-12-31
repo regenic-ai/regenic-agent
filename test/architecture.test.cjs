@@ -138,6 +138,20 @@ describe("architecture boundaries", () => {
     assert.match(source(join("orchestration", "flow.ts")), /出站消息不能从/);
   });
 
+  it("lets workers and the coordinator propose outbound messages but not send them", () => {
+    const worker = source(join("orchestration", "index.ts"));
+    const apply = worker.slice(worker.indexOf("  applyWorker("), worker.indexOf("  answeredCalls("));
+    assert.equal(apply.includes("publisher.propose("), true);
+    assert.equal(apply.includes("publisher.approve("), false);
+    assert.equal(apply.includes("publisher.retry("), false);
+    const coordinator = source(join("orchestration", "coordinator.ts"));
+    const coordApply = coordinator.slice(coordinator.indexOf("  apply("), coordinator.indexOf("  private gate("));
+    assert.equal(coordApply.includes("publisher.propose("), true);
+    assert.equal(coordApply.includes("publisher.approve("), false);
+    assert.equal(source(join("orchestration", "publisher.ts")).includes("approvedBy !== \"user\""), true);
+    assert.equal(source("agent.ts").includes("flow_messages"), false);
+  });
+
   it("leaves decision gates to the user", () => {
     const { COORDINATOR_TOOL_NAMES } = require("../dist/orchestration/coordinator-tools");
     assert.equal(COORDINATOR_TOOL_NAMES.has("resolve_gate"), false);

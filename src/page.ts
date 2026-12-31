@@ -1092,6 +1092,15 @@ ${centerCss}
           }));
           return;
         }
+        if (["approve_outbound","reject_outbound","edit_outbound","retry_outbound","abandon_outbound"].includes(data.op)) {
+          const box = button.closest("[data-outbound-id]");
+          const text = data.op === "edit_outbound" ? box?.querySelector("textarea")?.value : undefined;
+          await submitAction(button,"/api/task-groups/"+data.id+"/actions",JSON.stringify({
+            action:data.op, expected_version:group.version, message_id:data.key, ...(text!==undefined?{text}:{}),
+            client_request_id:crypto.randomUUID()
+          }));
+          return;
+        }
         if (data.op === "stop" && !confirm("停止以下未完成步骤？已完成的材料将保留，远端可能仍在运行。"+group.steps.filter(s=>!["ready","failed","stopped"].includes(s.state)).map(s=>s.instruction.slice(0,50)).join("、"))) return;
         const step = group.steps.find(s=>s.key === data.key);
         await submitAction(button,"/api/task-groups/"+data.id+"/actions",JSON.stringify({

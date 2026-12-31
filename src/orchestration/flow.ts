@@ -21,7 +21,7 @@ const OUTBOUND: Record<OutboundState, readonly OutboundState[]> = {
   awaiting: ["sending", "rejected", "draft"],
   sending: ["sent", "checking", "failed"],
   checking: ["sending", "sent"],
-  failed: ["sending"],
+  failed: ["sending", "rejected"],
   sent: [],
   rejected: [],
 };
@@ -44,4 +44,16 @@ export function nextOutbound(from: string, to: OutboundState): OutboundState {
 
 export function usesFlow(meta: (key: string) => string | null, groupId: string): boolean {
   return meta("flow_log:" + groupId) === "1";
+}
+
+/** Only the originating conversation skips confirmation. Everything else waits for the user. */
+export function needsConfirm(address: string, originConversation: string): boolean {
+  return address !== "conversation:" + originConversation;
+}
+
+export function addressLabel(address: string, originConversation: string): string {
+  if (address === "conversation:" + originConversation) return "发起对话";
+  if (addressKind(address) === "conversation") return "另一段对话";
+  if (addressKind(address) === "thread") return "外部地址";
+  return "未知地址";
 }

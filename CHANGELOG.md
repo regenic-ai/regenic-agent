@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 - Record new collaboration messages in one log, and keep groups created before the log on their old inbox and decision records until they finish.
+- Let a step or the coordinator propose an outbound message. Messages that do not go to the originating conversation wait for the user to approve, edit, or reject them, and a failed send can be retried without sending the successful ones again.
 
 - When merging step worktrees hits a conflict, name the step and the conflicting files, keep the steps that already merged, and let the user abandon or keep only the rest. The summary step no longer gets its own worktree.
 

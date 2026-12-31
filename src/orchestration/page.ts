@@ -296,6 +296,18 @@ export const groupScript = `
       b.setAttribute("aria-expanded",String(!rows.hidden));
       b.textContent=rows.hidden?"展开步骤":"收起步骤";
     });
+    function outboundBlock(g) {
+      const items = g.outbound || [];
+      if (!items.length) return "";
+      const waiting = items.filter(item => item.state === "awaiting");
+      return '<div data-outbound="'+g.id+'"><b>待发送</b>'+
+        (waiting.length > 1 ? '<button type="button" class="quiet" data-act="group" data-id="'+g.id+'" data-version="'+g.version+'" data-op="approve_outbound" data-key="all">全部批准</button>' : "")+
+        items.map(item => '<div data-outbound-id="'+escapeAttr(item.id)+'"><small>'+escapeText(item.label)+' · '+(item.state==="awaiting"?"等你确认":item.state==="checking"?"正在核对":"发送失败")+'</small><p>'+escapeText(item.body)+'</p>'+
+          (item.reason?'<small class="group-warning">'+escapeText(item.reason)+'</small>':'')+
+          (item.state==="awaiting"?'<textarea maxlength="20000" aria-label="修改待发内容">'+escapeText(item.body)+'</textarea><button type="button" class="quiet" data-act="group" data-id="'+g.id+'" data-version="'+g.version+'" data-op="approve_outbound" data-key="'+escapeAttr(item.id)+'">批准</button><button type="button" class="quiet" data-act="group" data-id="'+g.id+'" data-version="'+g.version+'" data-op="edit_outbound" data-key="'+escapeAttr(item.id)+'">修改后批准</button><button type="button" class="quiet" data-act="group" data-id="'+g.id+'" data-version="'+g.version+'" data-op="reject_outbound" data-key="'+escapeAttr(item.id)+'">拒绝</button>':'')+
+          (item.state==="failed"?'<button type="button" class="quiet" data-act="group" data-id="'+g.id+'" data-version="'+g.version+'" data-op="retry_outbound" data-key="'+escapeAttr(item.id)+'">重试</button><button type="button" class="quiet" data-act="group" data-id="'+g.id+'" data-version="'+g.version+'" data-op="abandon_outbound" data-key="'+escapeAttr(item.id)+'">放弃</button>':'')+
+        '</div>').join("")+'</div>';
+    }
     function groupCard(g) {
       const phases = {running:"执行中",needs_decision:"需要处理",synthesizing:"正在汇总",delivered:"已交付",partial:"部分交付",stopped:"已停止",stopping:"停止中"};
       const states = {running:"执行中",checking:"核对启动",queued:"排队中",blocked:"前置步骤未完成",waiting:g.holds_user?"协调者处理中":"等你回答",ready:"结果可用",syncing:"正在同步",failed:"未完成",stopped:"已停止"};
@@ -342,6 +354,7 @@ export const groupScript = `
         (hint?'<p class="group-warning">'+escapeText(hint)+'</p>':'')+
         (g.holds_user||g.coordinating?'<p>协调者正在处理新的事件。</p>':'')+
         (g.gate?'<div class="card group-gate" data-card="'+escapeAttr("gate-"+g.gate.id)+'" data-gate="'+escapeAttr(g.gate.id)+'" data-group="'+g.id+'" data-version="'+g.version+'">'+renderQuestion({id:"gate-"+g.gate.id,payload:g.gate.payload},"")+'</div>':'')+
+        outboundBlock(g)+
         (trees.length?'<div data-worktree-review>'+trees.map((s)=>'<div><small data-workspace>步骤 '+(work.indexOf(s)+1)+' · 工作区 · '+escapeText(s.workspace.branch)+(s.workspace.target?' · 合并到 '+escapeText(s.workspace.target):'')+'</small> '+diffControls(s)+'</div>').join("")+'</div>':'')+
         (g.activity?.length?'<details data-progress="activity-'+g.id+'"><summary>活动 · '+escapeText(g.activity.at(-1).body)+'</summary>'+(g.activity_omitted?'<small>更早的 '+g.activity_omitted+' 条已省略</small><br>':'')+g.activity.map(item=>'<small>'+escapeText((item.at||"").split("#")[0].replace("T"," ").slice(11,19))+' UTC · '+escapeText(item.body)+'</small>').join("<br>")+'</details>':'')+
         (done?'<div>第 '+g.generation+' 版 · 查看依据 '+sources+'</div>':'')+history+

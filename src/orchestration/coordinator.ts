@@ -408,6 +408,17 @@ export class Coordinator {
       this.refresh(row);
       return { status: "gate_opened" };
     }
+    if (call.name === "propose_message") {
+      const saved = this.service.publisher.propose({
+        flowId: g.id,
+        from: "coordinator",
+        address: call.address,
+        body: call.body,
+        dedupe: "propose:" + callId,
+      });
+      log("协调者提出一条待发消息");
+      return { status: "proposed", id: saved.id, state: saved.state };
+    }
     if (call.name === "wait") {
       log("协调者等待：" + (call.note || "暂不动作"));
       return { status: "waiting" };

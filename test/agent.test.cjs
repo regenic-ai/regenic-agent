@@ -741,7 +741,7 @@ describe("personal agent", () => {
       assert.match(kernel.starts[1].task, /改查提交/);
       assert.match(kernel.starts[2].task, /改查发布/);
       for (let i = 1; i <= 2; i++) {
-        assert.deepEqual(kernel.starts[i].clientTools.map((t) => t.name), ["report_result", "ask_coordinator", "note_progress"]);
+        assert.deepEqual(kernel.starts[i].clientTools.map((t) => t.name), ["report_result", "ask_coordinator", "propose_message", "note_progress"]);
         kernel.complete(kernel.starts[i].returned.run_id, "材料" + i);
       }
       await restarted.poll();
@@ -1229,6 +1229,33 @@ describe("personal agent", () => {
       group = agent.snapshot().task_groups.find((item) => item.id === g.id);
       assert.equal(group.steps.find((s) => s.run_id === runId).question, null);
       assert.throws(() => agent.groupAction(g.id, { action: "answer", client_request_id: "answer-2", expected_version: group.version, question_id: asking.question.id, text: "乙仓" }), /已经处理/);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("holds an outbound message for another conversation until the user approves it", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      const g = await approvedGroup(agent, kernel, [{ instruction: "查库存" }, { instruction: "查合同" }], { autonomy: "manual" });
+      await agent.acceptMessages([{ text: "另一段", clientId: "other-chat" }], "c-other");
+      const runId = kernel.starts.find((start) => start.clientTools?.some((t) => t.name === "propose_message")).returned.run_id;
+      kernel.pending(runId, "propose_message", { body: "库存已核对", address: "conversation:c-other" });
+      await agent.poll();
+      await agent.poll();
+      let group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(group.outbound.length, 1);
+      assert.equal(group.outbound[0].state, "awaiting");
+      assert.equal(group.outbound[0].label, "另一段对话");
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body === "库存已核对"), false);
+      const messageId = group.outbound[0].id;
+      const version = group.version;
+      agent.groupAction(g.id, { action: "approve_outbound", client_request_id: "approve-out", expected_version: version, message_id: messageId });
+      group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(group.outbound.length, 0);
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.conversation_id === "c-other" && bubble.body === "库存已核对"), true);
+      agent.groupAction(g.id, { action: "approve_outbound", client_request_id: "approve-out", expected_version: version, message_id: messageId });
+      assert.equal(agent.snapshot().bubbles.filter((bubble) => bubble.body === "库存已核对").length, 1);
     } finally {
       agent.close();
     }

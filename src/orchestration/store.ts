@@ -91,9 +91,12 @@ CREATE TABLE IF NOT EXISTS flow_messages(
   id TEXT PRIMARY KEY NOT NULL, flow_id TEXT NOT NULL, sender TEXT NOT NULL, recipient TEXT NOT NULL,
   kind TEXT NOT NULL, body TEXT NOT NULL, payload_json TEXT, in_reply_to TEXT, evidence_json TEXT,
   revision INTEGER NOT NULL CHECK(revision>0), state TEXT NOT NULL, dedupe_key TEXT NOT NULL,
+  task_id TEXT, call_id TEXT,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(flow_id, dedupe_key)
 );
 CREATE INDEX IF NOT EXISTS flow_messages_flow ON flow_messages(flow_id, created_at);
+CREATE INDEX IF NOT EXISTS flow_messages_task ON flow_messages(task_id, kind, state);
+CREATE INDEX IF NOT EXISTS flow_messages_call ON flow_messages(call_id);
 CREATE TABLE IF NOT EXISTS group_coordinator_runs(
   id TEXT PRIMARY KEY NOT NULL, group_id TEXT NOT NULL REFERENCES task_groups(id),
   task_id TEXT NOT NULL UNIQUE, executor_id TEXT NOT NULL, mail_ids_json TEXT NOT NULL,
@@ -141,6 +144,9 @@ export class GroupStore {
     db.exec(schema);
     if (!this.all<{ name: string }>("PRAGMA table_info(group_mail)").some((c) => c.name === "options_json"))
       db.exec("ALTER TABLE group_mail ADD COLUMN options_json TEXT");
+    const columns = this.all<{ name: string }>("PRAGMA table_info(flow_messages)").map((column) => column.name);
+    if (!columns.includes("task_id")) db.exec("ALTER TABLE flow_messages ADD COLUMN task_id TEXT");
+    if (!columns.includes("call_id")) db.exec("ALTER TABLE flow_messages ADD COLUMN call_id TEXT");
   }
 
   write(sql: string, ...params: (string | number | null)[]): void {

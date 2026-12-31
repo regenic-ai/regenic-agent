@@ -7,7 +7,7 @@ import type { AnswerPort, OrchestrationHost, RunOwner, RunReadModel, ToolOwner, 
 import { groupDiagnostics, groupRelease } from "./release";
 import { GroupError, GroupService, fingerprint, type Input } from "./service";
 import { GroupStore } from "./store";
-import { parseNote, parseQuestion, parseReport, WORKER_TOOL_NAMES } from "./worker-tools";
+import { parseNote, parseProposal, parseQuestion, parseReport, WORKER_TOOL_NAMES } from "./worker-tools";
 import { COORDINATOR_TOOL_NAMES } from "./coordinator-tools";
 
 /** A worker tool call, bound by the core to the run and task that made it. */
@@ -140,6 +140,19 @@ export class Orchestration implements ToolOwner, RunOwner {
       this.store.setMeta("group_report:" + call.taskId, JSON.stringify(report));
       this.service.mailbox.post({ ...where, kind: report.outcome === "failed" ? "failure" : "result", body: report.summary.slice(0, 5000), dedupe: "report:" + call.taskId });
       return { status: "recorded" };
+    }
+    if (name === "propose_message") {
+      const proposal = parseProposal(args);
+      const saved = this.service.publisher.propose({
+        flowId: attempt.group_id,
+        from: "step:" + attempt.step_key,
+        address: proposal.address,
+        body: proposal.body,
+        dedupe: "propose:" + call.callId,
+        taskId: call.taskId,
+        callId: call.callId,
+      });
+      return { status: "proposed", id: saved.id, state: saved.state };
     }
     if (name === "note_progress") {
       const note = parseNote(args);

@@ -81,6 +81,8 @@ export class Mailbox {
       } satisfies MailPayload,
       state: mail.state ?? "closed",
       dedupe: mail.dedupe,
+      taskId: mail.taskId ?? null,
+      callId: mail.callId ?? null,
     });
   }
 
@@ -90,7 +92,7 @@ export class Mailbox {
       taskId,
     )[0];
     if (legacy) return legacy;
-    return this.flowMail().find((mail) => mail.task_id === taskId && mail.kind === "question" && mail.state === "open");
+    return this.log.questions("task", taskId).map(project).find((mail) => mail?.kind === "question");
   }
 
   question(groupId: string, id: string): Mail | undefined {
@@ -114,22 +116,22 @@ export class Mailbox {
   /** A question whose attempt is no longer current can never be delivered. */
   closeQuestions(taskId: string): void {
     this.db.write("UPDATE group_mail SET state='closed' WHERE task_id=? AND kind='question' AND state='open'", taskId);
-    for (const mail of this.flowMail())
-      if (mail.task_id === taskId && mail.kind === "question" && mail.state === "open") this.log.revise(mail.id, { state: "closed" });
+    for (const row of this.log.questions("task", taskId)) this.log.revise(row.id, { state: "closed" });
   }
 
   /** The worker call was settled, so its question can no longer be answered. */
   settleCall(callId: string): void {
     this.db.write("UPDATE group_mail SET state='closed' WHERE call_id=? AND kind='question' AND state IN ('open','answered')", callId);
-    for (const mail of this.flowMail())
-      if (mail.call_id === callId && mail.kind === "question" && (mail.state === "open" || mail.state === "answered"))
-        this.log.revise(mail.id, { state: "closed" });
+    for (const row of this.log.questions("call", callId)) this.log.revise(row.id, { state: "closed" });
   }
 
   answered(): Mail[] {
     return [
       ...this.db.all<Mail>("SELECT * FROM group_mail WHERE kind='question' AND state='answered'"),
-      ...this.flowMail().filter((mail) => mail.kind === "question" && mail.state === "answered"),
+      ...this.log.questions("answered").flatMap((row) => {
+        const mail = project(row);
+        return mail ? [mail] : [];
+      }),
     ];
   }
 
@@ -171,12 +173,6 @@ export class Mailbox {
       this.stamp(),
     );
     return true;
-  }
-
-  private flowMail(): Mail[] {
-    return this.db.all<{ id: string }>("SELECT id FROM task_groups").flatMap((group) =>
-      usesFlow(this.meta, group.id) ? this.list(group.id) : [],
-    );
   }
 }
 

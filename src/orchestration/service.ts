@@ -12,7 +12,7 @@ import { usesFlow } from "./flow";
 import { GateBook } from "./gates";
 import { Inbox, MessageLog } from "./message-log";
 import { Mailbox, mailOptions } from "./mailbox";
-import { ConversationOutbox } from "./outbox";
+import { conversationDelivery, Publisher } from "./publisher";
 
 export class GroupError extends Error {
   constructor(
@@ -101,14 +101,22 @@ export class GroupService {
     const meta = (key: string) => store.meta(key);
     this.mailbox = new Mailbox(db, stamp, this.log, this.inbox, meta);
     this.gates = new GateBook(db, this.log, this.inbox, stamp, meta);
-    this.outbox = new ConversationOutbox(this.log, answers, (id) => usesFlow(meta, id), (id) => !!store.bubble(id));
+    this.publisher = new Publisher(
+      this.log,
+      this.inbox,
+      answers,
+      conversationDelivery(answers, (id) => !!store.conversation(id), (id) => store.bubble(id)),
+      (id) => usesFlow(meta, id),
+      (id) => db.all<{ conversation_id: string }>("SELECT conversation_id FROM task_groups WHERE id=?", id)[0]?.conversation_id ?? null,
+      (id) => !!store.bubble(id),
+    );
   }
 
   readonly log: MessageLog;
   readonly inbox: Inbox;
   readonly mailbox: Mailbox;
   readonly gates: GateBook;
-  readonly outbox: ConversationOutbox;
+  readonly publisher: Publisher;
 
   private validate(body: Input, catalog: ExecutorChoice[]) {
     if (body.strict_readonly || (Array.isArray(body.steps) && body.steps.some(s=>s?.strict_readonly)))
@@ -383,6 +391,7 @@ export class GroupService {
       })(),
       activity: activityStream(this.mailbox.list(g.id)).items,
       activity_omitted: activityStream(this.mailbox.list(g.id)).omitted,
+      outbound: this.publisher.pending(g.id, g.conversation_id),
       primary: g.parent_run_id ? this.reads.run(g.parent_run_id)?.executor_id : g.executor_id,
       generation: g.generation,
       editions: this.editions(g),

@@ -99,6 +99,19 @@ export const COORDINATOR_TOOLS: ClientToolDefinition[] = [
     },
   },
   {
+    name: "propose_message",
+    description: "提出一条要发出的消息。只能提出，不能直接发送，也不能替用户批准。",
+    input_schema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        body: { type: "string", minLength: 1, maxLength: 20000 },
+        address: { type: "string", minLength: 1, maxLength: 200 },
+      },
+      required: ["body"],
+    },
+  },
+  {
     name: "wait",
     description: "本轮先不动作，等待后续事件。不消耗启动预算。",
     input_schema: {
@@ -144,6 +157,7 @@ export type CoordinatorCall =
   | { name: "add_task"; instruction: string; executorId?: string; dependsOn: number[]; reason: string }
   | { name: "finalize"; partial: boolean; reason: string }
   | { name: "open_gate"; question: string; options: string[]; proposal?: { action: "retry" | "partial" | "add"; step?: number; executor_id?: string; instruction?: string; depends_on?: number[] } }
+  | { name: "propose_message"; body: string; address?: string }
   | { name: "wait"; note: string }
   | { name: "finish_turn"; note: string };
 
@@ -191,6 +205,14 @@ export function parseCoordinatorCall(name: string, args: Record<string, unknown>
         ...(typeof p.instruction === "string" ? { instruction: p.instruction } : {}),
         ...(Array.isArray(p.depends_on) ? { depends_on: p.depends_on.filter((n): n is number => Number.isInteger(n)) } : {}),
       } } : {}),
+    };
+  }
+  if (name === "propose_message") {
+    if (Object.keys(args).some((k) => !["body", "address"].includes(k))) throw new GroupError("propose_message 参数无效");
+    return {
+      name,
+      body: text(args.body, 20000, "body 需要 1–20000 字"),
+      ...(args.address !== undefined ? { address: text(args.address, 200, "address 无效") } : {}),
     };
   }
   if (name === "wait") return { name, note: typeof args.note === "string" ? args.note.trim().slice(0, 200) : "" };

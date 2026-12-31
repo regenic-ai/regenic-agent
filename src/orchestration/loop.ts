@@ -61,7 +61,7 @@ export class GroupLoop {
     return this.service.store;
   }
   private reviseAnswer(g: Group, id: string, body: string): void {
-    this.service.outbox.revise(g.id, id, body);
+    this.service.publisher.reviseFinal(g.id, id, body);
   }
 
   private phase(g: Group, phase: string): void {
@@ -348,13 +348,13 @@ export class GroupLoop {
           (needsReview ? "含未提供原始证据的执行器陈述。\n\n" : "") + resultText;
         const old = this.store.bubble(answer);
         if (old?.body === body && current.state === "published") {
-          this.service.outbox.record(g.id, answer, g.conversation_id, body);
+          this.service.publisher.deliverFinal(g.id, answer, g.conversation_id, body);
           return;
         }
         // Keep pre-upgrade answers byte-for-byte unless their source changes.
         if (old && current.state==="published" && product.version===1 && !this.store.meta("delivery_format:"+g.id))return;
         this.store.setMeta("delivery_format:"+g.id,"7");
-        this.service.outbox.publish(g.id, answer, g.conversation_id, body);
+        this.service.publisher.deliverFinal(g.id, answer, g.conversation_id, body);
         this.db.write(
           "UPDATE group_summaries SET state='published',published_at=? WHERE task_id=?",
           this.service.stamp(),
@@ -458,6 +458,21 @@ export class GroupLoop {
       retire(summary);
     }
     for(const s of selected) if(!retire(s))this.prepare(g,s);
+  }
+
+  /** Only a user action reaches these methods. Workers and the coordinator cannot approve. */
+  private outboundAction(g: Group, body: Input): void {
+    const ids = body.message_id === "all" ? "all" : typeof body.message_id === "string" && body.message_id ? [body.message_id] : null;
+    if (!ids) throw new GroupError("请选择一条消息");
+    if (body.action === "approve_outbound") this.service.publisher.approve(g.id, ids);
+    else if (body.action === "reject_outbound") this.service.publisher.reject(g.id, ids);
+    else if (ids === "all") throw new GroupError("请选择一条消息");
+    else if (body.action === "edit_outbound") {
+      this.service.publisher.edit(g.id, ids[0], typeof body.text === "string" ? body.text : "");
+      this.service.publisher.approve(g.id, ids);
+    }
+    else if (body.action === "retry_outbound") this.service.publisher.retry(g.id, ids[0]);
+    else this.service.publisher.abandon(g.id, ids[0]);
   }
 
   /**
@@ -672,7 +687,7 @@ export class GroupLoop {
         body.expected_version < g.version && !!body.expected_task_id && !!body.expected_run_id;
       if (
         (g.version !== body.expected_version && !scopedSteer) ||
-        !(["revise_goal", "resolve_gate", "review_worktree"].includes(String(body.action)) && ["delivered","partial"].includes(g.phase)) &&
+        !(["revise_goal", "resolve_gate", "review_worktree", "approve_outbound", "reject_outbound", "edit_outbound", "retry_outbound", "abandon_outbound"].includes(String(body.action)) && ["delivered","partial"].includes(g.phase)) &&
         !(["resolve_gate", "review_worktree"].includes(String(body.action)) && g.phase === "stopped") &&
         !["awaiting_approval", "running", "needs_decision", "synthesizing"].includes(g.phase)
       ) {
@@ -735,6 +750,8 @@ export class GroupLoop {
       } else if (op === "stop") {
         this.db.write("UPDATE task_groups SET stop_requested_at=? WHERE id=?", this.service.stamp(), id);
         this.phase(g, "stopping");
+      } else if (op === "approve_outbound" || op === "reject_outbound" || op === "edit_outbound" || op === "retry_outbound" || op === "abandon_outbound") {
+        this.outboundAction(g, body);
       } else if (op === "answer") {
         this.answerQuestion(g, steps, body);
       } else if (op === "resolve_gate") {
@@ -794,6 +811,7 @@ export class GroupLoop {
 
   tick(catalog: ExecutorChoice[] = this.catalog): void {
     if (this.host.closed()) return;
+    this.service.publisher.recover();
     if (catalog.length) this.catalog = catalog;
     this.coordinator.remember(this.catalog);
     this.reviews.tick();
