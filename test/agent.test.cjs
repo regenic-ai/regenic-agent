@@ -1318,6 +1318,20 @@ describe("personal agent", () => {
       await agent.poll();
       assert.match(kernel.answers.at(-1).input.error, /不能发送/);
 
+      kernel.pending(runId, "propose_message", { body: "回执先未知", address: "thread:dsh:sess-a" });
+      await agent.poll();
+      await agent.poll();
+      group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      const checking = group.outbound.find((item) => item.body === "回执先未知");
+      kernel.nextAddressReceipt = { status: "checking", client_request_id: checking.id, address_id: "dsh:sess-a" };
+      await agent.submitGroupAction(g.id, { action: "approve_outbound", client_request_id: "approve-check", expected_version: group.version, message_id: checking.id });
+      group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(group.outbound.find((item) => item.id === checking.id).state, "checking");
+      kernel.failNextAddressReceipt = new KernelRequestError(404, "not_found", "回执暂时读不到");
+      await agent.poll();
+      group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(group.outbound.find((item) => item.id === checking.id).state, "checking");
+
       kernel.pending(runId, "propose_message", { body: "格式不对", address: "thread:dsh:sess-a" });
       await agent.poll();
       await agent.poll();
@@ -1327,6 +1341,66 @@ describe("personal agent", () => {
       await agent.submitGroupAction(g.id, { action: "approve_outbound", client_request_id: "approve-422", expected_version: group.version, message_id: broken.id });
       group = agent.snapshot().task_groups.find((item) => item.id === g.id);
       assert.equal(group.outbound.find((item) => item.id === broken.id).state, "failed");
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("checks the current directory before accepting a new external proposal", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      kernel.addresses = [];
+      const g = await approvedGroup(agent, kernel, [{ instruction: "查库存" }, { instruction: "查合同" }], { autonomy: "manual" });
+      await agent.poll();
+      kernel.addresses = [{ id: "dsh:sess-a", label: "交付运营沟通群", accepts: { text: true, attachments: false, structured: null } }];
+      const runId = kernel.starts.find((start) => start.clientTools?.some((t) => t.name === "propose_message")).returned.run_id;
+      kernel.pending(runId, "propose_message", { body: "库存已核对", address: "thread:dsh:sess-a" });
+      await agent.poll();
+      await agent.poll();
+      const group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(group.outbound[0].state, "awaiting");
+      assert.equal(group.outbound[0].label, "交付运营沟通群");
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("keeps the last writable address list when a later directory read fails", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      kernel.addresses = [{ id: "dsh:sess-a", label: "交付运营沟通群", accepts: { text: true, attachments: false, structured: null } }];
+      await agent.postMessage("协作核查", "keep-directory");
+      const runId = kernel.starts.at(-1).returned.run_id;
+      kernel.pending(runId, "start_task_group", { goal: "核查结论", steps: [{ instruction: "查库存" }, { instruction: "查合同" }] });
+      await agent.poll();
+      let group = agent.snapshot().task_groups.at(-1);
+      assert.equal(group.delivery_addresses[0].label, "交付运营沟通群");
+      kernel.failNextAddressList = new KernelRequestError(502, "unavailable", "目录暂时读不到");
+      await agent.poll();
+      group = agent.snapshot().task_groups.find((item) => item.id === group.id);
+      assert.equal(group.delivery_addresses[0].label, "交付运营沟通群");
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("tells a newly started step the current writable addresses", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      kernel.addresses = [];
+      await agent.poll();
+      kernel.addresses = [{ id: "dsh:sess-a", label: "交付运营沟通群", accepts: { text: true, attachments: false, structured: null } }];
+      await agent.createGroup({
+        conversation_id: "c-manual-address",
+        client_request_id: "manual-address",
+        executor_id: "inst-a",
+        goal: "核查结论",
+        steps: [{ executor_id: "inst-b", instruction: "查库存" }, { executor_id: "inst-a", instruction: "查合同" }],
+      });
+      await agent.poll();
+      const worker = kernel.starts.find((start) => start.clientTools?.some((tool) => tool.name === "propose_message"));
+      assert.match(worker.task, /交付运营沟通群/);
+      assert.match(worker.task, /thread:dsh:sess-a/);
     } finally {
       agent.close();
     }
@@ -1380,6 +1454,48 @@ describe("personal agent", () => {
       group = agent.snapshot().task_groups.find((item) => item.id === group.id);
       assert.equal(["delivered", "partial"].includes(group.phase), true);
       assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("库存和合同都已核对")), true);
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("still delivers to the chosen address after it leaves the directory snapshot", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      kernel.addresses = [{ id: "dsh:sess-a", label: "交付运营沟通群", accepts: { text: true, attachments: false, structured: null } }];
+      await agent.postMessage("协作核查", "deliver-after-directory");
+      const runId = kernel.starts.at(-1).returned.run_id;
+      kernel.pending(runId, "start_task_group", { goal: "核查结论", steps: [{ instruction: "查库存" }, { instruction: "查合同" }] });
+      await agent.poll();
+      let group = agent.snapshot().task_groups.at(-1);
+      await agent.submitGroupAction(group.id, {
+        action: "approve",
+        client_request_id: "approve-chosen",
+        expected_version: group.version,
+        autonomy: "manual",
+        deliver_to: "thread:dsh:sess-a",
+      });
+      await agent.poll();
+      kernel.addresses = [];
+      const workers = kernel.starts.filter((start) => start.clientTools?.some((t) => t.name === "report_result"));
+      await finishWorker(agent, kernel, workers[0], "succeeded", "库存 34");
+      await finishWorker(agent, kernel, workers[1], "succeeded", "合同齐全");
+      const summary = kernel.starts.find((start) => start.task.includes("综合交付"));
+      kernel.complete(summary.returned.run_id, "库存和合同都已核对");
+      await agent.poll();
+      await agent.poll();
+      group = agent.snapshot().task_groups.find((item) => item.id === group.id);
+      const delivery = group.outbound.find((item) => item.body.includes("库存和合同都已核对"));
+      assert.equal(delivery.state, "awaiting");
+      await agent.submitGroupAction(group.id, {
+        action: "approve_outbound",
+        client_request_id: "approve-chosen-final",
+        expected_version: group.version,
+        message_id: delivery.id,
+      });
+      group = agent.snapshot().task_groups.find((item) => item.id === group.id);
+      assert.equal(kernel.addressSends.at(-1).addressId, "dsh:sess-a");
+      assert.equal(["delivered", "partial", "synthesizing"].includes(group.phase), true);
     } finally {
       agent.close();
     }
@@ -9423,8 +9539,8 @@ describe("personal agent", () => {
           conversation_id:id, client_request_id:id, executor_id:"inst-a", goal,
           steps:[{executor_id:"inst-b",instruction:"核查版本记录"},{executor_id:"inst-a",instruction:"按影响范围分类"}]
         });
-        const first = create("c-other","复盘本周发布情况");
-        const second = create("c-next","整理产品反馈");
+        const first = await create("c-other","复盘本周发布情况");
+        const second = await create("c-next","整理产品反馈");
         await agent.poll();
         await wait(() => kernel.starts.length === 2);
         const row = id => '.wc-entry[data-group="'+id+'"]';
@@ -11264,6 +11380,11 @@ class FakeKernel {
   }
 
   async listAddresses() {
+    if (this.failNextAddressList) {
+      const error = this.failNextAddressList;
+      this.failNextAddressList = null;
+      throw error;
+    }
     return this.addresses ?? [];
   }
 
@@ -11283,6 +11404,11 @@ class FakeKernel {
   }
 
   async getAddressReceipt(clientRequestId) {
+    if (this.failNextAddressReceipt) {
+      const error = this.failNextAddressReceipt;
+      this.failNextAddressReceipt = null;
+      throw error;
+    }
     const prior = (this.addressSends ?? []).find((item) => item.clientRequestId === clientRequestId);
     return prior ? prior.receipt : { status: "missing", client_request_id: clientRequestId, address_id: "" };
   }
@@ -11300,3 +11426,49 @@ class FakeKernel {
     this.runs.get(runId).questions = questions;
   }
 }
+
+it("rejects a writable address directory that is not a list", async () => {
+  const { createServer } = require("node:http");
+  const server = createServer((request, response) => {
+    response.setHeader("content-type", "application/json");
+    if (request.method === "GET" && request.url === "/v1/me/addresses") {
+      response.end(JSON.stringify({}));
+      return;
+    }
+    response.writeHead(404);
+    response.end(JSON.stringify({ error: { code: "missing", message: "missing" } }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const kernel = createHttpKernel({
+      origin: `http://127.0.0.1:${server.address().port}`,
+      personalKey: "key",
+    });
+    await assert.rejects(() => kernel.listAddresses(), (error) => error.code === "invalid_directory");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+it("rejects a writable address directory that contains an unreadable row", async () => {
+  const { createServer } = require("node:http");
+  const server = createServer((request, response) => {
+    response.setHeader("content-type", "application/json");
+    if (request.method === "GET" && request.url === "/v1/me/addresses") {
+      response.end(JSON.stringify({ addresses: [{ id: "dsh:sess-a" }] }));
+      return;
+    }
+    response.writeHead(404);
+    response.end(JSON.stringify({ error: { code: "missing", message: "missing" } }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const kernel = createHttpKernel({
+      origin: `http://127.0.0.1:${server.address().port}`,
+      personalKey: "key",
+    });
+    await assert.rejects(() => kernel.listAddresses(), (error) => error.code === "invalid_directory");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

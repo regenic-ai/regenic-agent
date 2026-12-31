@@ -242,8 +242,8 @@ export class PersonalAgent {
         if (!this.kernel.getAddressReceipt) return { status: "missing" };
         try {
           return await this.runtime.invoke("address-receipt:" + clientRequestId, () => this.kernel.getAddressReceipt!(clientRequestId), "read");
-        } catch (error) {
-          return addressFailure(error);
+        } catch {
+          return { status: "checking" };
         }
       },
     });
@@ -921,7 +921,7 @@ export class PersonalAgent {
     return this.orchestration.planners(this.executors, primary);
   }
 
-  createGroup(body: Record<string, unknown>): string {
+  async createGroup(body: Record<string, unknown>): Promise<string> {
     return this.orchestration.create(body, this.executors, this.userBubble("", "", null));
   }
 
@@ -2841,6 +2841,7 @@ export class PersonalAgent {
       await this.finishPending(place, call, undefined, "这次运行没有声明该工具");
       return;
     }
+    await this.orchestration.refreshAddresses(true);
     let receipt: { result?: unknown; error?: string };
     try {
       let waiting = false;
@@ -2877,6 +2878,7 @@ export class PersonalAgent {
       await this.finishPending(place, call, undefined, "这次运行没有声明该工具");
       return;
     }
+    await this.orchestration.refreshAddresses(true);
     let receipt: { result?: unknown; error?: string };
     try {
       this.store.transaction(() => {
@@ -4052,7 +4054,7 @@ export class PersonalAgent {
   private async runOrchestrationLoop(): Promise<void> {
     if (this.closed) return;
     // Tick stays off the assistant gate: stopping a group step enqueues its own work.
-    await this.orchestration.refreshAddresses();
+    await this.orchestration.refreshAddresses(true);
     this.orchestration.tick(this.executors);
     await this.orchestration.flush();
   }

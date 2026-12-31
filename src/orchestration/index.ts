@@ -223,7 +223,8 @@ export class Orchestration implements ToolOwner, RunOwner {
     return this.service.views(executors);
   }
 
-  create(body: Input, executors: ExecutorChoice[], origin: BubbleRecord): string {
+  async create(body: Input, executors: ExecutorChoice[], origin: BubbleRecord): Promise<string> {
+    await this.service.refreshAddresses(true);
     const id = this.service.create(body, executors, origin);
     this.loop.tick(executors);
     return id;
@@ -259,7 +260,7 @@ export class Orchestration implements ToolOwner, RunOwner {
       if (body.action === "approve" || body.action === "redeliver" || String(body.action).includes("outbound")) await this.flush();
       return;
     }
-    if (body.action === "approve" || body.action === "redeliver") await this.service.refreshAddresses(true);
+    await this.service.refreshAddresses(true);
     if (["exclude", "stop_step", "revise_goal", "steer", "reroute", "follow_up", "resolve_gate", "review_worktree"].includes(body.action as string) ||
       (body.action === "approve" && this.db.all(
         "SELECT 1 FROM task_groups WHERE id=? AND phase='awaiting_approval'", id,

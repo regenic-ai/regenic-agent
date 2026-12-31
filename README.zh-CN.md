@@ -8,7 +8,7 @@
 
 ## 概述
 
-Regenic Agent 在应用数据目录中保存对话、任务、问题卡和记忆，通过 `/v1/me` HTTP API 与内核通信，并将任务交给可用的 Regenic 执行器。运行任务需要可用的 Regenic 环境和已配置的执行器。
+Regenic Agent 在应用数据目录中保存对话、任务、问题卡和记忆，通过 `/v1/me` HTTP API 与内核通信，并将任务交给可用的 Regenic 执行器。运行任务需要可用的 Regenic 环境和已配置的执行器。协作计划确认后，可以把最终结果送到发起对话，或在内核提供可写地址时送到选定的外部地址。
 
 应用以 `@regenic-ai/regenic-agent` 安装。旧扩展 ID `regenic.agent` 仍用于数据目录；桌面端通过 `regenic-extension.json` 启动应用。
 

@@ -27,7 +27,7 @@ async function main() {
     console.log("临时数据目录", dataDir);
     agent = new PersonalAgent({ kernel, dataDir });
     await agent.start();
-    const id = agent.createGroup({
+    const id = await agent.createGroup({
       goal: "复核三个批次。最终逐项列出批次标记、成功数和百分比。仅使用给定合成数据，不调用工具。",
       executor_id: codex,
       conversation_id: "c-live",

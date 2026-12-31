@@ -157,3 +157,31 @@ it("keeps a sent external delivery unchanged and proposes a new message for a la
   assert.equal(revision.state, "awaiting");
   assert.equal(publisher.finalState("g1", "final-1"), "awaiting");
 });
+
+it("delivers a chosen thread address even after it leaves the directory snapshot", async () => {
+  const db = new GroupStore(new DatabaseSync(":memory:"));
+  const log = new MessageLog(db, () => "2026-12-31T00:00:00.000Z");
+  const inbox = new Inbox(log);
+  const publisher = new Publisher(
+    log,
+    inbox,
+    { publish() {}, revise() {}, origin() {}, adopt() {} },
+    { send() { return { status: "sent" }; }, receipt() { return null; } },
+    () => true,
+    () => "c-origin",
+    () => false,
+    {
+      async list() { return []; },
+      async send(input) { return { status: "accepted", client_request_id: input.clientRequestId, address_id: input.addressId }; },
+      async receipt() { return { status: "accepted" }; },
+    },
+    () => [],
+  );
+  publisher.deliverFinal("g1", "final-1", "c-origin", "发给已选地址", "thread:dsh:sess-a");
+  const delivery = log.get("final-1");
+  assert.equal(delivery.recipient, "thread:dsh:sess-a");
+  assert.equal(delivery.state, "awaiting");
+  publisher.approve("g1", [delivery.id]);
+  await publisher.flush();
+  assert.equal(log.get("final-1").state, "sent");
+});

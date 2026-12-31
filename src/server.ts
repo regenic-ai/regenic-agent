@@ -75,7 +75,7 @@ async function handle(
     }
     const body = request.method === "POST" ? await readJson(request) : {};
     if (request.method === "POST" && url.pathname === "/api/task-groups") {
-      const group_id=agent.createGroup(body);
+      const group_id=await agent.createGroup(body);
       send(response, 201, {group_id,...agent.groupDetail(group_id)});
       return;
     }

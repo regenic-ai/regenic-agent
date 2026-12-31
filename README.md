@@ -8,7 +8,7 @@ A personal agent app for [Regenic](https://github.com/regenic-ai/regenic). Send 
 
 ## Overview
 
-Regenic Agent keeps conversations, tasks, question cards, and memory in its application data directory. It delegates execution to an available Regenic executor and communicates with the kernel over the `/v1/me` HTTP API. A working Regenic installation and a configured executor are required to run tasks.
+Regenic Agent keeps conversations, tasks, question cards, and memory in its application data directory. It delegates execution to an available Regenic executor and communicates with the kernel over the `/v1/me` HTTP API. A working Regenic installation and a configured executor are required to run tasks. After a collaboration plan is confirmed, the final result can go to the originating conversation, or to a writable external address when the kernel provides one.
 
 The app is installed as `@regenic-ai/regenic-agent`. Its legacy extension ID, `regenic.agent`, is retained for the data directory. The desktop host starts the app using `regenic-extension.json`.
 

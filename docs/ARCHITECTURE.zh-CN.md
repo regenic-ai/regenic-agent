@@ -1,8 +1,10 @@
 # Regenic Agent 架构
 
-[项目概述](../README.zh-CN.md) · [English](ARCHITECTURE.md) · [自然语言任务编排方案](SCHEDULE_TOOLS.md)
+[项目概述](../README.zh-CN.md) · [English](ARCHITECTURE.md) · [协作任务](GROUP_TASKS.zh-CN.md) · [协作编排 v3](ORCHESTRATION_V3.zh-CN.md) · [自然语言任务编排方案](SCHEDULE_TOOLS.md)
 
 运行结束时，回答可能还在路上。助手分别记录运行状态、消息读取位置和用户可见的内容。即使运行结束时摘要为空，助手也可以先标记结果待确认，等正文到达后再补上，无需重新执行任务。
+
+协作组的消息日志和发布由编排模块负责，用法见[协作任务说明](GROUP_TASKS.zh-CN.md)。向外部地址发送经过核心 `OutboxPort`。核心派发链和观察链保持原有结构。
 
 ## 1. 组件职责
 
@@ -22,6 +24,8 @@ flowchart TB
   W --> DB
   K <-->|"HTTP 与 SSE"| Core["Regenic 内核"]
   Core <--> E["执行器连接器"]
+  A --> G["编排模块 · orchestration/index.ts"]
+  G -->|"OrchestrationHost 与 OutboxPort"| A
   A --> S["选择要读的运行 · conversation-sync.ts"]
   A --> P["消息投影 · message-projector.ts"]
   P --> D["条目标识与显示 · projection.ts"]
@@ -34,6 +38,8 @@ flowchart TB
 桌面页面通过 `/api/messages` 提交请求，通过 `/api/state` 读取状态。[本地服务](../src/server.ts)只负责路由。进程先监听端口，再由[生命周期](../src/lifecycle.ts)打开数据库、执行启动恢复和第一次轮询。宿主把 `/health` 当作存活检查，只等几秒，所以 `/health` 从监听起就返回 200，并带上当前阶段 `starting`、`ready` 或 `failed`。恢复完成前，其他 `/api/*` 返回 503 和 `Retry-After`，页面显示「助手正在启动…」。启动失败时关闭这次打开的助手，按退避重新打开，不退出进程。就绪后，生命周期默认每两秒调用一次[助手](../src/agent.ts)的轮询方法。只要应用进程仍在运行，关闭页面后也能继续同步。[内核客户端](../src/kernel.ts)负责连接 Regenic，页面无需直接访问执行器。
 
 [会话同步模块](../src/conversation-sync.ts)选择要读的运行。分页、重试和持久化仍由助手驱动。[消息投影模块](../src/message-projector.ts)把已保存的信息转换为本地会话条目。补读封存结果时只更新展示，不能再次发消息、创建任务或写入记忆。
+
+协作由独立的编排循环推进。[编排模块](../src/orchestration/index.ts)保存 `flow_messages`，组卡和工作中心从这份日志投影。发往对话的出站消息走 `AnswerPort`。发往外部地址的出站消息走核心 `OutboxPort`，由[内核客户端](../src/kernel.ts)调用 `GET /v1/me/addresses`、`POST /v1/me/addresses/messages` 和 `GET /v1/me/addresses/messages/:client_request_id`。编排循环只决定何时发送。
 
 ## 2. 消息、事件与证据
 
@@ -190,4 +196,4 @@ flowchart TD
 
 ## 验证
 
-运行 `npm test` 和 `npm run typecheck`。[命令生命周期测试](../test/command-lifecycle.test.cjs)覆盖跨会话确认归属、同一会话两张确认卡、改投回执丢失后的恢复、第三方改址冲突、配置与试跑拆开后的重启、配置已保存但试跑尚未入队的崩溃，以及慢启动、运行读取或条目读取悬挂期间另一会话立即开始。[执行运行时测试](../test/execution-runtime.test.cjs)覆盖后台查询占满预算时交互启动仍可进行。[架构边界测试](../test/architecture.test.cjs)禁止助手绕过执行运行时直接写内核，并要求执行状态只由提交器写入。[架构验收测试](../test/architecture-acceptance.test.cjs)在同一个助手上启动 100 条会话，在部分读取悬挂且部分执行器离线时仍让 100 条就绪链路继续推进，恢复领取后和接受后的崩溃，打开没有命令表的旧库，并由运行时中止内核 HTTP 调用。[助手测试](../test/agent.test.cjs)覆盖事件流静默、分页续读、版本修订、任务归属、缩进示例仍是正文、混合缩进和缩进围栏、后台任务的迟到回答、迟到的静默结果、静默之后再出现的引用回答、历史轮次不结束当前任务、同一轮对每个封存游标只读一次，以及离线补上的定时投递、重复投递、同一页或后一页取消、没有新内容时保持静默、目标未确认时不展示、同一线程有多轮请求时不猜测引用，后一页失败时不展示、重启后接口失败时不展示，以及 HTTP 200 不是有效投递页时不展示。[任务状态测试](../test/task-state.test.cjs)核对哪一轮运行可以改变任务。[投递状态测试](../test/delivery-state.test.cjs)核对哪一次读取可以展示报告。[协议测试](../test/protocol.test.cjs)覆盖正文解析。构建两个仓库后，运行 `REGENIC_REPO=/path/to/regenic node --experimental-sqlite --test test/kernel-recovery.integration.cjs`，确认[跨仓库恢复测试](../test/kernel-recovery.integration.cjs)没有跳过。
+运行 `npm test` 和 `npm run typecheck`。[命令生命周期测试](../test/command-lifecycle.test.cjs)覆盖跨会话确认归属、同一会话两张确认卡、改投回执丢失后的恢复、第三方改址冲突、配置与试跑拆开后的重启、配置已保存但试跑尚未入队的崩溃，以及慢启动、运行读取或条目读取悬挂期间另一会话立即开始。[执行运行时测试](../test/execution-runtime.test.cjs)覆盖后台查询占满预算时交互启动仍可进行。[架构边界测试](../test/architecture.test.cjs)禁止助手绕过执行运行时直接写内核，要求执行状态只由提交器写入，并锁定编排模块只通过核心发件箱向外部地址发送。[发布测试](../test/publisher.test.cjs)覆盖部分失败后的单独重试和同一消息编号。[架构验收测试](../test/architecture-acceptance.test.cjs)在同一个助手上启动 100 条会话，在部分读取悬挂且部分执行器离线时仍让 100 条就绪链路继续推进，恢复领取后和接受后的崩溃，打开没有命令表的旧库，并由运行时中止内核 HTTP 调用。[助手测试](../test/agent.test.cjs)覆盖事件流静默、分页续读、版本修订、任务归属、缩进示例仍是正文、混合缩进和缩进围栏、后台任务的迟到回答、迟到的静默结果、静默之后再出现的引用回答、历史轮次不结束当前任务、同一轮对每个封存游标只读一次，以及离线补上的定时投递、重复投递、同一页或后一页取消、没有新内容时保持静默、目标未确认时不展示、同一线程有多轮请求时不猜测引用，后一页失败时不展示、重启后接口失败时不展示，以及 HTTP 200 不是有效投递页时不展示。同一测试还覆盖协作确认卡上的地址显示名、外部发送、核对中回执、查回执失败仍保持核对、结构化内容拒绝、最终交付被拒绝后的改投、选定地址离开目录快照后仍发送、提出前核对当前目录、目录读取失败时沿用上次清单，以及步骤开始时看到当前可写地址。[任务状态测试](../test/task-state.test.cjs)核对哪一轮运行可以改变任务。[投递状态测试](../test/delivery-state.test.cjs)核对哪一次读取可以展示报告。[协议测试](../test/protocol.test.cjs)覆盖正文解析。构建两个仓库后，运行 `REGENIC_REPO=/path/to/regenic node --experimental-sqlite --test test/kernel-recovery.integration.cjs`，确认[跨仓库恢复测试](../test/kernel-recovery.integration.cjs)没有跳过。

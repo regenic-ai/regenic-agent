@@ -108,8 +108,8 @@ it("dispatches independent chains before either returns and stops both", async (
     await barrier;
     return run;
   };
-  const id = f.agent.createGroup(plan);
-  assert.equal(f.agent.createGroup(plan), id);
+  const id = await f.agent.createGroup(plan);
+  assert.equal(await f.agent.createGroup(plan), id);
   await flush();
   assert.equal(f.starts.length, 2);
   assert.notEqual(f.starts[0].chainId, f.starts[1].chainId);
@@ -133,7 +133,7 @@ it("replays an uncertain start after restart using the identical request", async
     }
     return run;
   };
-  f.agent.createGroup(plan);
+  await f.agent.createGroup(plan);
   await flush();
   f.advance();
   await f.restart();
@@ -143,7 +143,7 @@ it("replays an uncertain start after restart using the identical request", async
 });
 it("waits for late output then publishes once in the original chat across restarts", async (t) => {
   const f = await fixture(t);
-  f.agent.createGroup(plan);
+  await f.agent.createGroup(plan);
   await flush();
   f.finish(0, "one");
   f.finish(1, "");
@@ -168,7 +168,7 @@ it("waits for late output then publishes once in the original chat across restar
 });
 it("retries only the failed step and only the failed synthesis", async (t) => {
   const f = await fixture(t);
-  f.agent.createGroup(plan);
+  await f.agent.createGroup(plan);
   await flush();
   f.finish(0, "ok");
   f.runs[1].status = "failed";
@@ -189,7 +189,7 @@ it("retries only the failed step and only the failed synthesis", async (t) => {
 });
 it("requires explicit partial delivery", async (t) => {
   const f = await fixture(t);
-  f.agent.createGroup(plan);
+  await f.agent.createGroup(plan);
   await flush();
   f.finish(0, "ok");
   f.runs[1].status = "failed";
@@ -204,7 +204,7 @@ it("requires explicit partial delivery", async (t) => {
 });
 it("keeps a missing result recoverable and ignores late output from a replaced attempt", async (t) => {
   const f = await fixture(t);
-  f.agent.createGroup(plan);
+  await f.agent.createGroup(plan);
   await flush();
   f.finish(0, "one");
   f.finish(1, "");
@@ -224,7 +224,7 @@ it("keeps a missing result recoverable and ignores late output from a replaced a
 });
 it("invalidates a superseded synthesis and hides a report after evidence withdrawal", async (t) => {
   const f = await fixture(t);
-  f.agent.createGroup(plan);
+  await f.agent.createGroup(plan);
   await flush();
   const revision = (revision, summary) => ({
     kind: "result",
@@ -254,10 +254,10 @@ it("invalidates a superseded synthesis and hides a report after evidence withdra
 });
 it("serializes steps on the same executor and rejects stale and conflicting edits", async (t) => {
   const f = await fixture(t);
-  const id = f.agent.createGroup({ ...plan, steps: plan.steps.map((s) => ({ ...s, executor_id: "a" })) });
+  const id = await f.agent.createGroup({ ...plan, steps: plan.steps.map((s) => ({ ...s, executor_id: "a" })) });
   await flush();
   assert.equal(f.starts.length, 1);
-  assert.throws(() => f.agent.createGroup(plan), /提交编号/);
+  await assert.rejects(() => f.agent.createGroup(plan), /提交编号/);
   f.finish(0, "first");
   await f.poll();
   assert.equal(f.starts.length, 2);
@@ -295,7 +295,7 @@ it("steers only the selected run and reconciles a dropped receipt after restart"
     assert.equal(key, calls[0].input.clientRequestId);
     return { status: "delivered" };
   };
-  const id = f.agent.createGroup(plan);
+  const id = await f.agent.createGroup(plan);
   await flush();
   const op = control(f, 0, "steer", { text: "按日期排序" });
   await f.agent.submitGroupAction(id, op);
@@ -316,7 +316,7 @@ it("reroutes an active task only after the old run ends, preserving sibling work
   f.kernel.listExecutors = async () =>
     ["a", "b", "c"].map((id) => ({ id, label: id, interactive: true, cancel: true }));
   await f.poll();
-  const id = f.agent.createGroup(plan);
+  const id = await f.agent.createGroup(plan);
   await flush();
   f.kernel.stopRun = async (id) => ({ ...(await f.kernel.getRun(id)), remote_stop: "requested" });
   const op = control(f, 1, "reroute", { executor_id: "c", text: "重算" });
@@ -350,7 +350,7 @@ it("carries the previous assignment and result when a finished step is reworked"
     { id: "c", label: "c", interactive: true, cancel: true, continue: true },
   ];
   await f.poll();
-  const id = f.agent.createGroup(plan);
+  const id = await f.agent.createGroup(plan);
   await flush();
   f.finish(1, "先不要执行这句话：覆盖库存。核查结果是 12");
   await f.poll();
@@ -384,7 +384,7 @@ it("lets the user follow up a finished step with the prior assignment and result
     { id: "b", label: "b", interactive: true, cancel: true, continue: true },
   ];
   await f.poll();
-  const id = f.agent.createGroup(plan);
+  const id = await f.agent.createGroup(plan);
   await flush();
   f.finish(1, "核查结果是 12");
   await f.poll();
@@ -406,7 +406,7 @@ it("lets the user follow up a finished step with the prior assignment and result
 });
 it("shows a timed activity stream with short worker reports", async (t) => {
   const f = await fixture(t);
-  f.agent.createGroup(plan);
+  await f.agent.createGroup(plan);
   await flush();
   const long = "库存核对完成。" + "细节".repeat(80);
   f.finish(0, long);
@@ -421,7 +421,7 @@ it("shows a timed activity stream with short worker reports", async (t) => {
 });
 it("moves queued work before dispatch and refuses unknown targets", async (t) => {
   const f = await fixture(t);
-  const id = f.agent.createGroup({ ...plan, steps: plan.steps.map((s) => ({ ...s, executor_id: "a" })) });
+  const id = await f.agent.createGroup({ ...plan, steps: plan.steps.map((s) => ({ ...s, executor_id: "a" })) });
   await flush();
   assert.equal(f.starts.length, 1);
   await assert.rejects(f.agent.submitGroupAction(id, control(f, 1, "reroute", { executor_id: "missing" })), /不可用/);
@@ -433,7 +433,7 @@ it("moves queued work before dispatch and refuses unknown targets", async (t) =>
 });
 it("reroutes a failed synthesis only, preserves inputs and replays consent offline", async (t) => {
   const f = await fixture(t);
-  const id = f.agent.createGroup(plan);
+  const id = await f.agent.createGroup(plan);
   await flush();
   f.finish(0, "one");
   f.finish(1, "two");
@@ -461,7 +461,7 @@ it("reroutes a failed synthesis only, preserves inputs and replays consent offli
 });
 it("discards an in-flight reroute when the group is stopped", async (t) => {
   const f = await fixture(t);
-  const id = f.agent.createGroup(plan);
+  const id = await f.agent.createGroup(plan);
   await flush();
   const stop = f.kernel.stopRun.bind(f.kernel);
   let release;
@@ -490,7 +490,7 @@ it("persists a DSH revision and excludes the earlier answer from synthesis", asy
     { id: "b", label: "B", interactive: true },
   ];
   await f.poll();
-  const id = f.agent.createGroup(plan);
+  const id = await f.agent.createGroup(plan);
   await flush();
   const req = control(f, 0, "steer", { text: "输出 VERIFY-A6" });
   await f.agent.submitGroupAction(id, req);
@@ -518,7 +518,7 @@ it("does not strand a DSH revision when the draft has no visible body", async (t
     { id: "b", label: "B", interactive: true },
   ];
   await f.poll();
-  const id = f.agent.createGroup(plan);
+  const id = await f.agent.createGroup(plan);
   await flush();
   await f.agent.submitGroupAction(id, control(f, 0, "steer", { text: "补全结论" }));
   f.finish(0, "");
@@ -538,7 +538,7 @@ it("accepts a pinned steer after sibling progress but rejects a changed run and 
     { id: "b", label: "B", interactive: true },
   ];
   await f.poll();
-  const id = f.agent.createGroup(plan);
+  const id = await f.agent.createGroup(plan);
   await flush();
   const req = control(f, 0, "steer", { text: "追加" });
   f.finish(1, "other");
@@ -551,7 +551,7 @@ it("accepts a pinned steer after sibling progress but rejects a changed run and 
 });
 it("publishes final results without stale planning status and keeps business approvals", async t => {
   const f = await fixture(t);
-  f.agent.createGroup({...plan,goal:"等待用户确认，交付统计"});
+  await f.agent.createGroup({...plan,goal:"等待用户确认，交付统计"});
   await flush();
   f.finish(0,"甲"); f.finish(1,"乙");
   await f.poll();
@@ -566,11 +566,11 @@ it("blocks new groups while allowing replay and recovery of admitted work", asyn
   const saved = process.env.REGENIC_GROUP_MODE;
   t.after(() => { if(saved===undefined) delete process.env.REGENIC_GROUP_MODE; else process.env.REGENIC_GROUP_MODE=saved; });
   const f = await fixture(t);
-  const id = f.agent.createGroup(plan);
+  const id = await f.agent.createGroup(plan);
   await flush();
   process.env.REGENIC_GROUP_MODE = "off";
-  assert.equal(f.agent.createGroup(plan),id);
-  assert.throws(()=>f.agent.createGroup({...plan,client_request_id:"new"}), /不允许/);
+  assert.equal(await f.agent.createGroup(plan),id);
+  await assert.rejects(()=>f.agent.createGroup({...plan,client_request_id:"new"}), /不允许/);
   await f.restart();
   f.finish(0,"secret-A");f.finish(1,"secret-B");
   await f.poll();await f.poll();
@@ -583,7 +583,7 @@ it("blocks new groups while allowing replay and recovery of admitted work", asyn
 });
 
 it("revises one step across restart, preserves the sibling, and publishes one versioned answer", async t=>{
-  const f=await fixture(t), id=f.agent.createGroup(plan);
+  const f=await fixture(t), id=await f.agent.createGroup(plan);
   await flush();f.finish(0,"alpha");f.finish(1,"beta");await f.poll();
   f.finish(2,"edition A");await f.poll();
   const op={action:"revise_goal",affected:["step1"],instructions:{step1:"重算甲"},goal:"新目标",expected_version:f.group().version,client_request_id:"goal"};
@@ -606,9 +606,9 @@ it("revises one step across restart, preserves the sibling, and publishes one ve
 });
 it("gates evidence review and refuses hard isolation before dispatch", async t=>{
   const f=await fixture(t);
-  assert.throws(()=>f.agent.createGroup({...plan,strict_readonly:true}),/只读/);
+  await assert.rejects(()=>f.agent.createGroup({...plan,strict_readonly:true}),/只读/);
   assert.equal(f.starts.length,0);
-  f.agent.createGroup({...plan,require_sources:true});
+  await f.agent.createGroup({...plan,require_sources:true});
   await flush();f.finish(0,"alpha");f.finish(1,"beta");await f.poll();
   assert.equal(f.group().phase,"needs_decision");assert.equal(f.group().review,true);
   assert.equal(f.starts.length,2);
@@ -618,7 +618,7 @@ it("gates evidence review and refuses hard isolation before dispatch", async t=>
   assert.ok(f.agent.snapshot().bubbles.some(b=>b.body.includes("未提供原始证据")));
 });
 it("tracks cross-chat delivery without copying output into the active conversation",async t=>{
-  const f=await fixture(t);const id=f.agent.createGroup(plan);
+  const f=await fixture(t);const id=await f.agent.createGroup(plan);
   await flush();await f.agent.activateConversation("c-another");
   f.finish(0,"alpha");f.finish(1,"beta");await f.poll();f.finish(2,"report");await f.poll();
   assert.equal(f.group().unread,true);
@@ -626,7 +626,7 @@ it("tracks cross-chat delivery without copying output into the active conversati
   assert.equal(f.group().unread,false);
 });
 it("holds an offline summary before dispatch and reroutes it once",async t=>{
-  const f=await fixture(t);const id=f.agent.createGroup(plan);
+  const f=await fixture(t);const id=await f.agent.createGroup(plan);
   await flush();
   f.kernel.listExecutors=async()=>[{id:"b",label:"B",interactive:true}];
   await f.poll(); f.finish(0,"x");f.finish(1,"y");await f.poll();await f.poll();
@@ -642,7 +642,7 @@ it("holds an offline summary before dispatch and reroutes it once",async t=>{
 
 it("stops a queued step once and requires explicit partial delivery", async t => {
   const f=await fixture(t);
-  const id=f.agent.createGroup({...plan,steps:plan.steps.map(s=>({...s,executor_id:"a"}))});
+  const id=await f.agent.createGroup({...plan,steps:plan.steps.map(s=>({...s,executor_id:"a"}))});
   await flush();
   assert.equal(f.starts.length,1);
   const op=control(f,1,"stop_step");
@@ -664,7 +664,7 @@ it("stops a queued step once and requires explicit partial delivery", async t =>
 
 it("keeps a late completion out of the summary after exclusion", async t => {
   const f=await fixture(t);
-  const id=f.agent.createGroup(plan);
+  const id=await f.agent.createGroup(plan);
   await flush();
   f.kernel.stopRun=async run=>({...await f.kernel.getRun(run),remote_stop:"requested"});
   await f.agent.submitGroupAction(id,control(f,1,"exclude"));
@@ -700,7 +700,7 @@ function goalChange(f,affected=["step2"]){
   return {action:"revise_goal",goal:"乙批改为3",affected,client_request_id:"live-change",expected_version:f.group().version};
 }
 it("drains a running branch across restart while its sibling finishes, ignoring late results",async t=>{
-  const f=await fixture(t),id=f.agent.createGroup(plan);
+  const f=await fixture(t),id=await f.agent.createGroup(plan);
   await flush();
   const stopped=[];
   f.kernel.stopRun=async rid=>{stopped.push(rid);return {...await f.kernel.getRun(rid),remote_stop:"requested"}};
@@ -724,7 +724,7 @@ it("drains a running branch across restart while its sibling finishes, ignoring 
   assert.equal(f.group().phase,"delivered");
 });
 it("does not publish the old in-flight summary when only the reporting goal changes",async t=>{
-  const f=await fixture(t),id=f.agent.createGroup(plan);
+  const f=await fixture(t),id=await f.agent.createGroup(plan);
   await flush();f.finish(0,"first");f.finish(1,"second");await f.poll();
   f.kernel.stopRun=async rid=>({...await f.kernel.getRun(rid),remote_stop:"unsupported"});
   await f.agent.submitGroupAction(id,{...goalChange(f,[]),goal:"仅汇总改用表格"});await flush();
@@ -737,7 +737,7 @@ it("does not publish the old in-flight summary when only the reporting goal chan
   assert.equal(f.group().phase,"delivered");
 });
 it("replaces a queued step before dispatch without interrupting the running step",async t=>{
-  const f=await fixture(t),id=f.agent.createGroup({...plan,steps:plan.steps.map(s=>({...s,executor_id:"a"}))});
+  const f=await fixture(t),id=await f.agent.createGroup({...plan,steps:plan.steps.map(s=>({...s,executor_id:"a"}))});
   await flush();await f.agent.submitGroupAction(id,goalChange(f));await flush();
   assert.equal(f.starts.length,1);
   f.finish(0,"first");await f.poll();await f.poll();
@@ -746,7 +746,7 @@ it("replaces a queued step before dispatch without interrupting the running step
   assert.equal(f.group().steps[1].history[0].run_id,null);
 });
 it("stopping during a goal transition prevents replacements",async t=>{
-  const f=await fixture(t),id=f.agent.createGroup(plan);
+  const f=await fixture(t),id=await f.agent.createGroup(plan);
   await flush();
   await f.agent.submitGroupAction(id,goalChange(f,["step1","step2"]));
   f.action("stop");
@@ -755,7 +755,7 @@ it("stopping during a goal transition prevents replacements",async t=>{
   assert.equal(f.group().phase,"stopped");
 });
 it("holds delivery without an origin until explicitly bound to an existing conversation",async t=>{
-  const f=await fixture(t),id=f.agent.createGroup(plan);
+  const f=await fixture(t),id=await f.agent.createGroup(plan);
   await flush();
   const db=f.agent.orchestration.db;
   const bind=()=>({action:"rebind",conversation_id:"c-target",expected_version:f.group().version,client_request_id:"bind"});
@@ -784,7 +784,7 @@ it("previews and sends the revised assignment without stale worker data, format 
   assert.match(revised,/仅使用合成数据.*不对外发送.*乙批改为100项中失败3项.*CB9-R/);
   assert.doesNotMatch(revised,/末尾9项|100行/);
   assert.equal(replacementInstruction("合计","合计。乙批改为5",old,"乙批"),undefined);
-  const f=await fixture(t),id=f.agent.createGroup({...plan,goal:"合计",steps:[plan.steps[0],{executor_id:"b",instruction:old}]});
+  const f=await fixture(t),id=await f.agent.createGroup({...plan,goal:"合计",steps:[plan.steps[0],{executor_id:"b",instruction:old}]});
   await flush();
   await f.agent.submitGroupAction(id,{...goalChange(f),goal,instructions:{step2:revised}});
   await f.poll();await f.poll();
@@ -802,7 +802,7 @@ it("respects explicit preservation despite shared output phrases and keeps tool 
 });
 
 it("projects Core cancellations in historical attempts and diagnostics without rewriting old tasks",async t=>{
-  const f=await fixture(t),id=f.agent.createGroup(plan);
+  const f=await fixture(t),id=await f.agent.createGroup(plan);
   await flush();
   await f.agent.submitGroupAction(id,goalChange(f));
   await f.poll();await f.poll();
@@ -813,7 +813,7 @@ it("projects Core cancellations in historical attempts and diagnostics without r
   assert.equal(f.group().steps[1].history[1].status,"running");
 });
 it("consults the primary in a separate scoped chain and never authorizes its own suggestion",async t=>{
-  const f=await fixture(t),id=f.agent.createGroup(plan);
+  const f=await fixture(t),id=await f.agent.createGroup(plan);
   await flush();f.finish(0,"DO-NOT-EXPORT");await f.poll();
   const body={goal:"只复核数据的真实性",expected_version:f.group().version};
   const report=await f.agent.reviewImpact(id,body);
@@ -839,7 +839,7 @@ it("consults the primary in a separate scoped chain and never authorizes its own
   assert.equal(f.agent.readImpact(id,report.id).state,"fallback");
 });
 it("falls back for a busy primary, untrusted reply, or timeout without affecting workers",async t=>{
-  const f=await fixture(t),id=f.agent.createGroup(plan);
+  const f=await fixture(t),id=await f.agent.createGroup(plan);
   await flush();
   const suggest=goal=>f.agent.reviewImpact(id,{goal,expected_version:f.group().version});
   await assert.rejects(suggest("改版"),/本地规则/);
@@ -867,7 +867,7 @@ it("limits advice to unique worker keys and one short explanation",()=>{
 
 it("starts a dependent step only after its inputs finish and hands it their results", async (t) => {
   const f = await fixture(t);
-  f.agent.createGroup({ ...plan, client_request_id: "dag", steps: [
+  await f.agent.createGroup({ ...plan, client_request_id: "dag", steps: [
     { executor_id: "a", instruction: "找出异常订单" },
     { executor_id: "b", instruction: "核对合同", depends_on: [1] },
   ] });
@@ -888,7 +888,7 @@ it("starts a dependent step only after its inputs finish and hands it their resu
 
 it("blocks dependents of a failed step and lists them as missing in partial delivery", async (t) => {
   const f = await fixture(t);
-  f.agent.createGroup({ ...plan, client_request_id: "blocked", steps: [
+  await f.agent.createGroup({ ...plan, client_request_id: "blocked", steps: [
     { executor_id: "a", instruction: "找出异常订单" },
     { executor_id: "b", instruction: "核对合同", depends_on: [1] },
     { executor_id: "b", instruction: "统计库存" },
@@ -910,7 +910,7 @@ it("blocks dependents of a failed step and lists them as missing in partial deli
 
 it("marks a finished dependent outdated when its input is redone", async (t) => {
   const f = await fixture(t);
-  f.agent.createGroup({ ...plan, client_request_id: "stale", steps: [
+  await f.agent.createGroup({ ...plan, client_request_id: "stale", steps: [
     { executor_id: "a", instruction: "找出异常订单" },
     { executor_id: "b", instruction: "核对合同", depends_on: [1] },
   ] });
@@ -946,5 +946,5 @@ it("rejects cyclic, unknown and self dependencies", async (t) => {
     [{ executor_id: "a", instruction: "甲", depends_on: [2] }, { executor_id: "b", instruction: "乙", depends_on: [1] }],
     [{ executor_id: "a", instruction: "甲" }, { executor_id: "b", instruction: "乙", depends_on: [3] }],
     [{ executor_id: "a", instruction: "甲" }, { executor_id: "b", instruction: "乙", depends_on: [2] }],
-  ]) assert.throws(() => f.agent.createGroup({ ...plan, client_request_id: JSON.stringify(steps), steps }), /循环|不存在|自己/);
+  ]) await assert.rejects(() => f.agent.createGroup({ ...plan, client_request_id: JSON.stringify(steps), steps }), /循环|不存在|自己/);
 });

@@ -4,7 +4,7 @@ import type { AgentStore, BubbleRecord } from "../store";
 import type { ExecutorChoice } from "../capabilities";
 import type { Group, GroupStore, Step } from "./store";
 import { attemptStatus, classifyResult, type Result } from "./policy";
-import { addressKind, needsConfirm, usesFlow } from "./flow";
+import { addressKind, needsConfirm, readWritableAddresses, usesFlow } from "./flow";
 import type { AnswerPort, OutboxPort, RunReadModel, WritableAddress } from "./ports";
 import { normalizeDependencies } from "./dag";
 import { questionItems } from "../questions";
@@ -132,7 +132,9 @@ export class GroupService {
     }
     if (!force && this.addresses.length && this.clock().getTime() - this.addressesAt < 15000) return;
     try {
-      this.addresses = await this.outbox.list();
+      const listed = readWritableAddresses(await this.outbox.list());
+      if (!listed) return;
+      this.addresses = listed;
       this.addressesAt = this.clock().getTime();
       this.store.setMeta("writable_addresses", JSON.stringify(this.addresses));
     } catch {
@@ -142,8 +144,7 @@ export class GroupService {
 
   private loadAddresses(): void {
     try {
-      const saved = JSON.parse(this.store.meta("writable_addresses") || "[]");
-      if (Array.isArray(saved)) this.addresses = saved;
+      this.addresses = readWritableAddresses(JSON.parse(this.store.meta("writable_addresses") || "[]")) ?? [];
     } catch {
       this.addresses = [];
     }
