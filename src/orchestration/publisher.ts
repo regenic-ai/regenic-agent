@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { addressKind, addressLabel, needsConfirm, usesFlow } from "./flow";
+import { addressKind, addressLabel, needsConfirm, payloadProblem, usesFlow } from "./flow";
 import type { Inbox, MessageLog } from "./message-log";
-import type { AnswerPort } from "./ports";
+import type { AnswerPort, OutboxPort, WritableAddress } from "./ports";
 import { GroupError } from "./service";
 
 export type Receipt = { status: "sent" } | { status: "failed"; reason: string } | { status: "checking" };
@@ -19,11 +19,14 @@ export interface OutboundView {
   body: string;
   state: string;
   reason: string | null;
+  payload_error: string | null;
 }
 
 interface OutboundPayload {
   reason?: string;
   approved_by?: string;
+  data?: unknown;
+  external_id?: string;
 }
 
 /**
@@ -32,6 +35,8 @@ interface OutboundPayload {
  * never call send.
  */
 export class Publisher {
+  private flushing: Promise<void> | null = null;
+
   constructor(
     private readonly log: MessageLog,
     private readonly inbox: Inbox,
@@ -40,6 +45,8 @@ export class Publisher {
     private readonly flow: (groupId: string) => boolean,
     private readonly origin: (groupId: string) => string | null,
     private readonly delivered: (id: string) => boolean,
+    private readonly outbox: OutboxPort | null = null,
+    private readonly directory: () => WritableAddress[] = () => [],
   ) {}
 
   propose(input: {
@@ -47,6 +54,7 @@ export class Publisher {
     from: string;
     address?: string;
     body: string;
+    payload?: unknown;
     dedupe: string;
     taskId?: string | null;
     callId?: string | null;
@@ -67,6 +75,7 @@ export class Publisher {
       to: address,
       kind: "outbound",
       body,
+      payload: input.payload === undefined ? undefined : { data: input.payload },
       state: "draft",
       dedupe: input.dedupe,
       taskId: input.taskId ?? null,
@@ -80,7 +89,7 @@ export class Publisher {
   }
 
   /** Final answers use the same path. A later body replaces the sent text and keeps the receipt. */
-  deliverFinal(flowId: string, id: string, conversationId: string, body: string): void {
+  deliverFinal(flowId: string, id: string, conversationId: string, body: string, address?: string): void {
     if (!this.flow(flowId)) {
       this.answers.publish(id, conversationId, body);
       return;
@@ -88,7 +97,7 @@ export class Publisher {
     const existing = this.log.get(id);
     if (existing?.state === "sent") {
       if (existing.body !== body) {
-        this.answers.publish(id, conversationId, body);
+        if (addressKind(existing.recipient) === "conversation") this.answers.publish(id, conversationId, body);
         this.log.revise(id, { body, state: "sent" });
       }
       return;
@@ -97,7 +106,7 @@ export class Publisher {
       flowId,
       id,
       from: "coordinator",
-      address: "conversation:" + conversationId,
+      address: address || "conversation:" + conversationId,
       body,
       dedupe: "outbound:" + id,
     });
@@ -146,23 +155,44 @@ export class Publisher {
       const origin = this.origin(row.flow_id);
       if (!origin) continue;
       if (row.state === "draft") this.release(row.id, origin);
-      else this.reconcile(row.id);
+      else if (addressKind(row.recipient) !== "thread") this.reconcile(row.id);
     }
+  }
+
+  /** External sends run after the group transaction commits. */
+  async flush(): Promise<void> {
+    if (this.flushing) return this.flushing;
+    this.flushing = this.flushOnce().finally(() => {
+      this.flushing = null;
+    });
+    return this.flushing;
   }
 
   pending(flowId: string, originConversation: string): OutboundView[] {
     return this.log.list(flowId).flatMap((row) => {
       if (row.kind !== "outbound" || !["awaiting", "failed", "checking"].includes(row.state)) return [];
-      const payload = row.payload_json ? (JSON.parse(row.payload_json) as OutboundPayload) : {};
+      const payload = this.payload(row.payload_json);
       return [{
         id: row.id,
         address: row.recipient,
-        label: addressLabel(row.recipient, originConversation),
+        label: addressLabel(row.recipient, originConversation, this.directory()),
         body: row.body,
         state: row.state,
         reason: payload.reason ?? null,
+        payload_error: this.problem(row.recipient, payload.data),
       }];
     });
+  }
+
+  sent(id: string): boolean {
+    return this.log.get(id)?.state === "sent";
+  }
+
+  private async flushOnce(): Promise<void> {
+    for (const row of this.log.outbound(["sending", "checking"])) {
+      if (!this.flow(row.flow_id) || addressKind(row.recipient) !== "thread") continue;
+      await this.deliverThread(row.id);
+    }
   }
 
   private release(id: string, origin: string): void {
@@ -177,7 +207,16 @@ export class Publisher {
     if (!row || row.kind !== "outbound") return;
     if (row.state === "sent" || row.state === "rejected") return;
     if (row.state === "awaiting" && approvedBy !== "user") throw new GroupError("需要你确认后才能发送", 403);
-    if (row.state !== "sending") this.log.revise(id, { state: "sending", payload: approvedBy ? { approved_by: approvedBy } : undefined });
+    const payload = this.payload(row.payload_json);
+    const problem = this.problem(row.recipient, payload.data);
+    if (problem) throw new GroupError(problem);
+    if (row.state !== "sending") {
+      this.log.revise(id, {
+        state: "sending",
+        payload: approvedBy ? { ...payload, approved_by: approvedBy } : payload,
+      });
+    }
+    if (addressKind(row.recipient) === "thread") return;
     const receipt = this.delivery.send({ id: row.id, address: row.recipient, body: this.log.get(id)!.body });
     this.apply(id, receipt);
   }
@@ -195,12 +234,49 @@ export class Publisher {
     this.apply(id, receipt);
   }
 
-  private apply(id: string, receipt: Receipt): void {
+  private async deliverThread(id: string): Promise<void> {
     const row = this.log.get(id);
     if (!row) return;
+    if (!this.outbox) {
+      this.apply(id, { status: "failed", reason: "外部地址还不能发送" });
+      return;
+    }
+    const addressId = row.recipient.slice("thread:".length);
+    const payload = this.payload(row.payload_json);
+    try {
+      if (row.state === "checking") {
+        const known = await this.outbox.receipt(id);
+        if (known.status === "accepted") {
+          this.apply(id, { status: "sent" }, known.external_id);
+          return;
+        }
+        if (known.status === "rejected") {
+          this.apply(id, { status: "failed", reason: known.code || "发送被拒绝" });
+          return;
+        }
+        if (known.status === "checking") return;
+      }
+      const receipt = await this.outbox.send({
+        addressId,
+        clientRequestId: id,
+        body: row.body,
+        ...(payload.data === undefined ? {} : { payload: payload.data }),
+      });
+      if (receipt.status === "accepted") this.apply(id, { status: "sent" }, receipt.external_id);
+      else if (receipt.status === "rejected") this.apply(id, { status: "failed", reason: receipt.code || "发送被拒绝" });
+      else this.apply(id, { status: "checking" });
+    } catch {
+      this.apply(id, { status: "checking" });
+    }
+  }
+
+  private apply(id: string, receipt: Receipt, externalId?: string): void {
+    const row = this.log.get(id);
+    if (!row) return;
+    const payload = this.payload(row.payload_json);
     if (receipt.status === "sent") {
-      if (row.state === "sending") this.log.revise(id, { state: "sent" });
-      else if (row.state === "checking") this.log.revise(id, { state: "sent" });
+      if (row.state === "sending") this.log.revise(id, { state: "sent", payload: externalId ? { ...payload, external_id: externalId } : payload });
+      else if (row.state === "checking") this.log.revise(id, { state: "sent", payload: externalId ? { ...payload, external_id: externalId } : payload });
       return;
     }
     if (receipt.status === "checking") {
@@ -208,7 +284,23 @@ export class Publisher {
       return;
     }
     if (row.state === "checking") this.log.revise(id, { state: "sending" });
-    if (this.log.get(id)?.state === "sending") this.log.revise(id, { state: "failed", payload: { reason: receipt.reason } });
+    if (this.log.get(id)?.state === "sending") this.log.revise(id, { state: "failed", payload: { ...payload, reason: receipt.reason } });
+  }
+
+  private problem(address: string, payload: unknown): string | null {
+    if (addressKind(address) !== "thread") return payload == null ? null : "对话消息不接收结构化内容";
+    const id = address.slice("thread:".length);
+    const found = this.directory().find((row) => row.id === id);
+    return payloadProblem(payload, found?.accepts.structured ?? null);
+  }
+
+  private payload(raw: string | null): OutboundPayload {
+    if (!raw) return {};
+    try {
+      return JSON.parse(raw) as OutboundPayload;
+    } catch {
+      return {};
+    }
   }
 
   private targets(flowId: string, ids: string[] | "all", state: string) {

@@ -3,6 +3,7 @@ import type { ExecutorChoice } from "../capabilities";
 import { canSummarize, type StepState } from "./policy";
 import { randomUUID } from "node:crypto";
 import type { Group, Step } from "./store";
+import { usesFlow } from "./flow";
 import { GroupService, GroupError, fingerprint, planEnvelope, type Input } from "./service";
 import type { RunSnapshot, StartRunInput, WorktreeDiff } from "../kernel";
 import { classifyStartFailure } from "../run-reconciler";
@@ -347,14 +348,16 @@ export class GroupLoop {
         const body = (missing.length ? "部分交付 · 仅依据 "+(rows.length-missing.length)+"/"+rows.length+" 项 · 未纳入：" + missing.join("、") + "\n\n" : "") +
           (needsReview ? "含未提供原始证据的执行器陈述。\n\n" : "") + resultText;
         const old = this.store.bubble(answer);
+        const deliverTo = this.service.deliverTo(g);
         if (old?.body === body && current.state === "published") {
-          this.service.publisher.deliverFinal(g.id, answer, g.conversation_id, body);
+          this.service.publisher.deliverFinal(g.id, answer, g.conversation_id, body, deliverTo);
           return;
         }
         // Keep pre-upgrade answers byte-for-byte unless their source changes.
         if (old && current.state==="published" && product.version===1 && !this.store.meta("delivery_format:"+g.id))return;
         this.store.setMeta("delivery_format:"+g.id,"7");
-        this.service.publisher.deliverFinal(g.id, answer, g.conversation_id, body);
+        this.service.publisher.deliverFinal(g.id, answer, g.conversation_id, body, deliverTo);
+        if (usesFlow((key) => this.store.meta(key), g.id) && !this.service.publisher.sent(answer)) return;
         this.db.write(
           "UPDATE group_summaries SET state='published',published_at=? WHERE task_id=?",
           this.service.stamp(),

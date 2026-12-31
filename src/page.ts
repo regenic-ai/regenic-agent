@@ -1088,6 +1088,7 @@ ${centerCss}
             max_added:Number(card?.querySelector("[name=max_added]")?.value),
             allow_partial:!!card?.querySelector("[name=allow_partial]")?.checked,
             serialize:!!card?.querySelector("[name=serialize]")?.checked,
+            deliver_to:card?.querySelector("[name=deliver_to]")?.value||"",
             client_request_id:crypto.randomUUID()
           }));
           return;

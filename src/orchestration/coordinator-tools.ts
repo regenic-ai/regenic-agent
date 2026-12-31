@@ -107,6 +107,7 @@ export const COORDINATOR_TOOLS: ClientToolDefinition[] = [
       properties: {
         body: { type: "string", minLength: 1, maxLength: 20000 },
         address: { type: "string", minLength: 1, maxLength: 200 },
+        payload: { type: "object" },
       },
       required: ["body"],
     },
@@ -157,7 +158,7 @@ export type CoordinatorCall =
   | { name: "add_task"; instruction: string; executorId?: string; dependsOn: number[]; reason: string }
   | { name: "finalize"; partial: boolean; reason: string }
   | { name: "open_gate"; question: string; options: string[]; proposal?: { action: "retry" | "partial" | "add"; step?: number; executor_id?: string; instruction?: string; depends_on?: number[] } }
-  | { name: "propose_message"; body: string; address?: string }
+  | { name: "propose_message"; body: string; address?: string; payload?: unknown }
   | { name: "wait"; note: string }
   | { name: "finish_turn"; note: string };
 
@@ -208,11 +209,12 @@ export function parseCoordinatorCall(name: string, args: Record<string, unknown>
     };
   }
   if (name === "propose_message") {
-    if (Object.keys(args).some((k) => !["body", "address"].includes(k))) throw new GroupError("propose_message 参数无效");
+    if (Object.keys(args).some((k) => !["body", "address", "payload"].includes(k))) throw new GroupError("propose_message 参数无效");
     return {
       name,
       body: text(args.body, 20000, "body 需要 1–20000 字"),
       ...(args.address !== undefined ? { address: text(args.address, 200, "address 无效") } : {}),
+      ...(args.payload !== undefined ? { payload: args.payload } : {}),
     };
   }
   if (name === "wait") return { name, note: typeof args.note === "string" ? args.note.trim().slice(0, 200) : "" };

@@ -89,3 +89,38 @@ it("refuses to send an awaiting message unless the user approved it", () => {
   assert.throws(() => nextOutbound("awaiting", "sent"), /不能从 awaiting 变为 sent/);
   assert.throws(() => publisher.retry("g1", "missing"), /找不到这条消息/);
 });
+
+it("sends a thread message through the outbox and replays the same id while checking", async () => {
+  const sends = [];
+  let receipt = { status: "checking" };
+  const db = new GroupStore(new DatabaseSync(":memory:"));
+  const log = new MessageLog(db, () => "2026-12-31T00:00:00.000Z");
+  const inbox = new Inbox(log);
+  const publisher = new Publisher(
+    log,
+    inbox,
+    { publish() {}, revise() {}, origin() {}, adopt() {} },
+    { send() { return { status: "sent" }; }, receipt() { return null; } },
+    () => true,
+    () => "c-origin",
+    () => false,
+    {
+      async list() { return []; },
+      async send(input) {
+        sends.push(input.clientRequestId);
+        return receipt;
+      },
+      async receipt() { return receipt; },
+    },
+    () => [{ id: "ops-desk", label: "交付运营沟通群", accepts: { text: true, attachments: false, structured: null } }],
+  );
+  const proposed = publisher.propose({ flowId: "g1", from: "step:step1", address: "thread:ops-desk", body: "发给外部", dedupe: "ext" });
+  publisher.approve("g1", [proposed.id]);
+  assert.equal(log.get(proposed.id).state, "sending");
+  await publisher.flush();
+  assert.equal(log.get(proposed.id).state, "checking");
+  receipt = { status: "accepted" };
+  await publisher.flush();
+  assert.equal(log.get(proposed.id).state, "sent");
+  assert.deepEqual(sends, [proposed.id]);
+});

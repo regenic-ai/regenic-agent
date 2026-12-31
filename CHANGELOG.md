@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Record new collaboration messages in one log, and keep groups created before the log on their old inbox and decision records until they finish.
 - Let a step or the coordinator propose an outbound message. Messages that do not go to the originating conversation wait for the user to approve, edit, or reject them, and a failed send can be retried without sending the successful ones again.
+- Let a collaboration deliver to a writable external address chosen by display name. External sends go through the core outbox, keep the same message id while a receipt is checked, and mark structured content that the address does not accept.
 
 - When merging step worktrees hits a conflict, name the step and the conflicting files, keep the steps that already merged, and let the user abandon or keep only the rest. The summary step no longer gets its own worktree.
 

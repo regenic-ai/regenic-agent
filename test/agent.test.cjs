@@ -1261,6 +1261,55 @@ describe("personal agent", () => {
     }
   });
 
+  it("sends an approved external message and keeps checking or rejected receipts distinct", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      kernel.addresses = [{ id: "ops-desk", label: "交付运营沟通群", accepts: { text: true, attachments: false, structured: null } }];
+      const g = await approvedGroup(agent, kernel, [{ instruction: "查库存" }, { instruction: "查合同" }], { autonomy: "manual" });
+      await agent.poll();
+      const plan = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(plan.delivery_addresses[0].label, "交付运营沟通群");
+      const runId = kernel.starts.find((start) => start.clientTools?.some((t) => t.name === "propose_message")).returned.run_id;
+      kernel.pending(runId, "propose_message", { body: "库存已核对", address: "thread:ops-desk" });
+      await agent.poll();
+      await agent.poll();
+      let group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(group.outbound[0].state, "awaiting");
+      assert.equal(group.outbound[0].label, "交付运营沟通群");
+      kernel.nextAddressReceipt = { status: "checking", client_request_id: group.outbound[0].id, address_id: "ops-desk" };
+      await agent.submitGroupAction(g.id, { action: "approve_outbound", client_request_id: "approve-thread", expected_version: group.version, message_id: group.outbound[0].id });
+      group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(group.outbound[0].state, "checking");
+      kernel.addressSends[0].receipt = { status: "accepted", client_request_id: group.outbound[0].id, address_id: "ops-desk" };
+      await agent.poll();
+      group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(group.outbound.length, 0);
+      assert.equal(kernel.addressSends.length, 1);
+
+      kernel.pending(runId, "propose_message", { body: "合同已核对", address: "thread:ops-desk", payload: { rows: [{ sku: "A" }] } });
+      await agent.poll();
+      await agent.poll();
+      group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.match(group.outbound[0].payload_error, /不接收结构化内容/);
+      await assert.rejects(
+        () => agent.submitGroupAction(g.id, { action: "approve_outbound", client_request_id: "approve-bad", expected_version: group.version, message_id: group.outbound[0].id }),
+        /不接收结构化内容/,
+      );
+
+      kernel.pending(runId, "propose_message", { body: "再发一次", address: "thread:ops-desk" });
+      await agent.poll();
+      await agent.poll();
+      group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      const rejected = group.outbound.find((item) => item.body === "再发一次");
+      kernel.nextAddressReceipt = { status: "rejected", code: "address_unavailable", client_request_id: rejected.id, address_id: "ops-desk" };
+      await agent.submitGroupAction(g.id, { action: "approve_outbound", client_request_id: "approve-reject", expected_version: group.version, message_id: rejected.id });
+      group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(group.outbound.find((item) => item.id === rejected.id).state, "failed");
+    } finally {
+      agent.close();
+    }
+  });
+
   async function waitForStart(agent, kernel, predicate) {
     for (let i = 0; i < 8; i++) {
       const found = kernel.starts.find(predicate);
@@ -11136,6 +11185,25 @@ class FakeKernel {
       throw new KernelRequestError(502, "unavailable", "连接中断");
     }
     return { accepted: true };
+  }
+
+  async listAddresses() {
+    return this.addresses ?? [];
+  }
+
+  async sendAddressMessage(input) {
+    this.addressSends = this.addressSends ?? [];
+    const prior = this.addressSends.find((item) => item.clientRequestId === input.clientRequestId);
+    if (prior) return prior.receipt;
+    const receipt = this.nextAddressReceipt ?? { status: "accepted", client_request_id: input.clientRequestId, address_id: input.addressId };
+    this.nextAddressReceipt = null;
+    this.addressSends.push({ ...input, receipt });
+    return receipt;
+  }
+
+  async getAddressReceipt(clientRequestId) {
+    const prior = (this.addressSends ?? []).find((item) => item.clientRequestId === clientRequestId);
+    return prior ? prior.receipt : { status: "missing", client_request_id: clientRequestId, address_id: "" };
   }
 
   complete(runId, summary) {

@@ -17,6 +17,9 @@ describe("architecture boundaries", () => {
       "this.kernel.steerRun(",
       "this.kernel.answerRun(",
       "this.kernel.sendReply(",
+      "this.kernel.sendAddressMessage(",
+      "this.kernel.listAddresses(",
+      "this.kernel.getAddressReceipt(",
       "this.kernel.stopRun(",
       "this.kernel.worktreeDiff(",
       "this.kernel.mergeWorktree(",
@@ -150,6 +153,20 @@ describe("architecture boundaries", () => {
     assert.equal(coordApply.includes("publisher.approve("), false);
     assert.equal(source(join("orchestration", "publisher.ts")).includes("approvedBy !== \"user\""), true);
     assert.equal(source("agent.ts").includes("flow_messages"), false);
+  });
+
+  it("sends external addresses only through the core outbox port", () => {
+    const { readdirSync } = require("node:fs");
+    const modules = readdirSync(join(root, "orchestration")).filter((name) => name.endsWith(".ts"));
+    for (const name of modules) {
+      const text = source(join("orchestration", name));
+      assert.equal(text.includes("sendReply"), false, name);
+      assert.equal(text.includes("sendAddressMessage"), false, name);
+      assert.equal(text.includes("/v1/me/addresses"), false, name);
+      assert.equal(text.includes("/v1/me/replies"), false, name);
+    }
+    assert.equal(source(join("orchestration", "ports.ts")).includes("OutboxPort"), true);
+    assert.equal(source(join("orchestration", "publisher.ts")).includes("this.outbox.send"), true);
   });
 
   it("leaves decision gates to the user", () => {

@@ -51,9 +51,32 @@ export function needsConfirm(address: string, originConversation: string): boole
   return address !== "conversation:" + originConversation;
 }
 
-export function addressLabel(address: string, originConversation: string): string {
+export function addressLabel(
+  address: string,
+  originConversation: string,
+  directory: Array<{ id: string; label: string }> = [],
+): string {
   if (address === "conversation:" + originConversation) return "发起对话";
   if (addressKind(address) === "conversation") return "另一段对话";
-  if (addressKind(address) === "thread") return "外部地址";
+  if (addressKind(address) === "thread") {
+    const id = address.slice("thread:".length);
+    return directory.find((row) => row.id === id)?.label || "外部地址";
+  }
   return "未知地址";
+}
+
+/** Returns a user-facing problem when a structured payload does not match the address. */
+export function payloadProblem(payload: unknown, structured: unknown): string | null {
+  if (payload === undefined || payload === null) return null;
+  if (structured == null) return "这个地址不接收结构化内容";
+  if (!structured || typeof structured !== "object" || !Array.isArray((structured as { columns?: unknown }).columns))
+    return "这个地址的格式说明无效";
+  const rows = payload && typeof payload === "object" ? (payload as { rows?: unknown }).rows : undefined;
+  if (!Array.isArray(rows)) return "结构化内容需要 rows";
+  for (const column of (structured as { columns: Array<{ name?: string; required?: boolean }> }).columns) {
+    if (!column?.required || !column.name) continue;
+    if (rows.some((row) => !row || typeof row !== "object" || (row as Record<string, unknown>)[column.name!] == null || (row as Record<string, unknown>)[column.name!] === ""))
+      return "缺少字段 " + column.name;
+  }
+  return null;
 }

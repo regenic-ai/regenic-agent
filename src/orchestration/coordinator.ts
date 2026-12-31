@@ -414,6 +414,7 @@ export class Coordinator {
         from: "coordinator",
         address: call.address,
         body: call.body,
+        payload: call.payload,
         dedupe: "propose:" + callId,
       });
       log("协调者提出一条待发消息");
