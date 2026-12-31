@@ -1,6 +1,6 @@
 # 协作编排 v2 设计：对标 Orca 的受监督协调者
 
-> 后续方向已改为[协作编排 v3：以消息流为核心的通用协作](ORCHESTRATION_V3.zh-CN.md)。本文已完成的部分继续有效。
+> 后续方向已改为[协作编排 v3：以消息流为核心的通用协作](ORCHESTRATION_V3.zh-CN.md)。v3 的 F0、F1、F2 已落地。本文已完成的部分继续有效。
 
 状态：P0（模块解耦）、P1（步骤依赖、执行器回报、收件箱）、P2（协调者循环、协助级别、决策门）与 P3（跟进续接、auto 级别、追加任务、授权范围）已完成。P4 已接上能力探测、共享工作区提示、可选串行、产物回报，以及内核 worktree 的分支展示、diff 审阅和合并门。`RunReadModel` 与编排独立循环已收口。协助或自动级别下，协调者还能处理失败和提问时，组保持执行中，「需处理」只在真正需要人时出现。用户可以跟进已完成步骤，不必重写完整指令。运行卡按时间显示活动流，结果只给节选。决策门和步骤提问复用问题卡组件。基线为 0.3.0-alpha.12 的协作任务（[使用说明](GROUP_TASKS.zh-CN.md)）。
 
@@ -89,7 +89,7 @@ flowchart TB
 
 ### 3.3 Worker 契约（客户端工具）
 
-内核已支持给后台运行挂客户端工具（`start_task` 派发时就挂了 `CLIENT_TOOLS`），执行器通过 `client_tools` 声明支持。给组内 worker 运行挂三个工具，且只挂这三个（不开放 `send_message`、`remember`、`start_task`）：
+内核已支持给后台运行挂客户端工具（`start_task` 派发时就挂了 `CLIENT_TOOLS`），执行器通过 `client_tools` 声明支持。v2 给组内 worker 运行挂三个工具，且只挂这三个（不开放 `send_message`、`remember`、`start_task`）：
 
 | 工具 | 作用 | 对应 Orca |
 | --- | --- | --- |
@@ -97,7 +97,7 @@ flowchart TB
 | `ask_coordinator {question, options?}` | 写入收件箱并唤醒协调者，立即返回 pending，答案作为下一轮输入 | `ask` |
 | `note_progress {text}` | 最多 500 字，只更新卡片，不唤醒协调者 | `task-update --note` |
 
-尝试归属由运行身份决定：工具调用经 `placeForCall` 按 run_id 找到 task_id 和尝试，worker 不需要也无法填写编号，因此旧尝试无法完成新尝试。不支持客户端工具的执行器继续用现有的正文推断，并由 GroupLoop 代写一封 result 邮件，两条路径汇入同一个收件箱。
+尝试归属由运行身份决定：工具调用经 `placeForCall` 按 run_id 找到 task_id 和尝试，worker 不需要也无法填写编号，因此旧尝试无法完成新尝试。不支持客户端工具的执行器继续用现有的正文推断，并由 GroupLoop 代写一封 result 邮件，两条路径汇入同一个收件箱。v3 的 F1 起，步骤还可以用 `propose_message` 提出出站消息，见[协作编排 v3](ORCHESTRATION_V3.zh-CN.md)。
 
 ### 3.4 协调者循环
 
@@ -198,7 +198,7 @@ interface ToolOwner {
 
 核心负责通用部分：核实调用来自声明了该工具的前台回合（运行、来源消息、启动请求、执行器和链路一致，回合未被停止），在同一事务里执行 `apply` 并写入 `call:<id>` 回执，再提交给内核。抛错而不是返回错误回执，是因为 `AgentStore` 的嵌套事务直接并入外层、没有保存点，只有抛错才能保证模块写入一并回滚。
 
-规划工具已按此迁移，`agent.ts` 里不再出现 `start_task_group`。worker 工具和协调者工具将在 P1、P2 注册到同一接口；届时组内运行的工具声明由模块提供，核心目前对组内运行仍统一拒绝客户端工具。
+规划工具已按此迁移，`agent.ts` 里不再出现 `start_task_group`。worker 工具和协调者工具已在 P1、P2 注册到同一接口；组内运行的工具声明由模块提供。
 
 **② 运行归属 `RunOwners`**：投影器不再查 `task_groups`，改问归属登记：
 
@@ -295,7 +295,7 @@ src/orchestration/
 
 - **`RunReadModel`**：模块仍通过 `AgentStore` 读取 tasks、runs 和问题卡，并复用 tasks 表登记每次尝试，以便沿用观察链。P1 改造结果读取、引入收件箱时一并收口，避免现在重写结果分类。
 - **独立循环**：`tick()` 仍在 `poll()` 末尾调用，与之前相同。P1 引入收件箱后再挪到独立的 `IndependentLoop`，届时一起调整测试里依赖 `poll()` 顺序的用例。
-- **组内运行的工具声明**：核心仍统一拒绝组内运行的客户端工具，P1 注册 worker 工具时改为向模块询问。
+- **组内运行的工具声明**：P0 时核心仍统一拒绝组内运行的客户端工具。P1 注册 worker 工具时改为向模块询问。
 
 ### 5.8 P1 实施状态
 

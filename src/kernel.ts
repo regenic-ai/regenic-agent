@@ -616,21 +616,9 @@ export function createHttpKernel(options: {
     },
     listAddresses: async () => {
       const body = asRecord(await call(request, origin, options.personalKey, "GET", "/v1/me/addresses"));
-      const rows = Array.isArray(body.addresses) ? body.addresses : [];
-      return rows.flatMap((row) => {
-        const item = asRecord(row);
-        if (typeof item.id !== "string" || typeof item.label !== "string") return [];
-        const accepts = asRecord(item.accepts);
-        return [{
-          id: item.id,
-          label: item.label,
-          accepts: {
-            text: accepts.text !== false,
-            attachments: accepts.attachments === true,
-            structured: accepts.structured ?? null,
-          },
-        }];
-      });
+      const addresses = readDirectory(body.addresses);
+      if (!addresses) throw new KernelRequestError(502, "invalid_directory", "可写地址目录无效");
+      return addresses;
     },
     sendAddressMessage: async (input) => addressReceipt(await call(
       request,
@@ -653,6 +641,30 @@ export function createHttpKernel(options: {
       `/v1/me/addresses/messages/${encodeURIComponent(clientRequestId)}`,
     )),
   };
+}
+
+function readDirectory(value: unknown): Array<{
+  id: string;
+  label: string;
+  accepts: { text: boolean; attachments: boolean; structured: unknown };
+}> | null {
+  if (!Array.isArray(value)) return null;
+  const rows = [];
+  for (const row of value) {
+    const item = asRecord(row);
+    if (typeof item.id !== "string" || !item.id.trim() || typeof item.label !== "string" || !item.label.trim()) return null;
+    const accepts = asRecord(item.accepts);
+    rows.push({
+      id: item.id.trim(),
+      label: item.label.trim(),
+      accepts: {
+        text: accepts.text !== false,
+        attachments: accepts.attachments === true,
+        structured: accepts.structured ?? null,
+      },
+    });
+  }
+  return rows;
 }
 
 function addressReceipt(value: unknown): {

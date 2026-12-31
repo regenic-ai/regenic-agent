@@ -87,7 +87,7 @@ function rows(dataDir, sql, ...params) {
 
 it("records a new collaboration in the message log and does not duplicate a replay", async (t) => {
   const f = await fixture(t);
-  const id = f.agent.createGroup(plan);
+  const id = await f.agent.createGroup(plan);
   await flush();
   f.finish(0, "一");
   f.finish(1, "二");
@@ -113,7 +113,7 @@ it("records a new collaboration in the message log and does not duplicate a repl
 
 it("keeps a group created before the message log on the old inbox", async (t) => {
   const f = await fixture(t);
-  const id = f.agent.createGroup(plan);
+  const id = await f.agent.createGroup(plan);
   await flush();
   const db = new DatabaseSync(join(f.dataDir, "agent.db"));
   db.prepare("DELETE FROM meta WHERE key=?").run("flow_log:" + id);

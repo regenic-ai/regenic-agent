@@ -48,6 +48,7 @@ sequenceDiagram
 | `ask_user` | `questions[]`：`prompt`、`options[]`、`multi`、`custom` | 出问题卡，等用户回答 | 每题的选择和补充 |
 | `send_message` | `thread_id`、`text` | 出确认卡；确认后走 `/v1/me/replies`，拒绝则不发 | `sent` 或 `declined` |
 | `start_task` | `title`、`instruction` | 在新链上启动后台运行，结果投递回来源对话 | `task_id` |
+| `start_task_group` | `goal`、`steps[]`（步骤可带 `depends_on`），可选 `executor_id`、`require_sources`、`strict_readonly` | 只生成待确认的协作计划，不执行。用法见[协作任务说明](GROUP_TASKS.zh-CN.md) | `group_id`、`awaiting_approval`、`step_count` |
 | `v1_remember` | 必填 `kind`（about、preference、rule、log）、`key`、`text` 和 `evidence`，可选 operation、scope | 前台用户原话校验，事实存入助手 SQLite，log 沿用每日日志 | saved、candidate、ignored、conflict |
 | `stay_quiet` | `reason`（可选，只进记录） | 标记本轮有意不回复 | `noted` |
 
@@ -129,7 +130,7 @@ Core 把任务原文当提示，`CONTEXT` JSON 是唯一的附加材料，不附
 你是用户的个人助手，替用户处理事情。能直接回答就直接回答，缺关键信息时向用户提问。
 
 # 工具
-向用户提问用 ask_user。当前对话直接输出回答，不用 send_message。仅用户明确要求对外发送时才用 send_message，用户确认后才会发出。耗时的事用 start_task。
+向用户提问用 ask_user。当前对话直接输出回答，不用 send_message。仅用户明确要求对外发送时才用 send_message，用户确认后才会发出。耗时的事用 start_task。多方协作先提 start_task_group，等用户确认后再执行。
 这一轮没有需要告诉用户的内容时用 stay_quiet。
 汇报发送、记住、开始任务这类结果时，以工具返回的结果为准。stay_quiet 的结果是 noted，到了就结束，不要再写给用户。
 

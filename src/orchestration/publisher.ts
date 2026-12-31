@@ -64,6 +64,7 @@ export class Publisher {
     taskId?: string | null;
     callId?: string | null;
     id?: string;
+    listed?: boolean;
   }): { id: string; state: string } {
     if (!this.flow(input.flowId)) throw new GroupError("这组协作仍按旧方式运行");
     const origin = this.origin(input.flowId);
@@ -72,7 +73,7 @@ export class Publisher {
     const route = outboundRoute(address);
     if (!route) throw new GroupError("只能发到对话或外部地址");
     const known = route === "thread" ? this.knownAddress(address) : null;
-    if (route === "thread" && !known) throw new GroupError("这个地址现在不能发送");
+    if (route === "thread" && input.listed !== false && !known) throw new GroupError("这个地址现在不能发送");
     const body = input.body.trim();
     if (!body || body.length > 20000) throw new GroupError("正文需要 1–20000 字");
     this.inbox.accept({
@@ -84,7 +85,12 @@ export class Publisher {
       body,
       payload: {
         ...(input.payload === undefined ? {} : { data: input.payload }),
-        ...(known ? { label: known.label, accepts: known.accepts } : {}),
+        ...(route === "thread"
+          ? {
+              ...(known ? { label: known.label } : {}),
+              accepts: known?.accepts ?? { text: true, attachments: false, structured: null },
+            }
+          : {}),
       },
       state: "draft",
       dedupe: input.dedupe,
@@ -113,6 +119,7 @@ export class Publisher {
         address: address || "conversation:" + conversationId,
         body,
         dedupe: "outbound:" + id,
+        listed: false,
       });
       return;
     }
@@ -129,6 +136,7 @@ export class Publisher {
         address: current.recipient,
         body,
         dedupe: "outbound:" + id + ":r" + current.revision,
+        listed: false,
       });
       return;
     }
@@ -163,6 +171,7 @@ export class Publisher {
         address: current.recipient,
         body,
         dedupe: "outbound:" + id + ":r" + current.revision,
+        listed: false,
       });
       return;
     }
@@ -184,6 +193,7 @@ export class Publisher {
       address,
       body,
       dedupe: "outbound:" + id + ":r" + ((current?.revision ?? 0) + 1),
+      listed: false,
     });
   }
 

@@ -72,6 +72,34 @@ export function addressLabel(
   return "未知地址";
 }
 
+/** A directory row is an address only when it names who and how to show them. */
+export function readWritableAddresses(value: unknown): Array<{
+  id: string;
+  label: string;
+  accepts: { text: boolean; attachments: boolean; structured: unknown };
+}> | null {
+  if (!Array.isArray(value)) return null;
+  const rows = [];
+  for (const row of value) {
+    if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+    const item = row as Record<string, unknown>;
+    if (typeof item.id !== "string" || !item.id.trim() || typeof item.label !== "string" || !item.label.trim()) return null;
+    const accepts = item.accepts && typeof item.accepts === "object" && !Array.isArray(item.accepts)
+      ? item.accepts as Record<string, unknown>
+      : {};
+    rows.push({
+      id: item.id.trim(),
+      label: item.label.trim(),
+      accepts: {
+        text: accepts.text !== false,
+        attachments: accepts.attachments === true,
+        structured: accepts.structured ?? null,
+      },
+    });
+  }
+  return rows;
+}
+
 /** Addresses a worker or coordinator may name when proposing a message. */
 export function addressGuide(
   originConversation: string,
