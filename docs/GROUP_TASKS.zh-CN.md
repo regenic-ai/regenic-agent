@@ -71,7 +71,7 @@ node --experimental-sqlite --test test/group*.test.cjs test/publisher.test.cjs t
 REGENIC_REPO="$(cd ../regenic && pwd)" node --experimental-sqlite --test test/group*.integration.cjs
 ~~~
 
-助手测试里的地址用例覆盖确认卡显示名、外部发送、核对中回执、查回执失败仍保持核对、结构化内容拒绝、最终交付被拒绝后的改投、选定地址离开目录快照后仍发送、提出前核对当前目录、无效目录沿用上次清单，以及步骤开始时看到当前可写地址。
+助手测试里的地址用例覆盖确认卡显示名、外部发送、核对中回执、查回执失败仍保持核对、结构化内容拒绝、最终交付被拒绝后的改投、选定地址离开目录快照后仍发送、提出前核对当前目录、无效目录沿用上次清单，以及步骤开始时看到当前可写地址。`test/group-address.integration.cjs` 用真实内核列出可写地址、把确认后的计划送到该地址，并按同一编号读回执。内核尚未提供地址接口时跳过。
 
 ### 可选的真实执行器实测
 
