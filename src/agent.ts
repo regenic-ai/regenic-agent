@@ -234,16 +234,16 @@ export class PersonalAgent {
         if (!this.kernel.sendAddressMessage) return { status: "rejected", code: "unsupported" };
         try {
           return await this.runtime.invoke("address-send:" + input.clientRequestId, () => this.kernel.sendAddressMessage!(input));
-        } catch {
-          return { status: "checking" };
+        } catch (error) {
+          return addressFailure(error);
         }
       },
       receipt: async (clientRequestId) => {
         if (!this.kernel.getAddressReceipt) return { status: "missing" };
         try {
           return await this.runtime.invoke("address-receipt:" + clientRequestId, () => this.kernel.getAddressReceipt!(clientRequestId), "read");
-        } catch {
-          return { status: "checking" };
+        } catch (error) {
+          return addressFailure(error);
         }
       },
     });
@@ -4052,6 +4052,7 @@ export class PersonalAgent {
   private async runOrchestrationLoop(): Promise<void> {
     if (this.closed) return;
     // Tick stays off the assistant gate: stopping a group step enqueues its own work.
+    await this.orchestration.refreshAddresses();
     this.orchestration.tick(this.executors);
     await this.orchestration.flush();
   }
@@ -4471,6 +4472,13 @@ function scheduleChoiceLabel(choice: { id: string; label: string }): string {
   if (choice.id === "cancel" || choice.id === "decline") return "取消";
   if (choice.id === "confirm") return "确认";
   return choice.label;
+}
+
+function addressFailure(error: unknown): { status: "rejected" | "checking"; code?: string } {
+  if (error instanceof KernelRequestError && error.httpStatus >= 400 && error.httpStatus < 500) {
+    return { status: "rejected", code: error.code };
+  }
+  return { status: "checking" };
 }
 
 function startErrorMessage(error: KernelRequestError): string {

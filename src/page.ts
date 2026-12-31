@@ -1089,6 +1089,16 @@ ${centerCss}
             allow_partial:!!card?.querySelector("[name=allow_partial]")?.checked,
             serialize:!!card?.querySelector("[name=serialize]")?.checked,
             deliver_to:card?.querySelector("[name=deliver_to]")?.value||"",
+            open_delivery:!!card?.querySelector("[name=open_delivery]")?.checked,
+            client_request_id:crypto.randomUUID()
+          }));
+          return;
+        }
+        if (data.op === "redeliver") {
+          const card = button.closest(".group-card");
+          await submitAction(button,"/api/task-groups/"+data.id+"/actions",JSON.stringify({
+            action:"redeliver", expected_version:group.version,
+            deliver_to:card?.querySelector("[name=redeliver_to]")?.value||"",
             client_request_id:crypto.randomUUID()
           }));
           return;

@@ -85,7 +85,7 @@ it("refuses to send an awaiting message unless the user approved it", () => {
       return null;
     },
   });
-  publisher.propose({ flowId: "g1", from: "coordinator", address: "thread:inbox", body: "外部", dedupe: "ext" });
+  assert.throws(() => publisher.propose({ flowId: "g1", from: "coordinator", address: "thread:inbox", body: "外部", dedupe: "ext" }), /不能发送/);
   assert.throws(() => nextOutbound("awaiting", "sent"), /不能从 awaiting 变为 sent/);
   assert.throws(() => publisher.retry("g1", "missing"), /找不到这条消息/);
 });
@@ -123,4 +123,37 @@ it("sends a thread message through the outbox and replays the same id while chec
   await publisher.flush();
   assert.equal(log.get(proposed.id).state, "sent");
   assert.deepEqual(sends, [proposed.id]);
+});
+
+it("keeps a sent external delivery unchanged and proposes a new message for a later body", async () => {
+  const db = new GroupStore(new DatabaseSync(":memory:"));
+  const log = new MessageLog(db, () => "2026-12-31T00:00:00.000Z");
+  const inbox = new Inbox(log);
+  const publisher = new Publisher(
+    log,
+    inbox,
+    { publish() {}, revise() {}, origin() {}, adopt() {} },
+    { send() { return { status: "sent" }; }, receipt() { return null; } },
+    () => true,
+    () => "c-origin",
+    () => false,
+    {
+      async list() { return []; },
+      async send(input) { return { status: "accepted", client_request_id: input.clientRequestId, address_id: input.addressId }; },
+      async receipt() { return { status: "accepted" }; },
+    },
+    () => [{ id: "ops-desk", label: "交付运营沟通群", accepts: { text: true, attachments: false, structured: null } }],
+  );
+  publisher.deliverFinal("g1", "final-1", "c-origin", "第一版", "thread:ops-desk");
+  const first = log.get("final-1");
+  publisher.approve("g1", [first.id]);
+  await publisher.flush();
+  assert.equal(log.get("final-1").state, "sent");
+  publisher.deliverFinal("g1", "final-1", "c-origin", "第二版", "thread:ops-desk");
+  assert.equal(log.get("final-1").body, "第一版");
+  assert.equal(log.get("final-1").state, "sent");
+  const revision = log.list("g1").find((row) => row.kind === "outbound" && row.id !== "final-1");
+  assert.equal(revision.body, "第二版");
+  assert.equal(revision.state, "awaiting");
+  assert.equal(publisher.finalState("g1", "final-1"), "awaiting");
 });

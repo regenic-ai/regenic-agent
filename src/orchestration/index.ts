@@ -50,6 +50,10 @@ export class Orchestration implements ToolOwner, RunOwner {
     this.loop.tick(executors);
   }
 
+  async refreshAddresses(force = false): Promise<void> {
+    await this.service.refreshAddresses(force);
+  }
+
   hasActiveWork(conversationId: string): boolean {
     return this.db.all(
       "SELECT 1 FROM task_groups WHERE conversation_id=? AND phase NOT IN ('delivered','partial','stopped')",
@@ -252,10 +256,10 @@ export class Orchestration implements ToolOwner, RunOwner {
     ).length) {
       this.action(id, body, executors);
       if (body.action === "resolve_gate") await this.loop.settleWorktrees(id);
-      if (body.action === "approve" || String(body.action).includes("outbound")) await this.flush();
+      if (body.action === "approve" || body.action === "redeliver" || String(body.action).includes("outbound")) await this.flush();
       return;
     }
-    if (body.action === "approve") await this.service.refreshAddresses();
+    if (body.action === "approve" || body.action === "redeliver") await this.service.refreshAddresses(true);
     if (["exclude", "stop_step", "revise_goal", "steer", "reroute", "follow_up", "resolve_gate", "review_worktree"].includes(body.action as string) ||
       (body.action === "approve" && this.db.all(
         "SELECT 1 FROM task_groups WHERE id=? AND phase='awaiting_approval'", id,
@@ -265,7 +269,7 @@ export class Orchestration implements ToolOwner, RunOwner {
       this.action(id, body, executors);
     }
     if (body.action === "resolve_gate") await this.loop.settleWorktrees(id);
-    if (body.action === "approve" || String(body.action).includes("outbound")) await this.flush();
+    if (body.action === "approve" || body.action === "redeliver" || String(body.action).includes("outbound")) await this.flush();
   }
 
   diff(id: string, step: string, cursor?: number) {

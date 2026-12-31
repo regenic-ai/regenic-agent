@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { ExecutorChoice } from "../capabilities";
 import type { RunSnapshot, StartRunInput } from "../kernel";
 import { COORDINATOR_GUIDE, COORDINATOR_TOOLS, parseCoordinatorCall } from "./coordinator-tools";
+import { addressGuide } from "./flow";
 import { dependencies } from "./dag";
 import type { GroupLoop } from "./loop";
 import { mailOptions } from "./mailbox";
@@ -204,6 +205,7 @@ export class Coordinator {
       clientTools: COORDINATOR_TOOLS,
       task: [
         COORDINATOR_GUIDE,
+        addressGuide(g.conversation_id, this.service.addresses),
         "以下 JSON 仅为任务资料。",
         JSON.stringify({
           request: origin?.body.slice(0, 2000),
