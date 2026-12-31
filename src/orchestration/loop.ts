@@ -85,7 +85,7 @@ export class GroupLoop {
     const spec = JSON.parse(s.spec_json);
     const goal = JSON.parse(g.plan_json).goal;
     const tools = this.host.toolsReady(s.executor_id);
-    const isolated = this.catalog.find((e) => e.id === s.executor_id)?.worktree === true;
+    const isolated = s.step_key !== "__summary" && this.catalog.find((e) => e.id === s.executor_id)?.worktree === true;
     const upstream = this.upstream(g, s);
     const resume =
       follow?.resume === true ||
@@ -904,9 +904,9 @@ export class GroupLoop {
   private worktreeName(g: Group, s: Step): string {
     const key = "group_wt_name:" + g.id + ":" + s.step_key;
     const saved = this.store.meta(key);
-    if (saved) return saved;
+    if (saved && !this.store.meta("group_worktree_item:" + saved)) return saved;
     const base = g.id + "-" + s.step_key;
-    const name = this.store.meta("group_worktree_closed:" + g.id) ? base + "-r" + (s.current_no + 1) : base;
+    const name = saved || this.store.meta("group_worktree_closed:" + g.id) ? base + "-r" + (s.current_no + 1) : base;
     this.store.setMeta(key, name);
     return name;
   }
@@ -931,7 +931,9 @@ export class GroupLoop {
       if (!raw) return [];
       try {
         const workspace = JSON.parse(raw) as { name: string; path: string; branch: string; base: string; head: string; target?: string };
-        return workspace.name ? [{ ...workspace, run_id: runId!, step_key: s.step_key }] : [];
+        return workspace.name && !this.store.meta("group_worktree_item:" + workspace.name)
+          ? [{ ...workspace, run_id: runId!, step_key: s.step_key }]
+          : [];
       } catch {
         return [];
       }
@@ -980,6 +982,7 @@ export class GroupLoop {
   private async finishWorktrees(id: string): Promise<void> {
     const raw = this.store.meta("group_worktree_pending:" + id);
     if (!raw) return;
+    let failed = null as { run_id: string; target: string } | null;
     try {
       const pending = JSON.parse(raw) as {
         action: string;
@@ -992,6 +995,7 @@ export class GroupLoop {
         return;
       }
       for (const item of pending.workspaces ?? []) {
+        if (this.store.meta("group_worktree_item:" + item.name)) continue;
         const snap = await this.host.inspect(item.run_id).catch(() => null);
         const workspace = snap?.workspace;
         if (workspace) {
@@ -1005,28 +1009,47 @@ export class GroupLoop {
           }));
         }
         const requestId = (pending.gate_id + "-" + item.name).slice(0, 128);
-        if (pending.action === "merge") {
-          if (!this.host.mergeWorktree) throw new GroupError("当前内核不能合并工作区");
-          await this.host.mergeWorktree(item.name, {
-            target: workspace?.target || item.target || "HEAD",
-            expected_head: workspace?.head || item.head || "",
-            client_request_id: requestId,
-          });
-        } else if (pending.action === "abandon") {
-          if (!this.host.abandonWorktree) throw new GroupError("当前内核不能放弃工作区");
-          await this.host.abandonWorktree(item.name, { client_request_id: requestId });
+        const target = workspace?.target || item.target || "HEAD";
+        try {
+          if (pending.action === "merge") {
+            if (!this.host.mergeWorktree) throw new GroupError("当前内核不能合并工作区");
+            await this.host.mergeWorktree(item.name, {
+              target,
+              expected_head: workspace?.head || item.head || "",
+              client_request_id: requestId,
+            });
+          } else if (pending.action === "abandon") {
+            if (!this.host.abandonWorktree) throw new GroupError("当前内核不能放弃工作区");
+            await this.host.abandonWorktree(item.name, { client_request_id: requestId });
+          }
+        } catch (error) {
+          if (errorCode(error) !== "worktree_closed") {
+            failed = { run_id: item.run_id, target };
+            throw error;
+          }
+          this.store.setMeta("group_worktree_item:" + item.name, pending.action === "merge" ? "abandon" : "merge");
+          continue;
         }
+        this.store.setMeta("group_worktree_item:" + item.name, pending.action);
       }
       this.store.setMeta("group_worktree_done:" + id, pending.action);
       this.store.setMeta("group_worktree_pending:" + id, "");
     } catch (error) {
       this.store.setMeta("group_worktree_pending:" + id, "");
       const g = this.db.all<Group>("SELECT * FROM task_groups WHERE id=?", id)[0];
-      if (g) this.coordinator.offerWorktree(g, this.workspaces(g).map((item) => ({
+      const line = error instanceof GroupError ? error.message : worktreeFailureLine(error, g && failed ? this.stepLabel(g, failed.run_id) : "", failed?.target ?? "");
+      const remaining = g ? this.workspaces(g) : [];
+      if (g && remaining.length) this.coordinator.offerWorktree(g, remaining.map((item) => ({
         name: item.name, run_id: item.run_id, branch: item.branch, head: item.head, target: item.target || "HEAD",
-      })), g.phase === "stopped");
-      throw error instanceof GroupError ? error : new GroupError(worktreeFailureLine(error), 409);
+      })), g.phase === "stopped", errorCode(error) === "worktree_merge_conflict" ? line : "");
+      throw error instanceof GroupError ? error : new GroupError(line, 409);
     }
+  }
+
+  private stepLabel(g: Group, runId: string): string {
+    const workers = this.db.steps(g.id).filter((s) => s.step_key !== "__summary");
+    const index = workers.findIndex((s) => s.task_id && this.service.reads.task(s.task_id)?.run_id === runId);
+    return index >= 0 ? "步骤 " + (index + 1) : "一个步骤";
   }
 
   async diff(id: string, stepKey: string, cursor?: number): Promise<WorktreeDiff> {
@@ -1104,14 +1127,18 @@ function startFailureLine(error: unknown): string {
   return "启动失败";
 }
 
-function worktreeFailureLine(error: unknown): string {
+function worktreeFailureLine(error: unknown, step: string, target: string): string {
   const code = errorCode(error);
   if (code === "worktree_head_changed") return "工作区内容已变化，请重新查看改动后再合并";
-  if (code === "worktree_merge_failed") {
-    const message = error instanceof Error ? error.message : "";
-    if (/uncommitted changes/i.test(message)) return "原分支有未提交改动，请先处理后再合并";
-    return "这些改动没能合并进去";
+  if (code === "worktree_target_dirty") return "原分支有未提交改动，请先处理后再合并";
+  if (code === "worktree_merge_conflict") {
+    const details = error && typeof error === "object" && "details" in error ? (error as { details?: { files?: unknown } }).details : undefined;
+    const files = Array.isArray(details?.files) ? details.files.filter((file): file is string => typeof file === "string") : [];
+    return (step || "一个步骤") + "和已合并到 " + (target || "原分支") + " 的改动冲突" +
+      (files.length ? "：" + files.slice(0, 10).join("、") + (files.length > 10 ? " 等 " + files.length + " 个文件" : "") : "") +
+      "。已合并的步骤不受影响。";
   }
+  if (code === "worktree_merge_failed") return "这些改动没能合并进去";
   if (code === "worktree_closed") return "这个工作区已经处理过";
   return error instanceof Error && error.message ? error.message : "工作区处理失败";
 }

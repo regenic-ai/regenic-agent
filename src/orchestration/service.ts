@@ -439,7 +439,7 @@ export class GroupService {
           if (!raw) return null;
           try {
             const workspace = JSON.parse(raw) as { name?: string; path?: string; branch?: string; base?: string; head?: string; target?: string };
-            return workspace.branch ? workspace : null;
+            return workspace.branch && !(workspace.name && this.store.meta("group_worktree_item:" + workspace.name)) ? workspace : null;
           } catch {
             return null;
           }
