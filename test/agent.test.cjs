@@ -872,7 +872,8 @@ describe("personal agent", () => {
       const workers = kernel.starts.filter((start) => start.clientTools?.some((t) => t.name === "report_result"));
       assert.equal(workers.length, 2);
       assert.match(workers[0].task, /协作步骤工具/);
-      assert.match(workers[0].task, /不要写入、外发或委派工作/);
+      assert.match(workers[0].task, /不要写入。不要自己外发或委派工作/);
+      assert.match(workers[0].task, /只能调用 propose_message/);
       const runId = workers[0].returned.run_id;
       kernel.pending(runId, "report_result", { outcome: "succeeded", summary: "库存 34" });
       await agent.poll();
@@ -947,7 +948,8 @@ describe("personal agent", () => {
       kernel.complete(workers[1].returned.run_id, "已改 " + workers[1].workspace.name);
       await agent.poll();
       const summary = kernel.starts.at(-1);
-      assert.match(summary.task, /禁止外发和写入/);
+      assert.match(summary.task, /只能调用 propose_message/);
+      assert.equal(summary.task.includes("禁止外发和写入"), false);
       kernel.complete(summary.returned.run_id, "汇总结论");
       await agent.poll();
       const delivered = agent.snapshot().task_groups.find((item) => item.id === g.id);
@@ -1261,6 +1263,128 @@ describe("personal agent", () => {
     }
   });
 
+  it("sends an approved external message and keeps checking or rejected receipts distinct", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      kernel.addresses = [{ id: "dsh:sess-a", label: "交付运营沟通群", accepts: { text: true, attachments: false, structured: null } }];
+      const g = await approvedGroup(agent, kernel, [{ instruction: "查库存" }, { instruction: "查合同" }], { autonomy: "manual" });
+      await agent.poll();
+      const plan = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(plan.delivery_addresses[0].label, "交付运营沟通群");
+      assert.equal(plan.delivery_addresses[0].id, "dsh:sess-a");
+      const runId = kernel.starts.find((start) => start.clientTools?.some((t) => t.name === "propose_message")).returned.run_id;
+      const workerTask = kernel.starts.find((start) => start.returned.run_id === runId).task;
+      assert.match(workerTask, /交付运营沟通群/);
+      assert.match(workerTask, /thread:dsh:sess-a/);
+      kernel.pending(runId, "propose_message", { body: "库存已核对", address: "thread:dsh:sess-a" });
+      await agent.poll();
+      await agent.poll();
+      let group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(group.outbound[0].state, "awaiting");
+      assert.equal(group.outbound[0].label, "交付运营沟通群");
+      assert.equal(group.outbound[0].label.includes("dsh:"), false);
+      kernel.nextAddressReceipt = { status: "checking", client_request_id: group.outbound[0].id, address_id: "dsh:sess-a" };
+      await agent.submitGroupAction(g.id, { action: "approve_outbound", client_request_id: "approve-thread", expected_version: group.version, message_id: group.outbound[0].id });
+      group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(group.outbound[0].state, "checking");
+      kernel.addressSends[0].receipt = { status: "accepted", client_request_id: group.outbound[0].id, address_id: "dsh:sess-a" };
+      await agent.poll();
+      group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(group.outbound.length, 0);
+      assert.equal(kernel.addressSends.length, 1);
+
+      kernel.pending(runId, "propose_message", { body: "合同已核对", address: "thread:dsh:sess-a", payload: { note: "表格" } });
+      await agent.poll();
+      await agent.poll();
+      group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.match(group.outbound[0].payload_error, /不接收结构化内容/);
+      await assert.rejects(
+        () => agent.submitGroupAction(g.id, { action: "approve_outbound", client_request_id: "approve-bad", expected_version: group.version, message_id: group.outbound[0].id }),
+        /不接收结构化内容/,
+      );
+
+      kernel.pending(runId, "propose_message", { body: "再发一次", address: "thread:dsh:sess-a" });
+      await agent.poll();
+      await agent.poll();
+      group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      const rejected = group.outbound.find((item) => item.body === "再发一次");
+      kernel.nextAddressReceipt = { status: "rejected", code: "address_unavailable", client_request_id: rejected.id, address_id: "dsh:sess-a" };
+      await agent.submitGroupAction(g.id, { action: "approve_outbound", client_request_id: "approve-reject", expected_version: group.version, message_id: rejected.id });
+      group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(group.outbound.find((item) => item.id === rejected.id).state, "failed");
+
+      kernel.pending(runId, "propose_message", { body: "不该发出", address: "thread:missing" });
+      await agent.poll();
+      await agent.poll();
+      assert.match(kernel.answers.at(-1).input.error, /不能发送/);
+
+      kernel.pending(runId, "propose_message", { body: "格式不对", address: "thread:dsh:sess-a" });
+      await agent.poll();
+      await agent.poll();
+      group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      const broken = group.outbound.find((item) => item.body === "格式不对");
+      kernel.failNextAddressSend = new KernelRequestError(422, "format_unsupported", "不接收");
+      await agent.submitGroupAction(g.id, { action: "approve_outbound", client_request_id: "approve-422", expected_version: group.version, message_id: broken.id });
+      group = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(group.outbound.find((item) => item.id === broken.id).state, "failed");
+    } finally {
+      agent.close();
+    }
+  });
+
+  it("asks where to deliver after the user rejects the external final answer", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      kernel.addresses = [{ id: "dsh:sess-a", label: "交付运营沟通群", accepts: { text: true, attachments: false, structured: null } }];
+      await agent.postMessage("协作核查", "deliver-thread");
+      const runId = kernel.starts.at(-1).returned.run_id;
+      kernel.pending(runId, "start_task_group", { goal: "核查结论", steps: [{ instruction: "查库存" }, { instruction: "查合同" }] });
+      await agent.poll();
+      let group = agent.snapshot().task_groups.at(-1);
+      await agent.submitGroupAction(group.id, {
+        action: "approve",
+        client_request_id: "approve-deliver",
+        expected_version: group.version,
+        autonomy: "manual",
+        deliver_to: "thread:dsh:sess-a",
+      });
+      await agent.poll();
+      const workers = kernel.starts.filter((start) => start.clientTools?.some((t) => t.name === "report_result"));
+      await finishWorker(agent, kernel, workers[0], "succeeded", "库存 34");
+      await finishWorker(agent, kernel, workers[1], "succeeded", "合同齐全");
+      const summary = kernel.starts.find((start) => start.task.includes("综合交付"));
+      kernel.complete(summary.returned.run_id, "库存和合同都已核对");
+      await agent.poll();
+      await agent.poll();
+      group = agent.snapshot().task_groups.find((item) => item.id === group.id);
+      const delivery = group.outbound.find((item) => item.label === "交付运营沟通群");
+      assert.equal(delivery.state, "awaiting");
+      assert.equal(group.phase, "synthesizing");
+      await agent.submitGroupAction(group.id, {
+        action: "reject_outbound",
+        client_request_id: "reject-final",
+        expected_version: group.version,
+        message_id: delivery.id,
+      });
+      await agent.poll();
+      group = agent.snapshot().task_groups.find((item) => item.id === group.id);
+      assert.equal(group.phase, "needs_decision");
+      assert.equal(group.delivery_blocked, true);
+      await agent.submitGroupAction(group.id, {
+        action: "redeliver",
+        client_request_id: "redeliver-origin",
+        expected_version: group.version,
+        deliver_to: "",
+      });
+      await agent.poll();
+      group = agent.snapshot().task_groups.find((item) => item.id === group.id);
+      assert.equal(["delivered", "partial"].includes(group.phase), true);
+      assert.equal(agent.snapshot().bubbles.some((bubble) => bubble.body.includes("库存和合同都已核对")), true);
+    } finally {
+      agent.close();
+    }
+  });
+
   async function waitForStart(agent, kernel, predicate) {
     for (let i = 0; i < 8; i++) {
       const found = kernel.starts.find(predicate);
@@ -1418,7 +1542,8 @@ describe("personal agent", () => {
       assert.equal(follow.chainId, first.chainId);
       assert.match(follow.task, /补上仓库名称/);
       assert.match(follow.task, /库存 34/);
-      assert.match(follow.task, /不要写入、外发或委派工作/);
+      assert.match(follow.task, /不要写入。不要自己外发或委派工作/);
+      assert.match(follow.task, /只能调用 propose_message/);
       assert.equal(agent.snapshot().task_groups.find((item) => item.id === g.id).steps[0].state, "running");
     } finally {
       agent.close();
@@ -11136,6 +11261,30 @@ class FakeKernel {
       throw new KernelRequestError(502, "unavailable", "连接中断");
     }
     return { accepted: true };
+  }
+
+  async listAddresses() {
+    return this.addresses ?? [];
+  }
+
+  async sendAddressMessage(input) {
+    this.addressSends = this.addressSends ?? [];
+    if (this.failNextAddressSend) {
+      const error = this.failNextAddressSend;
+      this.failNextAddressSend = null;
+      throw error;
+    }
+    const prior = this.addressSends.find((item) => item.clientRequestId === input.clientRequestId);
+    if (prior) return prior.receipt;
+    const receipt = this.nextAddressReceipt ?? { status: "accepted", client_request_id: input.clientRequestId, address_id: input.addressId };
+    this.nextAddressReceipt = null;
+    this.addressSends.push({ ...input, receipt });
+    return receipt;
+  }
+
+  async getAddressReceipt(clientRequestId) {
+    const prior = (this.addressSends ?? []).find((item) => item.clientRequestId === clientRequestId);
+    return prior ? prior.receipt : { status: "missing", client_request_id: clientRequestId, address_id: "" };
   }
 
   complete(runId, summary) {

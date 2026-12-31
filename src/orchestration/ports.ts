@@ -23,6 +23,40 @@ export interface OrchestrationHost {
   now(): number;
 }
 
+/** Formats an external address will accept. `structured` is a machine-readable schema, or null. */
+export interface AddressAccepts {
+  text: boolean;
+  attachments: boolean;
+  structured: unknown;
+}
+
+export interface WritableAddress {
+  id: string;
+  label: string;
+  accepts: AddressAccepts;
+}
+
+export interface OutboxReceipt {
+  status: "accepted" | "rejected" | "checking" | "missing";
+  code?: string;
+  external_id?: string;
+}
+
+/**
+ * The only way orchestration sends to an external address.
+ * The core implements this; orchestration never calls the kernel send API.
+ */
+export interface OutboxPort {
+  list(): Promise<WritableAddress[]>;
+  send(input: {
+    addressId: string;
+    clientRequestId: string;
+    body: string;
+    payload?: unknown;
+  }): Promise<OutboxReceipt>;
+  receipt(clientRequestId: string): Promise<OutboxReceipt>;
+}
+
 /** The only way orchestration writes conversation bubbles. */
 export interface AnswerPort {
   /** Insert the agent answer, or replace its body when it already exists. */

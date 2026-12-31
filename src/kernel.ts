@@ -614,6 +614,65 @@ export function createHttpKernel(options: {
       });
       return { accepted: true };
     },
+    listAddresses: async () => {
+      const body = asRecord(await call(request, origin, options.personalKey, "GET", "/v1/me/addresses"));
+      const rows = Array.isArray(body.addresses) ? body.addresses : [];
+      return rows.flatMap((row) => {
+        const item = asRecord(row);
+        if (typeof item.id !== "string" || typeof item.label !== "string") return [];
+        const accepts = asRecord(item.accepts);
+        return [{
+          id: item.id,
+          label: item.label,
+          accepts: {
+            text: accepts.text !== false,
+            attachments: accepts.attachments === true,
+            structured: accepts.structured ?? null,
+          },
+        }];
+      });
+    },
+    sendAddressMessage: async (input) => addressReceipt(await call(
+      request,
+      origin,
+      options.personalKey,
+      "POST",
+      "/v1/me/addresses/messages",
+      {
+        address_id: input.addressId,
+        client_request_id: input.clientRequestId,
+        body: input.body,
+        ...(input.payload === undefined ? {} : { payload: input.payload }),
+      },
+    )),
+    getAddressReceipt: async (clientRequestId) => addressReceipt(await call(
+      request,
+      origin,
+      options.personalKey,
+      "GET",
+      `/v1/me/addresses/messages/${encodeURIComponent(clientRequestId)}`,
+    )),
+  };
+}
+
+function addressReceipt(value: unknown): {
+  client_request_id: string;
+  address_id: string;
+  status: "accepted" | "rejected" | "checking" | "missing";
+  code?: string;
+  external_id?: string;
+} {
+  const record = asRecord(value);
+  const status = record.status;
+  if (status !== "accepted" && status !== "rejected" && status !== "checking" && status !== "missing") {
+    throw new KernelRequestError(502, "invalid_receipt", "地址回执无效");
+  }
+  return {
+    client_request_id: typeof record.client_request_id === "string" ? record.client_request_id : "",
+    address_id: typeof record.address_id === "string" ? record.address_id : "",
+    status,
+    ...(typeof record.code === "string" ? { code: record.code } : {}),
+    ...(typeof record.external_id === "string" ? { external_id: record.external_id } : {}),
   };
 }
 

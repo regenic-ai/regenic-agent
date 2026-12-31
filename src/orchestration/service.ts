@@ -4,11 +4,11 @@ import type { AgentStore, BubbleRecord } from "../store";
 import type { ExecutorChoice } from "../capabilities";
 import type { Group, GroupStore, Step } from "./store";
 import { attemptStatus, classifyResult, type Result } from "./policy";
-import type { AnswerPort, RunReadModel } from "./ports";
+import { addressKind, needsConfirm, usesFlow } from "./flow";
+import type { AnswerPort, OutboxPort, RunReadModel, WritableAddress } from "./ports";
 import { normalizeDependencies } from "./dag";
 import { questionItems } from "../questions";
 import { activityStream } from "./activity";
-import { usesFlow } from "./flow";
 import { GateBook } from "./gates";
 import { Inbox, MessageLog } from "./message-log";
 import { Mailbox, mailOptions } from "./mailbox";
@@ -95,6 +95,7 @@ export class GroupService {
     readonly stamp: () => string,
     readonly clock: () => Date,
     readonly reads: RunReadModel,
+    readonly outbox: OutboxPort | null = null,
   ) {
     this.log = new MessageLog(db, stamp);
     this.inbox = new Inbox(this.log);
@@ -109,7 +110,48 @@ export class GroupService {
       (id) => usesFlow(meta, id),
       (id) => db.all<{ conversation_id: string }>("SELECT conversation_id FROM task_groups WHERE id=?", id)[0]?.conversation_id ?? null,
       (id) => !!store.bubble(id),
+      outbox,
+      () => this.addresses,
+      (flowId, address, origin) => {
+        if (!needsConfirm(address, origin)) return false;
+        const plan = db.all<{ plan_json: string }>("SELECT plan_json FROM task_groups WHERE id=?", flowId)[0];
+        const open = plan ? JSON.parse(plan.plan_json).open_to : null;
+        return !(Array.isArray(open) && open.includes(address));
+      },
     );
+    this.loadAddresses();
+  }
+
+  addresses: WritableAddress[] = [];
+  private addressesAt = 0;
+
+  async refreshAddresses(force = false): Promise<void> {
+    if (!this.outbox) {
+      this.addresses = [];
+      return;
+    }
+    if (!force && this.addresses.length && this.clock().getTime() - this.addressesAt < 15000) return;
+    try {
+      this.addresses = await this.outbox.list();
+      this.addressesAt = this.clock().getTime();
+      this.store.setMeta("writable_addresses", JSON.stringify(this.addresses));
+    } catch {
+      // Keep the last directory so a brief kernel failure does not hide labels or block approval.
+    }
+  }
+
+  private loadAddresses(): void {
+    try {
+      const saved = JSON.parse(this.store.meta("writable_addresses") || "[]");
+      if (Array.isArray(saved)) this.addresses = saved;
+    } catch {
+      this.addresses = [];
+    }
+  }
+
+  deliverTo(group: { conversation_id: string; plan_json: string }): string {
+    const chosen = JSON.parse(group.plan_json).deliver_to;
+    return typeof chosen === "string" && chosen ? chosen : "conversation:" + group.conversation_id;
   }
 
   readonly log: MessageLog;
@@ -167,15 +209,28 @@ export class GroupService {
     }, level, group.plan_json);
     this.db.write("DELETE FROM group_steps WHERE group_id=?", group.id);
     this.saveSteps(group.id, steps, summary);
+    const deliverTo = this.chosenDelivery(group.conversation_id, scope.deliver_to);
+    const openTo = scope.open_delivery === true && addressKind(deliverTo) === "thread" ? [deliverTo] : [];
     this.db.write(
       "UPDATE task_groups SET title=?, plan_json=?,executor_id=?,budget_json=?,approved_at=? WHERE id=?",
       goal.slice(0, 80),
-      JSON.stringify({ goal, steps, require_sources: (draft as Input).require_sources === true, autonomy: level, serialize, ...envelope }),
+      JSON.stringify({ goal, steps, require_sources: (draft as Input).require_sources === true, autonomy: level, serialize, deliver_to: deliverTo, open_to: openTo, ...envelope }),
       summary,
       JSON.stringify({ maxStarts: envelope.max_starts }),
       this.stamp(),
       group.id,
     );
+  }
+
+  chosenDelivery(conversationId: string, value: unknown): string {
+    if (value === undefined || value === null || value === "") return "conversation:" + conversationId;
+    if (typeof value !== "string") throw new GroupError("交付地址无效");
+    const address = value.trim();
+    if (address === "conversation:" + conversationId) return address;
+    if (addressKind(address) !== "thread") throw new GroupError("交付地址无效");
+    const id = address.slice("thread:".length);
+    if (!this.addresses.some((row) => row.id === id)) throw new GroupError("这个地址现在不能发送");
+    return address;
   }
 
   create(body: Input, catalog: ExecutorChoice[], origin: BubbleRecord, parentRun?: string): string {
@@ -392,6 +447,9 @@ export class GroupService {
       activity: activityStream(this.mailbox.list(g.id)).items,
       activity_omitted: activityStream(this.mailbox.list(g.id)).omitted,
       outbound: this.publisher.pending(g.id, g.conversation_id),
+      delivery_addresses: this.addresses.map((row) => ({ id: row.id, label: row.label })),
+      deliver_to: JSON.parse(g.plan_json).deliver_to ?? "",
+      delivery_blocked: this.publisher.blocked(g.id, "group-answer-" + g.id),
       primary: g.parent_run_id ? this.reads.run(g.parent_run_id)?.executor_id : g.executor_id,
       generation: g.generation,
       editions: this.editions(g),

@@ -296,6 +296,11 @@ export const groupScript = `
       b.setAttribute("aria-expanded",String(!rows.hidden));
       b.textContent=rows.hidden?"展开步骤":"收起步骤";
     });
+    function payloadPreview(payload) {
+      if (payload == null) return "";
+      const text = typeof payload === "string" ? payload : JSON.stringify(payload);
+      return text ? '<pre data-payload-preview>'+escapeText(text)+'</pre>' : "";
+    }
     function outboundBlock(g) {
       const items = g.outbound || [];
       if (!items.length) return "";
@@ -303,6 +308,8 @@ export const groupScript = `
       return '<div data-outbound="'+g.id+'"><b>待发送</b>'+
         (waiting.length > 1 ? '<button type="button" class="quiet" data-act="group" data-id="'+g.id+'" data-version="'+g.version+'" data-op="approve_outbound" data-key="all">全部批准</button>' : "")+
         items.map(item => '<div data-outbound-id="'+escapeAttr(item.id)+'"><small>'+escapeText(item.label)+' · '+(item.state==="awaiting"?"等你确认":item.state==="checking"?"正在核对":"发送失败")+'</small><p>'+escapeText(item.body)+'</p>'+
+          payloadPreview(item.payload)+
+          (item.payload_error?'<small class="group-warning">'+escapeText(item.payload_error)+'</small>':'')+
           (item.reason?'<small class="group-warning">'+escapeText(item.reason)+'</small>':'')+
           (item.state==="awaiting"?'<textarea maxlength="20000" aria-label="修改待发内容">'+escapeText(item.body)+'</textarea><button type="button" class="quiet" data-act="group" data-id="'+g.id+'" data-version="'+g.version+'" data-op="approve_outbound" data-key="'+escapeAttr(item.id)+'">批准</button><button type="button" class="quiet" data-act="group" data-id="'+g.id+'" data-version="'+g.version+'" data-op="edit_outbound" data-key="'+escapeAttr(item.id)+'">修改后批准</button><button type="button" class="quiet" data-act="group" data-id="'+g.id+'" data-version="'+g.version+'" data-op="reject_outbound" data-key="'+escapeAttr(item.id)+'">拒绝</button>':'')+
           (item.state==="failed"?'<button type="button" class="quiet" data-act="group" data-id="'+g.id+'" data-version="'+g.version+'" data-op="retry_outbound" data-key="'+escapeAttr(item.id)+'">重试</button><button type="button" class="quiet" data-act="group" data-id="'+g.id+'" data-version="'+g.version+'" data-op="abandon_outbound" data-key="'+escapeAttr(item.id)+'">放弃</button>':'')+
@@ -323,6 +330,8 @@ export const groupScript = `
         const count = new Set(work.map(s=>s.executor_id)).size;
         const hints = planHints(work.map(s=>({instruction:s.instruction,depends_on:s.depends_on})));
         return '<section class="group-card plan" data-group-id="'+g.id+'"><b>协作计划 · 等你确认</b><p>'+escapeText(g.goal)+'</p>'+
+          '<label>交付到哪里 <select name="deliver_to" aria-label="交付到哪里"><option value="">发起对话</option>'+(g.delivery_addresses||[]).map(item=>'<option value="thread:'+escapeAttr(item.id)+'"'+(g.deliver_to==="thread:"+item.id?" selected":"")+'>'+escapeText(item.label)+'</option>').join("")+'</select></label>'+
+          '<label><input name="open_delivery" type="checkbox"> 发到这个地址时不再确认</label>'+
           work.map((s,i)=>'<div><b>'+(i+1)+'. '+label(s.executor_id)+'</b>'+(s.depends_on?.length?'<small> · 等待步骤 '+s.depends_on.join('、')+'</small>':'')+'<br>'+escapeText(s.instruction)+(hints[i]?'<br><small class="group-warning" data-plan-hint>'+escapeText(hints[i])+'</small>':'')+'</div>').join("")+
           '<div>汇总交付 · '+label(summary.executor_id)+(g.require_sources?' · 缺少原始证据时需复核':'')+'</div>'+
           '<p>各执行器接收目标和各自的步骤，汇总执行器接收各步结果。原生工具沿用各自权限。</p>'+
@@ -353,6 +362,7 @@ export const groupScript = `
         (budget===0&&g.phase==="needs_decision"?'<p class="group-warning">调用预算已用完，请保留已有结果并停止本组。</p>':'')+
         (hint?'<p class="group-warning">'+escapeText(hint)+'</p>':'')+
         (g.holds_user||g.coordinating?'<p>协调者正在处理新的事件。</p>':'')+
+        (g.delivery_blocked?'<div data-redeliver="'+g.id+'"><p class="group-warning">最终交付没有发出。可以改投发起对话，或另选一个地址。</p><label>交付到哪里 <select name="redeliver_to" aria-label="重新交付到哪里"><option value="">发起对话</option>'+(g.delivery_addresses||[]).map(item=>'<option value="thread:'+escapeAttr(item.id)+'">'+escapeText(item.label)+'</option>').join("")+'</select></label><button type="button" class="quiet" data-act="group" data-id="'+g.id+'" data-version="'+g.version+'" data-op="redeliver">重新交付</button></div>':'')+
         (g.gate?'<div class="card group-gate" data-card="'+escapeAttr("gate-"+g.gate.id)+'" data-gate="'+escapeAttr(g.gate.id)+'" data-group="'+g.id+'" data-version="'+g.version+'">'+renderQuestion({id:"gate-"+g.gate.id,payload:g.gate.payload},"")+'</div>':'')+
         outboundBlock(g)+
         (trees.length?'<div data-worktree-review>'+trees.map((s)=>'<div><small data-workspace>步骤 '+(work.indexOf(s)+1)+' · 工作区 · '+escapeText(s.workspace.branch)+(s.workspace.target?' · 合并到 '+escapeText(s.workspace.target):'')+'</small> '+diffControls(s)+'</div>').join("")+'</div>':'')+

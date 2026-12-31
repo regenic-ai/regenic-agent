@@ -47,6 +47,7 @@ export const WORKER_TOOLS: ClientToolDefinition[] = [
       properties: {
         body: { type: "string", minLength: 1, maxLength: 20000 },
         address: { type: "string", minLength: 1, maxLength: 200 },
+        payload: { type: "object" },
       },
       required: ["body"],
     },
@@ -111,11 +112,12 @@ export function parseQuestion(args: Record<string, unknown>): { question: string
   };
 }
 
-export function parseProposal(args: Record<string, unknown>): { body: string; address?: string } {
-  if (Object.keys(args).some((k) => !["body", "address"].includes(k))) throw new GroupError("propose_message 参数无效");
+export function parseProposal(args: Record<string, unknown>): { body: string; address?: string; payload?: unknown } {
+  if (Object.keys(args).some((k) => !["body", "address", "payload"].includes(k))) throw new GroupError("propose_message 参数无效");
   return {
     body: text(args.body, 20000, "body 需要 1–20000 字"),
     ...(args.address !== undefined ? { address: text(args.address, 200, "address 无效") } : {}),
+    ...(args.payload !== undefined ? { payload: args.payload } : {}),
   };
 }
 

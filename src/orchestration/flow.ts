@@ -51,9 +51,42 @@ export function needsConfirm(address: string, originConversation: string): boole
   return address !== "conversation:" + originConversation;
 }
 
-export function addressLabel(address: string, originConversation: string): string {
+export function outboundRoute(address: string): "conversation" | "thread" | null {
+  const kind = addressKind(address);
+  return kind === "conversation" || kind === "thread" ? kind : null;
+}
+
+export function addressLabel(
+  address: string,
+  originConversation: string,
+  directory: Array<{ id: string; label: string }> = [],
+  stored?: string | null,
+): string {
   if (address === "conversation:" + originConversation) return "发起对话";
   if (addressKind(address) === "conversation") return "另一段对话";
-  if (addressKind(address) === "thread") return "外部地址";
+  if (addressKind(address) === "thread") {
+    if (stored?.trim()) return stored.trim();
+    const id = address.slice("thread:".length);
+    return directory.find((row) => row.id === id)?.label || "外部地址";
+  }
   return "未知地址";
+}
+
+/** Addresses a worker or coordinator may name when proposing a message. */
+export function addressGuide(
+  originConversation: string,
+  directory: Array<{ id: string; label: string }> = [],
+): string {
+  const lines = ["propose_message 的 address 只能用下面这些值。不填则发往发起对话。", "发起对话：" + "conversation:" + originConversation];
+  for (const row of directory) lines.push(row.label + "：thread:" + row.id);
+  if (!directory.length) lines.push("目前没有可发送的外部地址。");
+  return lines.join("\n");
+}
+
+/** Returns a user-facing problem when a structured payload does not match the address. */
+export function payloadProblem(payload: unknown, structured: unknown): string | null {
+  if (payload === undefined || payload === null) return null;
+  if (structured == null) return "这个地址不接收结构化内容";
+  // The kernel has not declared a machine-readable format yet. Do not invent one.
+  return "这个地址的格式说明无效";
 }
