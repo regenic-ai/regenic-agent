@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- When merging step worktrees hits a conflict, name the step and the conflicting files, keep the steps that already merged, and let the user abandon or keep only the rest. The summary step no longer gets its own worktree.
+
 - Show kernel worktree branches on group steps, open a read-only diff, and ask the user to merge or abandon those checkouts after delivery. Keeping the checkouts leaves a later merge or abandon action on the card, and a redo after merge or abandon starts a new worktree.
 - Let the user save the kernel git workspace root from the plan card, so isolated checkouts can start. A refused worktree start now shows why.
 - Let isolated group steps edit files in their own worktree.

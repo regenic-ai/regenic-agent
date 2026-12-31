@@ -645,6 +645,9 @@ async function call(
       response.status,
       typeof error.code === "string" ? error.code : "kernel_error",
       typeof error.message === "string" ? error.message : response.statusText,
+      error.details && typeof error.details === "object" && !Array.isArray(error.details)
+        ? error.details as Record<string, unknown>
+        : undefined,
     );
   }
   return body;

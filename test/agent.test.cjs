@@ -1037,6 +1037,52 @@ describe("personal agent", () => {
     }
   });
 
+  it("names a merge conflict and still lets the user abandon the remaining worktree", async () => {
+    const { agent, kernel } = await openAgent();
+    try {
+      kernel.worktree = true;
+      await agent.poll();
+      const g = await approvedGroup(agent, kernel, [{ instruction: "改库存" }, { instruction: "改合同" }]);
+      for (const start of kernel.starts.filter((item) => item.workspace)) kernel.complete(start.returned.run_id, "已改");
+      await agent.poll();
+      kernel.complete(kernel.starts.at(-1).returned.run_id, "汇总结论");
+      await agent.poll();
+      kernel.mergeConflicts = { [g.id + "-step2"]: ["shared.txt"] };
+      let current = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      await assert.rejects(
+        agent.submitGroupAction(g.id, {
+          action: "resolve_gate",
+          gate_id: current.gate.id,
+          resolution: current.gate.options[0],
+          expected_version: current.version,
+          client_request_id: "merge-conflict-" + g.id,
+        }),
+        /步骤 2和已合并到 main 的改动冲突：shared\.txt/,
+      );
+      assert.deepEqual(kernel.merges.map((item) => item.name), [g.id + "-step1"]);
+      current = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(current.worktree_open, true);
+      assert.match(current.gate.question, /步骤 2和已合并到 main 的改动冲突：shared\.txt。已合并的步骤不受影响。请决定剩下的工作区/);
+      assert.deepEqual(current.gate.proposal?.workspaces?.map((item) => item.name) ?? [g.id + "-step2"], [g.id + "-step2"]);
+      assert.equal(current.steps[0].workspace, null);
+      assert.equal(current.steps[1].workspace.branch, "regenic/" + g.id + "-step2");
+      await assert.rejects(agent.groupDiff(g.id, "step1"), /没有独立工作区/);
+      await agent.submitGroupAction(g.id, {
+        action: "resolve_gate",
+        gate_id: current.gate.id,
+        resolution: "放弃这些改动",
+        expected_version: current.version,
+        client_request_id: "abandon-rest-" + g.id,
+      });
+      assert.deepEqual(kernel.abandons.map((item) => item.name), [g.id + "-step2"]);
+      current = agent.snapshot().task_groups.find((item) => item.id === g.id);
+      assert.equal(current.gate, null);
+      assert.equal(current.worktree_open, false);
+    } finally {
+      agent.close();
+    }
+  });
+
   it("asks to close isolated worktrees after a group is stopped", async () => {
     const { agent, kernel } = await openAgent();
     try {
@@ -10927,14 +10973,22 @@ class FakeKernel {
   }
 
   async mergeWorktree(name, input) {
+    this.closedTrees = this.closedTrees ?? new Map();
+    if (this.closedTrees.get(name) === "abandon") throw new KernelRequestError(409, "worktree_closed", "This worktree was already abandoned.");
+    const files = this.mergeConflicts?.[name];
+    if (files) throw new KernelRequestError(409, "worktree_merge_conflict", "The worktree conflicts with " + input.target + ".", { files });
     this.merges = this.merges ?? [];
     this.merges.push({ name, ...input });
+    this.closedTrees.set(name, "merge");
     return { merged: true, head: input.expected_head };
   }
 
   async abandonWorktree(name, input) {
+    this.closedTrees = this.closedTrees ?? new Map();
+    if (this.closedTrees.get(name) === "merge") throw new KernelRequestError(409, "worktree_closed", "This worktree was already merged.");
     this.abandons = this.abandons ?? [];
     this.abandons.push({ name, ...input });
+    this.closedTrees.set(name, "abandon");
     return { abandoned: true };
   }
 

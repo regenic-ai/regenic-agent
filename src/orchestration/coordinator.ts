@@ -434,6 +434,7 @@ export class Coordinator {
     g: Group,
     workspaces: Array<{ name: string; run_id: string; branch: string; head: string; target: string }>,
     stopped = false,
+    note = "",
   ): void {
     if (this.openGate(g.id) || !workspaces.length) return;
     const target = workspaces[0].target || "当前分支";
@@ -441,9 +442,11 @@ export class Coordinator {
       g,
       "worktree",
       null,
-      (stopped
-        ? "本组已停止。独立工作区里可能还有改动。请先查看各步改动，再决定是否合并到 "
-        : "步骤已在独立工作区完成。请先查看各步改动，再决定是否合并到 ") + target + "。",
+      note
+        ? note + "请决定剩下的工作区：可以处理冲突后再合并到 " + target + "，也可以放弃或先保留。"
+        : (stopped
+          ? "本组已停止。独立工作区里可能还有改动。请先查看各步改动，再决定是否合并到 "
+          : "步骤已在独立工作区完成。请先查看各步改动，再决定是否合并到 ") + target + "。",
       ["合并到 " + target, "放弃这些改动", "先保留"],
       { action: "worktree", workspaces },
     );
