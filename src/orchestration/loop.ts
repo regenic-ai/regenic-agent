@@ -60,8 +60,8 @@ export class GroupLoop {
   private get store() {
     return this.service.store;
   }
-  private get answers() {
-    return this.service.answers;
+  private reviseAnswer(g: Group, id: string, body: string): void {
+    this.service.outbox.revise(g.id, id, body);
   }
 
   private phase(g: Group, phase: string): void {
@@ -304,7 +304,7 @@ export class GroupLoop {
         this.store.updateTask(summary.task_id!, { status: "stopped" });
       }
       this.db.write("UPDATE group_summaries SET state='invalidated' WHERE task_id=?", summary.task_id);
-      this.answers.revise(answer, "来源已更新，原汇总已失效。请重新汇总。");
+      this.reviseAnswer(g, answer, "来源已更新，原汇总已失效。请重新汇总。");
       this.phase(g, "needs_decision");
       return;
     }
@@ -335,7 +335,7 @@ export class GroupLoop {
         if (current.state === "failed") return;
         this.phase(g, "needs_decision");
         this.db.write("UPDATE group_summaries SET state='failed' WHERE task_id=?", summary.task_id);
-        this.answers.revise(answer, "汇总结果已撤回。");
+        this.reviseAnswer(g, answer, "汇总结果已撤回。");
       } else if (product.state === "ready") {
         const source = this.store.bubble(g.origin_bubble_id);
         if (!source || source.conversation_id !== g.conversation_id) return this.phase(g, "needs_decision");
@@ -347,11 +347,14 @@ export class GroupLoop {
         const body = (missing.length ? "部分交付 · 仅依据 "+(rows.length-missing.length)+"/"+rows.length+" 项 · 未纳入：" + missing.join("、") + "\n\n" : "") +
           (needsReview ? "含未提供原始证据的执行器陈述。\n\n" : "") + resultText;
         const old = this.store.bubble(answer);
-        if (old?.body === body && current.state === "published") return;
+        if (old?.body === body && current.state === "published") {
+          this.service.outbox.record(g.id, answer, g.conversation_id, body);
+          return;
+        }
         // Keep pre-upgrade answers byte-for-byte unless their source changes.
         if (old && current.state==="published" && product.version===1 && !this.store.meta("delivery_format:"+g.id))return;
         this.store.setMeta("delivery_format:"+g.id,"7");
-        this.answers.publish(answer, g.conversation_id, body);
+        this.service.outbox.publish(g.id, answer, g.conversation_id, body);
         this.db.write(
           "UPDATE group_summaries SET state='published',published_at=? WHERE task_id=?",
           this.service.stamp(),
@@ -441,7 +444,7 @@ export class GroupLoop {
     this.store.setMeta("replan:"+g.id,String(g.generation));
     this.store.setMeta("group_review:"+g.id,"");
     this.store.setMeta("sources_allowed:"+g.id,"");
-    this.answers.revise("group-answer-"+g.id,"目标已调整，正在重新验算。");
+    this.reviseAnswer(g, "group-answer-"+g.id, "目标已调整，正在重新验算。");
     this.store.setMeta("group_worktree_kept:" + g.id, "");
     if (["merge", "abandon"].includes(this.store.meta("group_worktree_done:" + g.id) ?? "")) {
       this.store.setMeta("group_worktree_closed:" + g.id, "1");
@@ -958,8 +961,7 @@ export class GroupLoop {
 
   private queueWorktreeDecision(g: Group, gateId: unknown, resolution: unknown): void {
     if (typeof gateId !== "string" || typeof resolution !== "string") return;
-    const gate = this.db.all<{ kind: string; options_json: string; proposal_json: string | null }>(
-      "SELECT kind,options_json,proposal_json FROM group_gates WHERE group_id=? AND id=?", g.id, gateId)[0];
+    const gate = this.service.gates.get(g.id, gateId);
     if (!gate || gate.kind !== "worktree" || !gate.proposal_json) return;
     const options = JSON.parse(gate.options_json) as string[];
     const proposal = JSON.parse(gate.proposal_json) as { workspaces?: unknown };

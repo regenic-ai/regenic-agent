@@ -8,7 +8,11 @@ import type { AnswerPort, RunReadModel } from "./ports";
 import { normalizeDependencies } from "./dag";
 import { questionItems } from "../questions";
 import { activityStream } from "./activity";
+import { usesFlow } from "./flow";
+import { GateBook } from "./gates";
+import { Inbox, MessageLog } from "./message-log";
 import { Mailbox, mailOptions } from "./mailbox";
+import { ConversationOutbox } from "./outbox";
 
 export class GroupError extends Error {
   constructor(
@@ -91,8 +95,20 @@ export class GroupService {
     readonly stamp: () => string,
     readonly clock: () => Date,
     readonly reads: RunReadModel,
-    readonly mailbox = new Mailbox(db, stamp),
-  ) {}
+  ) {
+    this.log = new MessageLog(db, stamp);
+    this.inbox = new Inbox(this.log);
+    const meta = (key: string) => store.meta(key);
+    this.mailbox = new Mailbox(db, stamp, this.log, this.inbox, meta);
+    this.gates = new GateBook(db, this.log, this.inbox, stamp, meta);
+    this.outbox = new ConversationOutbox(this.log, answers, (id) => usesFlow(meta, id), (id) => !!store.bubble(id));
+  }
+
+  readonly log: MessageLog;
+  readonly inbox: Inbox;
+  readonly mailbox: Mailbox;
+  readonly gates: GateBook;
+  readonly outbox: ConversationOutbox;
 
   private validate(body: Input, catalog: ExecutorChoice[]) {
     if (body.strict_readonly || (Array.isArray(body.steps) && body.steps.some(s=>s?.strict_readonly)))
@@ -213,6 +229,7 @@ export class GroupService {
         parentRun ?? null,
       );
       this.saveSteps(id, steps, summary);
+      this.store.setMeta("flow_log:" + id, "1");
     });
     return id;
   }
@@ -346,8 +363,7 @@ export class GroupService {
       coordinating: this.db.all("SELECT 1 FROM group_coordinator_runs WHERE group_id=? AND state='active'", g.id).length > 0,
       holds_user: this.holdsUser?.(g, catalog) === true,
       gate: (() => {
-        const gate = this.db.all<{ id: string; question: string; options_json: string; proposal_json: string | null }>(
-          "SELECT id,question,options_json,proposal_json FROM group_gates WHERE group_id=? AND state='open'", g.id)[0];
+        const gate = this.gates.open(g.id);
         if (!gate) return null;
         const options = JSON.parse(gate.options_json) as string[];
         const proposal = gate.proposal_json ? JSON.parse(gate.proposal_json) : null;

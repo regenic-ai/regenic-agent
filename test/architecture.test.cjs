@@ -123,13 +123,30 @@ describe("architecture boundaries", () => {
     assert.equal(source("agent.ts").includes("start_task_group"), false);
   });
 
+  it("keeps the message log inside orchestration and writes it in one place", () => {
+    const { readdirSync } = require("node:fs");
+    for (const name of ["agent.ts", "store.ts", "message-projector.ts", "server.ts", "page.ts"]) {
+      assert.equal(source(name).includes("flow_messages"), false, name + " reads the orchestration message log");
+    }
+    const modules = readdirSync(join(root, "orchestration")).filter((name) => name.endsWith(".ts"));
+    for (const name of modules) {
+      if (name === "message-log.ts" || name === "store.ts") continue;
+      const text = source(join("orchestration", name));
+      assert.doesNotMatch(text, /(INSERT INTO|UPDATE)\s+flow_messages\b/, name + " writes the message log directly");
+    }
+    assert.match(source(join("orchestration", "message-log.ts")), /INSERT INTO flow_messages/);
+    assert.match(source(join("orchestration", "flow.ts")), /出站消息不能从/);
+  });
+
   it("leaves decision gates to the user", () => {
     const { COORDINATOR_TOOL_NAMES } = require("../dist/orchestration/coordinator-tools");
     assert.equal(COORDINATOR_TOOL_NAMES.has("resolve_gate"), false);
     const coordinator = source(join("orchestration", "coordinator.ts"));
     const apply = coordinator.slice(coordinator.indexOf("  apply("), coordinator.indexOf("  private gate("));
     assert.equal(apply.includes("this.resolve("), false);
-    assert.match(coordinator, /resolver='user'/);
+    assert.equal(coordinator.includes("gates.resolve("), true);
+    assert.match(source(join("orchestration", "gates.ts")), /resolver: "user"/);
+    assert.match(source(join("orchestration", "gates.ts")), /resolver='user'/);
   });
 
   it("isolates incomplete records", () => {

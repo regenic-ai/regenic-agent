@@ -9,6 +9,9 @@ import type { OrchestrationHost } from "./ports";
 import { groupRelease } from "./release";
 import { GroupError, fingerprint, planAutonomy, planEnvelope, type GroupService } from "./service";
 import type { Group, Step } from "./store";
+import type { Gate } from "./gates";
+
+export type { Gate } from "./gates";
 
 interface CoordinatorRun {
   id: string;
@@ -20,19 +23,6 @@ interface CoordinatorRun {
   state: string;
   run_id: string | null;
   deadline: number;
-}
-
-export interface Gate {
-  id: string;
-  group_id: string;
-  kind: string;
-  step_key: string | null;
-  question: string;
-  options_json: string;
-  proposal_json: string | null;
-  state: string;
-  resolution: string | null;
-  resolver: string | null;
 }
 
 const WAKE_KINDS = ["question", "failure"];
@@ -75,7 +65,7 @@ export class Coordinator {
   }
 
   openGate(groupId: string): Gate | undefined {
-    return this.db.all<Gate>("SELECT * FROM group_gates WHERE group_id=? AND state='open'", groupId)[0];
+    return this.service.gates.open(groupId);
   }
 
   active() {
@@ -454,15 +444,12 @@ export class Coordinator {
   }
 
   private gate(g: Group, kind: string, stepKey: string | null, question: string, options: string[], proposal: unknown) {
-    this.db.write(
-      "INSERT INTO group_gates(id,group_id,kind,step_key,question,options_json,proposal_json,state,created_at) VALUES(?,?,?,?,?,?,?,'open',?)",
-      randomUUID(), g.id, kind, stepKey, question, JSON.stringify(options), proposal ? JSON.stringify(proposal) : null, this.service.stamp(),
-    );
+    this.service.gates.insert(g.id, kind, stepKey, question, options, proposal);
   }
 
   /** First resolution wins. Repeating it succeeds; a different one conflicts. */
   resolve(g: Group, gateId: unknown, resolution: unknown, catalog: ExecutorChoice[]): void {
-    const gate = typeof gateId === "string" ? this.db.all<Gate>("SELECT * FROM group_gates WHERE group_id=? AND id=?", g.id, gateId)[0] : undefined;
+    const gate = typeof gateId === "string" ? this.service.gates.get(g.id, gateId) : undefined;
     if (!gate) throw new GroupError("找不到这个问题", 404);
     const options = JSON.parse(gate.options_json) as string[];
     if (typeof resolution !== "string" || !options.includes(resolution)) throw new GroupError("请选择一个选项");
@@ -470,7 +457,7 @@ export class Coordinator {
       if (gate.resolution === resolution) return;
       throw new GroupError("这个问题已经有了不同的决定", 409);
     }
-    this.db.write("UPDATE group_gates SET state='resolved',resolution=?,resolver='user',resolved_at=? WHERE id=?", resolution, this.service.stamp(), gate.id);
+    this.service.gates.resolve(gate, resolution);
     const proposal = gate.proposal_json ? JSON.parse(gate.proposal_json) : null;
     if (resolution === options[0] && proposal?.action === "retry" && proposal.step) {
       const step = this.db.steps(g.id).filter((s) => s.step_key !== "__summary")[proposal.step - 1];
