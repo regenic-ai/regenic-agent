@@ -1088,6 +1088,26 @@ ${centerCss}
             max_added:Number(card?.querySelector("[name=max_added]")?.value),
             allow_partial:!!card?.querySelector("[name=allow_partial]")?.checked,
             serialize:!!card?.querySelector("[name=serialize]")?.checked,
+            deliver_to:card?.querySelector("[name=deliver_to]")?.value||"",
+            open_delivery:!!card?.querySelector("[name=open_delivery]")?.checked,
+            client_request_id:crypto.randomUUID()
+          }));
+          return;
+        }
+        if (data.op === "redeliver") {
+          const card = button.closest(".group-card");
+          await submitAction(button,"/api/task-groups/"+data.id+"/actions",JSON.stringify({
+            action:"redeliver", expected_version:group.version,
+            deliver_to:card?.querySelector("[name=redeliver_to]")?.value||"",
+            client_request_id:crypto.randomUUID()
+          }));
+          return;
+        }
+        if (["approve_outbound","reject_outbound","edit_outbound","retry_outbound","abandon_outbound"].includes(data.op)) {
+          const box = button.closest("[data-outbound-id]");
+          const text = data.op === "edit_outbound" ? box?.querySelector("textarea")?.value : undefined;
+          await submitAction(button,"/api/task-groups/"+data.id+"/actions",JSON.stringify({
+            action:data.op, expected_version:group.version, message_id:data.key, ...(text!==undefined?{text}:{}),
             client_request_id:crypto.randomUUID()
           }));
           return;

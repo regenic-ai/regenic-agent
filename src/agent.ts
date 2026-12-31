@@ -226,6 +226,26 @@ export class PersonalAgent {
       run: (id) => this.store.run(id),
       runsForTask: (taskId) => this.store.runs().filter((run) => run.task_id === taskId),
       waiting: (runId) => this.store.cardsForRun(runId).some((card) => ["open", "continuing", "checking"].includes(card.status)),
+    }, {
+      list: async () => this.kernel.listAddresses
+        ? this.runtime.invoke("address-list", () => this.kernel.listAddresses!(), "read")
+        : [],
+      send: async (input) => {
+        if (!this.kernel.sendAddressMessage) return { status: "rejected", code: "unsupported" };
+        try {
+          return await this.runtime.invoke("address-send:" + input.clientRequestId, () => this.kernel.sendAddressMessage!(input));
+        } catch (error) {
+          return addressFailure(error);
+        }
+      },
+      receipt: async (clientRequestId) => {
+        if (!this.kernel.getAddressReceipt) return { status: "missing" };
+        try {
+          return await this.runtime.invoke("address-receipt:" + clientRequestId, () => this.kernel.getAddressReceipt!(clientRequestId), "read");
+        } catch (error) {
+          return addressFailure(error);
+        }
+      },
     });
     this.committer = new CommandCommitter(this.store, () => this.now());
     this.dispatchLoop = new IndependentLoop(() => this.runDispatchLoop());
@@ -4032,7 +4052,9 @@ export class PersonalAgent {
   private async runOrchestrationLoop(): Promise<void> {
     if (this.closed) return;
     // Tick stays off the assistant gate: stopping a group step enqueues its own work.
+    await this.orchestration.refreshAddresses();
     this.orchestration.tick(this.executors);
+    await this.orchestration.flush();
   }
 
   private async runReconcileLoop(): Promise<void> {
@@ -4450,6 +4472,13 @@ function scheduleChoiceLabel(choice: { id: string; label: string }): string {
   if (choice.id === "cancel" || choice.id === "decline") return "取消";
   if (choice.id === "confirm") return "确认";
   return choice.label;
+}
+
+function addressFailure(error: unknown): { status: "rejected" | "checking"; code?: string } {
+  if (error instanceof KernelRequestError && error.httpStatus >= 400 && error.httpStatus < 500) {
+    return { status: "rejected", code: error.code };
+  }
+  return { status: "checking" };
 }
 
 function startErrorMessage(error: KernelRequestError): string {

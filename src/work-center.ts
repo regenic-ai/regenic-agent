@@ -90,8 +90,9 @@ export const centerScript = `
       const waiting=group.steps.some(s=>s.state==="waiting")&&!group.holds_user;
       const pending=steps.some(s=>s.pending);
       const phase=group.phase;
-      const status=group.gate?"等你决定":group.unread&&["partial","delivered"].includes(phase)?"新交付":group.stale?"来源有更新":group.review?"待复核":group.steps.some(s=>s.offline)?"执行器离线":waiting?"等你回复":group.holds_user?"协调中":pending?"核对操作":({awaiting_approval:"待确认",running:"执行中",needs_decision:"需处理",synthesizing:"汇总中",delivered:"已交付",partial:"部分交付",stopped:"已停止",stopping:"停止中"})[phase];
-      const category=group.gate||waiting||group.steps.some(s=>s.offline)||phase==="awaiting_approval"||(!group.holds_user&&phase==="needs_decision")?"attention":
+      const outbound=(group.outbound||[]).some(item=>item.state==="awaiting"||item.state==="failed");
+      const status=group.gate?"等你决定":outbound?"等你确认发送":group.unread&&["partial","delivered"].includes(phase)?"新交付":group.stale?"来源有更新":group.review?"待复核":group.steps.some(s=>s.offline)?"执行器离线":waiting?"等你回复":group.holds_user?"协调中":pending?"核对操作":({awaiting_approval:"待确认",running:"执行中",needs_decision:"需处理",synthesizing:"汇总中",delivered:"已交付",partial:"部分交付",stopped:"已停止",stopping:"停止中"})[phase];
+      const category=group.gate||outbound||waiting||group.steps.some(s=>s.offline)||phase==="awaiting_approval"||(!group.holds_user&&phase==="needs_decision")?"attention":
         ["delivered","partial","stopped"].includes(phase)?"done":"active";
       rows.push({category,status,conversation:group.conversation_id,group:group.id,at:group.updated_at,goal:group.goal,
         text:group.steps.map(s=>s.instruction).join(" "),info:steps.filter(s=>s.state==="ready").length+"/"+steps.length+" · "+[...new Set(group.steps.map(s=>label(s.executor_id)))].join(" / ")});

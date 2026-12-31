@@ -259,6 +259,27 @@ export interface ReplyRequest {
   clientRequestId: string;
 }
 
+export interface WritableAddress {
+  id: string;
+  label: string;
+  accepts: { text: boolean; attachments: boolean; structured: unknown };
+}
+
+export interface AddressSendRequest {
+  addressId: string;
+  clientRequestId: string;
+  body: string;
+  payload?: unknown;
+}
+
+export interface AddressReceipt {
+  client_request_id: string;
+  address_id: string;
+  status: "accepted" | "rejected" | "checking" | "missing";
+  code?: string;
+  external_id?: string;
+}
+
 /** A saved activity fact on a source session. Not a reply and not a title. */
 export interface ThreadActivityFact {
   id: string;
@@ -422,6 +443,10 @@ export interface KernelPort {
   steerRun(runId: string, input: SteerInput): Promise<InputReceipt>;
   getInput(runId: string, clientRequestId: string): Promise<InputReceipt | null>;
   sendReply(input: ReplyRequest): Promise<{ accepted: true }>;
+  /** Writable external addresses. Absent when this kernel cannot list them. */
+  listAddresses?(): Promise<WritableAddress[]>;
+  sendAddressMessage?(input: AddressSendRequest): Promise<AddressReceipt>;
+  getAddressReceipt?(clientRequestId: string): Promise<AddressReceipt>;
 }
 
 export class KernelRequestError extends Error {

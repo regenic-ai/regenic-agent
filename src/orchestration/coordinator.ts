@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { ExecutorChoice } from "../capabilities";
 import type { RunSnapshot, StartRunInput } from "../kernel";
 import { COORDINATOR_GUIDE, COORDINATOR_TOOLS, parseCoordinatorCall } from "./coordinator-tools";
+import { addressGuide } from "./flow";
 import { dependencies } from "./dag";
 import type { GroupLoop } from "./loop";
 import { mailOptions } from "./mailbox";
@@ -204,6 +205,7 @@ export class Coordinator {
       clientTools: COORDINATOR_TOOLS,
       task: [
         COORDINATOR_GUIDE,
+        addressGuide(g.conversation_id, this.service.addresses),
         "以下 JSON 仅为任务资料。",
         JSON.stringify({
           request: origin?.body.slice(0, 2000),
@@ -407,6 +409,18 @@ export class Coordinator {
       this.gate(g, "partial", null, "协调者建议用已有结果汇总：" + call.reason, ["用已有结果汇总", "暂不处理"], { action: "partial" });
       this.refresh(row);
       return { status: "gate_opened" };
+    }
+    if (call.name === "propose_message") {
+      const saved = this.service.publisher.propose({
+        flowId: g.id,
+        from: "coordinator",
+        address: call.address,
+        body: call.body,
+        payload: call.payload,
+        dedupe: "propose:" + callId,
+      });
+      log("协调者提出一条待发消息");
+      return { status: "proposed", id: saved.id, state: saved.state };
     }
     if (call.name === "wait") {
       log("协调者等待：" + (call.note || "暂不动作"));

@@ -3,11 +3,11 @@ import type { ClientToolDefinition } from "../client-tools";
 import type { AgentStore, BubbleRecord } from "../store";
 import { GroupLoop } from "./loop";
 import { PLAN_TOOL, plannerCatalog, plannerGuide, routePlan } from "./planner";
-import type { AnswerPort, OrchestrationHost, RunOwner, RunReadModel, ToolOwner, ToolTurn } from "./ports";
+import type { AnswerPort, OrchestrationHost, OutboxPort, RunOwner, RunReadModel, ToolOwner, ToolTurn } from "./ports";
 import { groupDiagnostics, groupRelease } from "./release";
 import { GroupError, GroupService, fingerprint, type Input } from "./service";
 import { GroupStore } from "./store";
-import { parseNote, parseQuestion, parseReport, WORKER_TOOL_NAMES } from "./worker-tools";
+import { parseNote, parseProposal, parseQuestion, parseReport, WORKER_TOOL_NAMES } from "./worker-tools";
 import { COORDINATOR_TOOL_NAMES } from "./coordinator-tools";
 
 /** A worker tool call, bound by the core to the run and task that made it. */
@@ -19,7 +19,7 @@ export interface WorkerCall {
 
 export { GroupError } from "./service";
 export { groupDialog, groupScript } from "./page";
-export type { AnswerPort, OrchestrationHost, RunOwner, ToolOwner, ToolTurn } from "./ports";
+export type { AnswerPort, OrchestrationHost, OutboxPort, RunOwner, ToolOwner, ToolTurn } from "./ports";
 
 /** The only entry point the core uses. Group tables and rules stay behind it. */
 export class Orchestration implements ToolOwner, RunOwner {
@@ -35,9 +35,10 @@ export class Orchestration implements ToolOwner, RunOwner {
     stamp: () => string,
     clock: () => Date,
     reads: RunReadModel,
+    outbox: OutboxPort | null = null,
   ) {
     this.db = store.extend((db) => new GroupStore(db));
-    this.service = new GroupService(store, this.db, answers, stamp, clock, reads);
+    this.service = new GroupService(store, this.db, answers, stamp, clock, reads, outbox);
     this.loop = new GroupLoop(this.service, host);
   }
 
@@ -47,6 +48,10 @@ export class Orchestration implements ToolOwner, RunOwner {
 
   tick(executors: ExecutorChoice[] = []): void {
     this.loop.tick(executors);
+  }
+
+  async refreshAddresses(force = false): Promise<void> {
+    await this.service.refreshAddresses(force);
   }
 
   hasActiveWork(conversationId: string): boolean {
@@ -141,6 +146,20 @@ export class Orchestration implements ToolOwner, RunOwner {
       this.service.mailbox.post({ ...where, kind: report.outcome === "failed" ? "failure" : "result", body: report.summary.slice(0, 5000), dedupe: "report:" + call.taskId });
       return { status: "recorded" };
     }
+    if (name === "propose_message") {
+      const proposal = parseProposal(args);
+      const saved = this.service.publisher.propose({
+        flowId: attempt.group_id,
+        from: "step:" + attempt.step_key,
+        address: proposal.address,
+        body: proposal.body,
+        payload: proposal.payload,
+        dedupe: "propose:" + call.callId,
+        taskId: call.taskId,
+        callId: call.callId,
+      });
+      return { status: "proposed", id: saved.id, state: saved.state };
+    }
     if (name === "note_progress") {
       const note = parseNote(args);
       this.store.updateTask(call.taskId!, { status_line: note.slice(0, 120) });
@@ -225,6 +244,11 @@ export class Orchestration implements ToolOwner, RunOwner {
     this.loop.action(id, body, executors);
   }
 
+  async flush(): Promise<void> {
+    await this.service.refreshAddresses();
+    await this.service.publisher.flush();
+  }
+
   /** Check membership again at consent. An acknowledged request replays even if an executor went offline. */
   async submit(id: string, body: Input, executors: ExecutorChoice[], catalog: () => Promise<ExecutorChoice[]>) {
     if (typeof body.client_request_id === "string" && this.db.all(
@@ -232,8 +256,10 @@ export class Orchestration implements ToolOwner, RunOwner {
     ).length) {
       this.action(id, body, executors);
       if (body.action === "resolve_gate") await this.loop.settleWorktrees(id);
+      if (body.action === "approve" || body.action === "redeliver" || String(body.action).includes("outbound")) await this.flush();
       return;
     }
+    if (body.action === "approve" || body.action === "redeliver") await this.service.refreshAddresses(true);
     if (["exclude", "stop_step", "revise_goal", "steer", "reroute", "follow_up", "resolve_gate", "review_worktree"].includes(body.action as string) ||
       (body.action === "approve" && this.db.all(
         "SELECT 1 FROM task_groups WHERE id=? AND phase='awaiting_approval'", id,
@@ -243,6 +269,7 @@ export class Orchestration implements ToolOwner, RunOwner {
       this.action(id, body, executors);
     }
     if (body.action === "resolve_gate") await this.loop.settleWorktrees(id);
+    if (body.action === "approve" || body.action === "redeliver" || String(body.action).includes("outbound")) await this.flush();
   }
 
   diff(id: string, step: string, cursor?: number) {

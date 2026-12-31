@@ -17,6 +17,9 @@ describe("architecture boundaries", () => {
       "this.kernel.steerRun(",
       "this.kernel.answerRun(",
       "this.kernel.sendReply(",
+      "this.kernel.sendAddressMessage(",
+      "this.kernel.listAddresses(",
+      "this.kernel.getAddressReceipt(",
       "this.kernel.stopRun(",
       "this.kernel.worktreeDiff(",
       "this.kernel.mergeWorktree(",
@@ -136,6 +139,35 @@ describe("architecture boundaries", () => {
     }
     assert.match(source(join("orchestration", "message-log.ts")), /INSERT INTO flow_messages/);
     assert.match(source(join("orchestration", "flow.ts")), /出站消息不能从/);
+  });
+
+  it("lets workers and the coordinator propose outbound messages but not send them", () => {
+    const worker = source(join("orchestration", "index.ts"));
+    const apply = worker.slice(worker.indexOf("  applyWorker("), worker.indexOf("  answeredCalls("));
+    assert.equal(apply.includes("publisher.propose("), true);
+    assert.equal(apply.includes("publisher.approve("), false);
+    assert.equal(apply.includes("publisher.retry("), false);
+    const coordinator = source(join("orchestration", "coordinator.ts"));
+    const coordApply = coordinator.slice(coordinator.indexOf("  apply("), coordinator.indexOf("  private gate("));
+    assert.equal(coordApply.includes("publisher.propose("), true);
+    assert.equal(coordApply.includes("publisher.approve("), false);
+    assert.equal(source(join("orchestration", "publisher.ts")).includes("approvedBy !== \"user\""), true);
+    assert.equal(source("agent.ts").includes("flow_messages"), false);
+  });
+
+  it("sends external addresses only through the core outbox port", () => {
+    const { readdirSync } = require("node:fs");
+    const modules = readdirSync(join(root, "orchestration")).filter((name) => name.endsWith(".ts"));
+    for (const name of modules) {
+      const text = source(join("orchestration", name));
+      assert.equal(text.includes("sendReply"), false, name);
+      assert.equal(text.includes("sendAddressMessage"), false, name);
+      assert.equal(text.includes("/v1/me/addresses"), false, name);
+      assert.equal(text.includes("/v1/me/replies"), false, name);
+    }
+    assert.equal(source(join("orchestration", "ports.ts")).includes("OutboxPort"), true);
+    assert.equal(source("agent.ts").includes("sendAddressMessage"), true);
+    assert.equal(source("agent.ts").includes("flow_messages"), false);
   });
 
   it("leaves decision gates to the user", () => {

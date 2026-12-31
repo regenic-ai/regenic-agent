@@ -39,6 +39,20 @@ export const WORKER_TOOLS: ClientToolDefinition[] = [
     },
   },
   {
+    name: "propose_message",
+    description: "提出一条要发出的消息。只能提出，不能直接发送。发往发起对话以外的地址时，要等用户确认。",
+    input_schema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        body: { type: "string", minLength: 1, maxLength: 20000 },
+        address: { type: "string", minLength: 1, maxLength: 200 },
+        payload: { type: "object" },
+      },
+      required: ["body"],
+    },
+  },
+  {
     name: "note_progress",
     description: "汇报一句进展，不代表完成。",
     input_schema: {
@@ -57,6 +71,7 @@ export const WORKER_GUIDE = [
   "完成后调用 report_result 提交本步结论，只提交一次。若改动了文件，在 artifacts 里写上分支和路径。",
   "缺少必需信息时调用 ask_coordinator，然后结束本轮，不要猜测。",
   "阶段性进展可用 note_progress。",
+  "需要把内容发到对话或外部地址时，调用 propose_message。你只能提出，发送由用户确认。",
 ].join("\n");
 
 export interface Report {
@@ -94,6 +109,15 @@ export function parseQuestion(args: Record<string, unknown>): { question: string
   return {
     question: text(args.question, 1000, "question 需要 1–1000 字"),
     options: options.map((o) => text(o, 200, "选项需要 1–200 字")),
+  };
+}
+
+export function parseProposal(args: Record<string, unknown>): { body: string; address?: string; payload?: unknown } {
+  if (Object.keys(args).some((k) => !["body", "address", "payload"].includes(k))) throw new GroupError("propose_message 参数无效");
+  return {
+    body: text(args.body, 20000, "body 需要 1–20000 字"),
+    ...(args.address !== undefined ? { address: text(args.address, 200, "address 无效") } : {}),
+    ...(args.payload !== undefined ? { payload: args.payload } : {}),
   };
 }
 
