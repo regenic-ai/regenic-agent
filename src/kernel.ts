@@ -317,10 +317,25 @@ export function createHttpKernel(options: {
     listExecutors: async () => {
       const body = await call(request, origin, options.personalKey, "GET", "/v1/me/executors");
       const rows = Array.isArray(body) ? body : [];
-      return rows.flatMap((row) => {
+      const choices = rows.flatMap((row) => {
         const choice = choiceFrom(row);
         return choice ? [choice] : [];
       });
+      try {
+        const directory = asRecord(await call(request, origin, options.personalKey, "GET", "/v1/me/agent-pools"));
+        const pools = Array.isArray(directory.pools) ? directory.pools.map(asRecord) : [];
+        const logical = pools.flatMap(pool => {
+          const source = stringField(pool.source);
+          const target = stringField(pool.source_target);
+          if (!source || !target || pools.filter(item => stringField(item.source) === source).length !== 1) return [];
+          const members = Array.isArray(pool.members) ? pool.members.map(asRecord) : [];
+          const selected = members.map(member => choices.find(choice => choice.id === stringField(member.executor_id))).filter((choice): choice is ExecutorChoice => Boolean(choice));
+          return [{ id: target, label: source, interactive: true,
+            continue: selected.length > 0 && selected.length === members.length && selected.every(choice => choice.continue),
+            steer: false, cancel: false, prompts: false, client_tools: false, worktree: false }];
+        });
+        return [...logical, ...choices];
+      } catch { return choices; }
     },
     listRecentThreads: async () => {
       try {
@@ -372,7 +387,9 @@ export function createHttpKernel(options: {
       const body = await call(request, origin, options.personalKey, "POST", "/v1/me/runs", {
         app_id: APP_ID,
         chain_id: input.chainId,
-        executor_id: input.executorId,
+        ...(input.executorId.startsWith("agent-source:")
+          ? { agent_source: input.executorId.slice("agent-source:".length) }
+          : { executor_id: input.executorId }),
         mode: "interactive",
         task: input.task,
         deliver: { kind: "none" },

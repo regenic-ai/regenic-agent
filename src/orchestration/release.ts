@@ -9,7 +9,7 @@ export function groupRelease(catalog: ExecutorChoice[], env: NodeJS.ProcessEnv =
   const mode = env.REGENIC_GROUP_MODE?.trim() ?? "auto";
   const configured = env.REGENIC_GROUP_EXECUTORS;
   const ids = new Set(configured?.split(",").map(x => x.trim()).filter(Boolean));
-  const allowed = catalog.filter(e => e.interactive && (configured === undefined || ids.has(e.id)));
+  const allowed = catalog.filter(e => !e.id.startsWith("agent-source:") && e.interactive && (configured === undefined || ids.has(e.id)));
   return {
     mode: mode === "auto" || mode === "manual" ? mode : "off",
     allowed: allowed.map(e => e.id),
