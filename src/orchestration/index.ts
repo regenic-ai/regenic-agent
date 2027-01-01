@@ -2,7 +2,7 @@ import type { ExecutorChoice } from "../capabilities";
 import type { ClientToolDefinition } from "../client-tools";
 import type { AgentStore, BubbleRecord, RunRecord } from "../store";
 import type { RunSnapshot } from "../kernel";
-import { matchesRunSelection } from "./identity";
+import { matchesRunSelection } from "../run-identity";
 import { GroupLoop } from "./loop";
 import { PLAN_TOOL, plannerCatalog, plannerGuide, routePlan } from "./planner";
 import type { AnswerPort, OrchestrationHost, OutboxPort, RunOwner, RunReadModel, ToolOwner, ToolTurn } from "./ports";

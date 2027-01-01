@@ -1,4 +1,4 @@
-import { matchesRunSelection } from "./identity";
+import { matchesRunSelection } from "../run-identity";
 import { randomUUID } from "node:crypto";
 import type { ExecutorChoice } from "../capabilities";
 import type { RunSnapshot, StartRunInput } from "../kernel";

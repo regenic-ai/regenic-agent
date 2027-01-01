@@ -77,4 +77,4 @@ Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Pl
 
 ### Agent sources and conversation accounts
 
-When Core has exactly one executor pool for an Agent source, the assistant offers that source as a choice. Core selects an account for a new conversation and keeps subsequent turns on the same account. If pool discovery is unavailable, the existing conversation retains its selection and waits. Conversations bound to a concrete executor retain that selection. Group steps can select a source and record the concrete executor and installation for result verification.
+When Core has exactly one executor pool for an Agent source, the assistant offers that source as a choice. Core selects an account for a new conversation and keeps subsequent turns on the same account. The assistant stores and checks the concrete binding when accepting run results. If pool discovery is unavailable, the existing conversation retains its selection and waits. Conversations bound to a concrete executor retain that selection. Group steps can select a source and record the concrete executor and installation for result verification.

@@ -1,4 +1,4 @@
-import { matchesRunSelection } from "./identity";
+import { matchesRunSelection } from "../run-identity";
 import { GroupControls } from "./controls";
 import type { ExecutorChoice } from "../capabilities";
 import { canSummarize, type StepState } from "./policy";

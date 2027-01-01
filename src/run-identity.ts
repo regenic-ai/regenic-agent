@@ -1,4 +1,4 @@
-import type { RunSnapshot } from "../kernel";
+import type { RunSnapshot } from "./kernel";
 
 /** Core attests the selected source and installation on the durable run. */
 export function matchesRunSelection(target: string, run: RunSnapshot, bound?: { executor?: string | null; installation?: string | null }): boolean {

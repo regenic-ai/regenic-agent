@@ -42,7 +42,7 @@ test("ambiguous pools are not offered and old kernels keep executor choices", as
 });
 
 test("group source result identity requires the original installation", () => {
-  const { matchesRunSelection } = require("../dist/orchestration/identity");
+  const { matchesRunSelection } = require("../dist/run-identity");
   const run = { run_id: "r", chain_id: "c", executor_id: "actual-a", agent_source: "dsh", installation_id: "install-a" };
   assert.equal(matchesRunSelection("agent-source:dsh", run), true);
   assert.equal(matchesRunSelection("agent-source:dsh", { ...run, agent_source: "other" }), false);
@@ -50,4 +50,24 @@ test("group source result identity requires the original installation", () => {
   assert.equal(matchesRunSelection("agent-source:dsh", { ...run, executor_id: "actual-b" }, { executor: "actual-a", installation: "install-a" }), false);
   assert.equal(matchesRunSelection("agent-source:dsh", { ...run, installation_id: "install-b" }, { executor: "actual-a", installation: "install-a" }), false);
   assert.equal(matchesRunSelection("agent-source:dsh", run, { executor: "actual-a", installation: "install-a" }), true);
+});
+
+test("front conversation binds actual installation and rejects changed receipts", () => {
+  const { CommandCommitter } = require("../dist/command-commit");
+  const meta = new Map();
+  const current = { attempt_id: "a", version: 1, executor_id: "agent-source:dsh", chain_id: "chain" };
+  let committed = 0;
+  const store = {
+    transaction: f => f(), commandByBubble: () => ({ state: "submitting" }), bubble: () => ({}),
+    attempt: () => current, meta: key => meta.get(key), setMeta: (key, value) => meta.set(key, value),
+    setTurn() {}, commitAttempt() { committed++; }, updateCommand() {},
+  };
+  const commit = new CommandCommitter(store, () => new Date());
+  const run = { run_id: "r", chain_id: "chain", executor_id: "a", agent_source: "dsh", installation_id: "install-a" };
+  assert.equal(commit.acceptStart("bubble", run, current), true);
+  assert.equal(commit.acceptStart("bubble", { ...run, run_id: "r2", installation_id: "install-b" }, current), false);
+  assert.equal(commit.acceptStart("bubble", { ...run, run_id: "r2", executor_id: "b" }, current), false);
+  assert.equal(commit.acceptStart("bubble", { ...run, run_id: "r2", chain_id: "other" }, current), false);
+  assert.equal(committed, 1);
+  assert.deepEqual(JSON.parse(meta.get("agent-binding:chain")), { target: "agent-source:dsh", executor: "a", installation: "install-a" });
 });
