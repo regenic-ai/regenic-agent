@@ -1,3 +1,4 @@
+import { matchesRunSelection } from "./identity";
 import { GroupControls } from "./controls";
 import type { ExecutorChoice } from "../capabilities";
 import { canSummarize, type StepState } from "./policy";
@@ -1126,14 +1127,14 @@ export class GroupLoop {
       return;
     }
     if (this.host.closed()) return;
-    if (run.executor_id !== request.executorId || run.chain_id !== request.chainId)
+    if (!matchesRunSelection(request.executorId, run, { executor: s.actual_executor_id, installation: s.actual_installation_id }) || run.chain_id !== request.chainId)
       throw new Error("group run identity mismatch");
     this.store.transaction(() => {
       if (s.step_key === "__summary")
         this.db.write("UPDATE group_summaries SET state='running' WHERE task_id=? AND state='queued'", id);
       this.host.attach(run, id);
       this.store.updateTask(id, { run_id: run.run_id, status_line: "执行中" });
-      this.db.write("UPDATE group_attempts SET dispatch='accepted' WHERE task_id=?", id);
+      this.db.write("UPDATE group_attempts SET dispatch='accepted',actual_executor_id=?,actual_installation_id=? WHERE task_id=?", run.executor_id, run.installation_id ?? null, id);
       if (run.workspace && request.workspace)
         this.store.setMeta("group_workspace:" + run.run_id, JSON.stringify({
           name: request.workspace.name,

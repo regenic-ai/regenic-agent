@@ -339,6 +339,8 @@ export class GroupService {
     if (task.status === "stopped") return { state: "stopped" };
     const run = task.run_id && this.reads.run(task.run_id);
     if (!run) return { state: step.dispatch === "queued" ? "queued" : "checking" };
+    if (step.executor_id.startsWith("agent-source:") && (!step.actual_executor_id || run.executor_id !== step.actual_executor_id))
+      return { state: "failed" };
     const waiting = this.reads.waiting(run.run_id);
     const report = this.report(step.task_id);
     if (report && run.applied && ["completed", "failed", "cancelled"].includes(run.status)) {

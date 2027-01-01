@@ -87,7 +87,7 @@ export const groupScript = `
       groupForm.querySelector("h3").textContent = plan ? "调整协作计划" : "协作任务";
       if (!lastState || !executor.options.length || !view.id) return report("请先选择可用执行器");
       groupConversation = view.id;
-      groupChoices = lastState.executors.filter(e=>!e.id.startsWith("agent-source:") && e.interactive && (!plan || !lastState.group_policy || lastState.group_policy.allowed.includes(e.id))).map(e=>{
+      groupChoices = lastState.executors.filter(e=>e.interactive && (!plan || !lastState.group_policy || lastState.group_policy.allowed.includes(e.id))).map(e=>{
         const same = lastState.executors.filter(item=>item.label===e.label).length>1;
         return '<option value="'+escapeAttr(e.id)+'">'+escapeText(same?e.label+" ("+e.id+")":e.label)+'</option>';
       }).join("");

@@ -19,7 +19,7 @@ test("source selection sends the source while keeping the concrete run identity"
   const choices = await kernel.listExecutors();
   assert.equal(choices[0].id, "agent-source:dsh");
   assert.equal(choices[0].continue, true);
-  assert.equal(groupRelease(choices).allowed.includes("agent-source:dsh"), false);
+  assert.equal(groupRelease(choices).allowed.includes("agent-source:dsh"), true);
   const run = await kernel.startRun({ chainId: "chain", executorId: choices[0].id, task: "hello", clientRequestId: "turn-1" });
   assert.equal(run.executor_id, "a");
   assert.equal(calls[2].body.agent_source, "dsh");
@@ -39,4 +39,15 @@ test("ambiguous pools are not offered and old kernels keep executor choices", as
   assert.deepEqual((await kernel.listExecutors()).map(c => c.id), ["a"]);
   unavailable = true;
   assert.deepEqual((await kernel.listExecutors()).map(c => c.id), ["a"]);
+});
+
+test("group source result identity requires the original installation", () => {
+  const { matchesRunSelection } = require("../dist/orchestration/identity");
+  const run = { run_id: "r", chain_id: "c", executor_id: "actual-a", agent_source: "dsh", installation_id: "install-a" };
+  assert.equal(matchesRunSelection("agent-source:dsh", run), true);
+  assert.equal(matchesRunSelection("agent-source:dsh", { ...run, agent_source: "other" }), false);
+  assert.equal(matchesRunSelection("agent-source:dsh", { ...run, installation_id: undefined }), false);
+  assert.equal(matchesRunSelection("agent-source:dsh", { ...run, executor_id: "actual-b" }, { executor: "actual-a", installation: "install-a" }), false);
+  assert.equal(matchesRunSelection("agent-source:dsh", { ...run, installation_id: "install-b" }, { executor: "actual-a", installation: "install-a" }), false);
+  assert.equal(matchesRunSelection("agent-source:dsh", run, { executor: "actual-a", installation: "install-a" }), true);
 });

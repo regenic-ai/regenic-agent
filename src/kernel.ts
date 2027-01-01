@@ -330,9 +330,11 @@ export function createHttpKernel(options: {
           if (!source || !target || pools.filter(item => stringField(item.source) === source).length !== 1) return [];
           const members = Array.isArray(pool.members) ? pool.members.map(asRecord) : [];
           const selected = members.map(member => choices.find(choice => choice.id === stringField(member.executor_id))).filter((choice): choice is ExecutorChoice => Boolean(choice));
-          return [{ id: target, label: source, interactive: true,
-            continue: selected.length > 0 && selected.length === members.length && selected.every(choice => choice.continue),
-            steer: false, cancel: false, prompts: false, client_tools: false, worktree: false }];
+          const all = (key: "continue" | "steer" | "cancel" | "prompts" | "client_tools" | "worktree") =>
+            selected.length > 0 && selected.length === members.length && selected.every(choice => choice[key] === true);
+          return [{ id: target, label: source, interactive: true, continue: all("continue"),
+            steer: all("steer"), cancel: all("cancel"), prompts: all("prompts"),
+            client_tools: all("client_tools"), worktree: all("worktree") }];
         });
         return [...logical, ...choices];
       } catch { return choices; }
@@ -748,6 +750,8 @@ function snapshotFrom(value: unknown): RunSnapshot {
     run_id: stringField(record.run_id),
     chain_id: stringField(record.chain_id),
     executor_id: stringField(record.executor_id),
+    ...(stringField(record.agent_source) ? { agent_source: stringField(record.agent_source) } : {}),
+    ...(stringField(record.installation_id) ? { installation_id: stringField(record.installation_id) } : {}),
     status: stringField(record.status),
     ...(typeof record.remote_stop === "string" ? { remote_stop: record.remote_stop } : {}),
     ...(typeof result.summary === "string" ? { summary: result.summary } : {}),

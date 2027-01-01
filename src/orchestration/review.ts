@@ -1,3 +1,4 @@
+import { matchesRunSelection } from "./identity";
 import { randomUUID } from "node:crypto";
 import type { ExecutorChoice } from "../capabilities";
 import type { RunSnapshot, StartRunInput } from "../kernel";
@@ -27,6 +28,8 @@ type Review = {
   state: string;
   prompt: string | null;
   run_id: string | null;
+  actual_executor_id: string | null;
+  actual_installation_id: string | null;
   result: string | null;
   deadline: number;
 };
@@ -251,14 +254,17 @@ export class ImpactReviews {
     if (
       !run.run_id ||
       run.chain_id !== chain ||
-      run.executor_id !== row.executor_id ||
+      (row.run_id && row.executor_id.startsWith("agent-source:") && (!row.actual_executor_id || !row.actual_installation_id)) ||
+      !matchesRunSelection(row.executor_id, run, { executor: row.actual_executor_id, installation: row.actual_installation_id }) ||
       (row.run_id && run.run_id !== row.run_id)
     )
       return this.finish(row);
     if (!row.run_id)
       this.db.write(
-        "UPDATE group_impact_reviews SET run_id=?,prompt=NULL WHERE id=?",
+        "UPDATE group_impact_reviews SET run_id=?,actual_executor_id=?,actual_installation_id=?,prompt=NULL WHERE id=?",
         run.run_id,
+        run.executor_id,
+        run.installation_id ?? null,
         row.id,
       );
     const g = this.group(row.group_id);
