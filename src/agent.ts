@@ -2498,6 +2498,7 @@ export class PersonalAgent {
   private async observe(snapshot: RunSnapshot, pull = true): Promise<void> {
     const local = this.store.run(snapshot.run_id);
     if (!local) return;
+    if (!this.orchestration.acceptsSnapshot(local, snapshot)) throw new Error("Group run identity mismatch");
     this.snappedRuns.add(snapshot.run_id);
     this.store.setMeta(`status_seen:${local.run_id}`, "1");
     if (RELEASED.has(local.output_state ?? "")) {

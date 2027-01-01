@@ -1,6 +1,8 @@
 import type { ExecutorChoice } from "../capabilities";
 import type { ClientToolDefinition } from "../client-tools";
-import type { AgentStore, BubbleRecord } from "../store";
+import type { AgentStore, BubbleRecord, RunRecord } from "../store";
+import type { RunSnapshot } from "../kernel";
+import { matchesRunSelection } from "./identity";
 import { GroupLoop } from "./loop";
 import { PLAN_TOOL, plannerCatalog, plannerGuide, routePlan } from "./planner";
 import type { AnswerPort, OrchestrationHost, OutboxPort, RunOwner, RunReadModel, ToolOwner, ToolTurn } from "./ports";
@@ -44,6 +46,17 @@ export class Orchestration implements ToolOwner, RunOwner {
 
   owns(taskId: string | null | undefined): boolean {
     return this.db.owns(taskId);
+  }
+
+  acceptsSnapshot(run: RunRecord, snapshot: RunSnapshot): boolean {
+    if (!run.task_id) return true;
+    const row = this.db.all<{ executor_id: string; actual_executor_id: string | null; actual_installation_id: string | null }>(
+      "SELECT executor_id,actual_executor_id,actual_installation_id FROM group_attempts WHERE task_id=?", run.task_id,
+    )[0];
+    if (!row || !row.executor_id.startsWith("agent-source:")) return true;
+    return !!row.actual_executor_id && !!row.actual_installation_id && snapshot.run_id === run.run_id &&
+      snapshot.chain_id === run.chain_id && matchesRunSelection(row.executor_id, snapshot,
+        { executor: row.actual_executor_id, installation: row.actual_installation_id });
   }
 
   tick(executors: ExecutorChoice[] = []): void {

@@ -983,6 +983,11 @@ it("persists the concrete source-selected member across group restart", async t 
   const binding = after.prepare("SELECT actual_executor_id,actual_installation_id FROM group_attempts WHERE executor_id=?").get("agent-source:dsh");
   assert.equal(binding.actual_executor_id, "a");
   assert.equal(binding.actual_installation_id, "install-a");
+  first.installation_id = "install-other";
+  f.finish(f.runs.indexOf(first), "foreign result");
+  await f.poll();
+  assert.notEqual(f.group().steps[0].state, "ready");
+  first.installation_id = "install-a";
   after.prepare("UPDATE group_attempts SET actual_executor_id=? WHERE executor_id=?").run("wrong-account", "agent-source:dsh");
   after.close();
   f.finish(f.runs.indexOf(first), "do not accept this result");
