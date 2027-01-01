@@ -61,23 +61,23 @@ test("assistant source selection keeps a conversation's account after restart", 
     const conversation = agent.snapshot().conversations[0].id;
     await agent.createGroup({ conversation_id: conversation, client_request_id: "group-one", executor_id: "agent-source:dsh",
       goal: "Review", steps: [{ executor_id: "agent-source:dsh", instruction: "First" },
-        { executor_id: ids[1], instruction: "Second" }] });
+        { executor_id: "agent-source:dsh", instruction: "Second" }] });
     const { DatabaseSync } = require("node:sqlite");
     const db = new DatabaseSync(join(dataDir, "agent.db"));
     try {
-      let row;
+      let rows;
+      const bindings = () => db.prepare("SELECT task_id,actual_executor_id,actual_installation_id FROM group_attempts WHERE executor_id=? ORDER BY task_id").all("agent-source:dsh");
       await waitFor(() => {
-        row = db.prepare("SELECT task_id,actual_executor_id,actual_installation_id FROM group_attempts WHERE executor_id=? LIMIT 1").get("agent-source:dsh");
-        return Boolean(row?.actual_executor_id);
+        rows = bindings();
+        return rows.length === 2 && rows.every(row => row.actual_executor_id && row.actual_installation_id);
       });
-      assert.ok(ids.includes(row.actual_executor_id));
-      assert.ok(row.actual_installation_id);
-      const binding = { ...row };
+      assert.deepEqual(new Set(rows.map(row => row.actual_executor_id)), new Set(ids));
+      const binding = rows.map(row => ({ ...row }));
       agent.close();
       agent = new PersonalAgent({ dataDir, kernel });
       await agent.start();
-      const restored = db.prepare("SELECT task_id,actual_executor_id,actual_installation_id FROM group_attempts WHERE executor_id=? LIMIT 1").get("agent-source:dsh");
-      assert.deepEqual({ ...restored }, binding);
+      const restored = bindings().map(row => ({ ...row }));
+      assert.deepEqual(restored, binding);
     } finally { db.close(); }
   } finally {
     agent?.close();

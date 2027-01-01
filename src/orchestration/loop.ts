@@ -912,9 +912,9 @@ export class GroupLoop {
           this.service.missingOrigin(g) ||
           !this.host.available(s.executor_id) ||
           active.length+analyses.length >= 4 ||
-          analyses.some(a=>a.executor_id===s.executor_id) ||
+          (!s.executor_id.startsWith("agent-source:") && analyses.some(a=>a.executor_id===s.executor_id)) ||
           active.filter((a) => a.g.id === g.id).length+analyses.filter(a=>a.group_id===g.id).length >= 2 ||
-          active.some((a) => a.s.executor_id === s.executor_id)
+          (!s.executor_id.startsWith("agent-source:") && active.some((a) => a.s.executor_id === s.executor_id))
         )
           continue;
         this.lastAdmitted=g.id;
