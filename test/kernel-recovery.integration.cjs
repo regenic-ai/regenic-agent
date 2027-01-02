@@ -13,8 +13,8 @@ if ((process.env.CI === "true" || process.env.CI === "1") && !harness) {
   throw new Error("CI requires REGENIC_REPO to point at a kernel checkout");
 }
 const revisions = describeRevisions(repo);
-if ((process.env.CI === "true" || process.env.CI === "1") && revisions.connectorVersion === "0.1.4") {
-  throw new Error(`CI loaded the published DSH connector 0.1.4 at ${revisions.connectorPath}`);
+if ((process.env.CI === "true" || process.env.CI === "1") && !revisions.connectorVersion) {
+  throw new Error("CI could not resolve the Core DSH connector");
 }
 console.log(`kernel-recovery revisions ${JSON.stringify(revisions)}`);
 const { PersonalAgent } = require("../dist/agent");
@@ -298,17 +298,12 @@ function describeRevisions(root) {
   } catch {
     core = "";
   }
-  const candidates = [
-    join(root, "apps/api/node_modules/@regenicapi/dsh-connector/package.json"),
-    join(root, "node_modules/@regenicapi/dsh-connector/package.json"),
-  ];
-  const listed = candidates.find((candidate) => existsSync(candidate)) ?? "";
-  let connectorPath = "";
-  let connectorVersion = "";
-  if (listed) {
-    connectorPath = realpathSync(listed);
-    connectorVersion = require(listed).version ?? "";
-  }
+  const entries = ["apps/api", "packages/connector-host"].map(consumer =>
+    realpathSync(require("node:module").createRequire(join(root, consumer, "package.json"))
+      .resolve("@regenic-ai/dsh-connector")));
+  assert.equal(entries[0], entries[1], "API and connector host must load the same DSH build");
+  const connectorPath = entries[0];
+  const connectorVersion = require(join(root, "apps/api/node_modules/@regenic-ai/dsh-connector/package.json")).version;
   return { core, connectorVersion, connectorPath };
 }
 
