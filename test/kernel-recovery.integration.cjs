@@ -54,7 +54,6 @@ describe("sealed DSH answer through the real kernel", { skip: harness ? false : 
       const request = prompt.payload?.args?.request;
       assert.equal(typeof request?.sessionId, "string");
       const sessionId = request.sessionId;
-      const threadId = `dsh:${sessionId}`;
       dsh.push(sessionId, turn("turn/start", 10, { turn: 1 }));
       dsh.push(sessionId, turn("user/message", 11, {
         content: [{ type: "text", text: "CASE-NEXT 下一件" }],
@@ -65,9 +64,13 @@ describe("sealed DSH answer through the real kernel", { skip: harness ? false : 
         turn: 1,
         message: { content: [{ type: "text", text: "补回的回答" }] },
       }));
-      setRunThread(agentDir, "run-historical", threadId);
       // Do not backdate the two CAS rows until Core has committed the start receipt.
       await waitFor(null, () => readRunCount(agentDir) === 2);
+      // The transport session is local to the remote account. Only Core knows
+      // the durable thread identity to associate with this historical run.
+      const { source_thread_id: threadId } = await kernel.getRun(readRunId(agentDir));
+      assert.ok(threadId);
+      setRunThread(agentDir, "run-historical", threadId);
       ageRuns(database);
       await waitForInbox(origin, "补回的回答");
       agent.close();
