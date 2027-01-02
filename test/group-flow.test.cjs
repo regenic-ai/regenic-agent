@@ -994,3 +994,32 @@ it("persists the concrete source-selected member across group restart", async t 
   await f.poll();
   assert.equal(f.group().steps[0].state, "failed");
 });
+
+it("queues same-source starts until admission while both runs can stay active", async t => {
+  const f = await fixture(t);
+  const source = "agent-source:dsh";
+  f.kernel.listExecutors = async () => [source, "a", "b"].map(id => ({
+    id, label: id, interactive: true, cancel: true,
+  }));
+  const start = f.kernel.startRun.bind(f.kernel);
+  let release;
+  const admission = new Promise(resolve => { release = resolve; });
+  let requests = 0;
+  f.kernel.startRun = async request => {
+    const member = ++requests === 1 ? "a" : "b";
+    if (member === "a") await admission;
+    return Object.assign(await start(request), {
+      executor_id: member, agent_source: "dsh", installation_id: "install-" + member,
+    });
+  };
+  await f.poll();
+  await f.agent.createGroup({ ...plan, executor_id: source,
+    steps: plan.steps.map(step => ({ ...step, executor_id: source })) });
+  await flush();
+  assert.equal(requests, 1);
+  release();
+  await flush();
+  assert.equal(requests, 2);
+  assert.deepEqual(f.runs.map(run => [run.installation_id, run.status]),
+    [["install-a", "running"], ["install-b", "running"]]);
+});

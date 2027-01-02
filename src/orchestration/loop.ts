@@ -35,7 +35,7 @@ export class GroupLoop {
   private controls: GroupControls;
   private lastAdmitted="";
   private catalog: ExecutorChoice[] = [];
-  private readonly inflight = new Set<string>();
+  private readonly inflight = new Map<string, string>();
   private readonly settling = new Map<string, Promise<void>>();
   constructor(
     private readonly service: GroupService,
@@ -907,6 +907,10 @@ export class GroupLoop {
         }
       }
       if (task.run_id || task.status !== "running" || s.retry_at > this.host.now()) continue;
+      // Core may fence all members while observing a source. Queue only the
+      // start handshake, then let admitted runs execute concurrently.
+      const bySource = s.executor_id.startsWith("agent-source:");
+      if (bySource && [...this.inflight.values()].includes(s.executor_id)) continue;
       if (s.dispatch === "queued") {
         if (
           this.service.missingOrigin(g) ||
@@ -922,11 +926,18 @@ export class GroupLoop {
       }
       const request = parseStartRequest(task.start_request!);
       if (!request) continue;
-      this.inflight.add(id);
+      this.inflight.set(id, s.executor_id);
       this.db.write("UPDATE group_attempts SET dispatch='checking',checks=checks+1 WHERE task_id=?", id);
       void this.dispatch(g, s, request)
-        .catch((error) => console.error("group dispatch failed", error))
-        .finally(() => this.inflight.delete(id));
+        .then(() => {
+          this.inflight.delete(id);
+          if (bySource && rows.some(row => row.s.executor_id === s.executor_id &&
+              row.s.task_id !== id && row.s.dispatch === "queued")) this.tick();
+        })
+        .catch((error) => {
+          this.inflight.delete(id);
+          console.error("group dispatch failed", error);
+        });
     }
     for (const g of groups)
       if (
