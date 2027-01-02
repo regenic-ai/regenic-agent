@@ -25,6 +25,9 @@ export function adoptExecutor(
 ): { executor: ExecutorChoice; switched: boolean } | null {
   const saved = savedId ? selectExecutor(catalog, savedId) : null;
   if (saved) return { executor: saved, switched: false };
+  // A source represents an existing conversation selection. Keep it parked
+  // if pool discovery fails instead of silently opening a chain elsewhere.
+  if (savedId?.startsWith("agent-source:")) return null;
   const fallback = selectExecutor(catalog);
   if (!fallback) return null;
   return { executor: fallback, switched: Boolean(savedId && savedId !== fallback.id) };

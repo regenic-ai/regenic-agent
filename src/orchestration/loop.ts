@@ -1,3 +1,4 @@
+import { matchesRunSelection } from "../run-identity";
 import { GroupControls } from "./controls";
 import type { ExecutorChoice } from "../capabilities";
 import { canSummarize, type StepState } from "./policy";
@@ -34,7 +35,7 @@ export class GroupLoop {
   private controls: GroupControls;
   private lastAdmitted="";
   private catalog: ExecutorChoice[] = [];
-  private readonly inflight = new Set<string>();
+  private readonly inflight = new Map<string, string>();
   private readonly settling = new Map<string, Promise<void>>();
   constructor(
     private readonly service: GroupService,
@@ -906,14 +907,18 @@ export class GroupLoop {
         }
       }
       if (task.run_id || task.status !== "running" || s.retry_at > this.host.now()) continue;
+      // Core may fence all members while observing a source. Queue only the
+      // start handshake, then let admitted runs execute concurrently.
+      const bySource = s.executor_id.startsWith("agent-source:");
+      if (bySource && [...this.inflight.values()].includes(s.executor_id)) continue;
       if (s.dispatch === "queued") {
         if (
           this.service.missingOrigin(g) ||
           !this.host.available(s.executor_id) ||
           active.length+analyses.length >= 4 ||
-          analyses.some(a=>a.executor_id===s.executor_id) ||
+          (!s.executor_id.startsWith("agent-source:") && analyses.some(a=>a.executor_id===s.executor_id)) ||
           active.filter((a) => a.g.id === g.id).length+analyses.filter(a=>a.group_id===g.id).length >= 2 ||
-          active.some((a) => a.s.executor_id === s.executor_id)
+          (!s.executor_id.startsWith("agent-source:") && active.some((a) => a.s.executor_id === s.executor_id))
         )
           continue;
         this.lastAdmitted=g.id;
@@ -921,11 +926,18 @@ export class GroupLoop {
       }
       const request = parseStartRequest(task.start_request!);
       if (!request) continue;
-      this.inflight.add(id);
+      this.inflight.set(id, s.executor_id);
       this.db.write("UPDATE group_attempts SET dispatch='checking',checks=checks+1 WHERE task_id=?", id);
       void this.dispatch(g, s, request)
-        .catch((error) => console.error("group dispatch failed", error))
-        .finally(() => this.inflight.delete(id));
+        .then(() => {
+          this.inflight.delete(id);
+          if (bySource && rows.some(row => row.s.executor_id === s.executor_id &&
+              row.s.task_id !== id && row.s.dispatch === "queued")) this.tick();
+        })
+        .catch((error) => {
+          this.inflight.delete(id);
+          console.error("group dispatch failed", error);
+        });
     }
     for (const g of groups)
       if (
@@ -1126,14 +1138,14 @@ export class GroupLoop {
       return;
     }
     if (this.host.closed()) return;
-    if (run.executor_id !== request.executorId || run.chain_id !== request.chainId)
+    if (!matchesRunSelection(request.executorId, run, { executor: s.actual_executor_id, installation: s.actual_installation_id }) || run.chain_id !== request.chainId)
       throw new Error("group run identity mismatch");
     this.store.transaction(() => {
       if (s.step_key === "__summary")
         this.db.write("UPDATE group_summaries SET state='running' WHERE task_id=? AND state='queued'", id);
       this.host.attach(run, id);
       this.store.updateTask(id, { run_id: run.run_id, status_line: "执行中" });
-      this.db.write("UPDATE group_attempts SET dispatch='accepted' WHERE task_id=?", id);
+      this.db.write("UPDATE group_attempts SET dispatch='accepted',actual_executor_id=?,actual_installation_id=? WHERE task_id=?", run.executor_id, run.installation_id ?? null, id);
       if (run.workspace && request.workspace)
         this.store.setMeta("group_workspace:" + run.run_id, JSON.stringify({
           name: request.workspace.name,

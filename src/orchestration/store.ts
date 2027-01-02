@@ -138,12 +138,19 @@ export interface Step {
   dispatch: string | null;
   retry_at: number;
   checks: number;
+  actual_executor_id?: string | null;
+  actual_installation_id?: string | null;
 }
 export class GroupStore {
   constructor(private readonly db: DatabaseSync) {
     db.exec(schema);
     if (!this.all<{ name: string }>("PRAGMA table_info(group_mail)").some((c) => c.name === "options_json"))
       db.exec("ALTER TABLE group_mail ADD COLUMN options_json TEXT");
+    for (const table of ["group_attempts", "group_impact_reviews"]) {
+      const names = this.all<{ name: string }>(`PRAGMA table_info(${table})`).map(column => column.name);
+      if (!names.includes("actual_executor_id")) db.exec(`ALTER TABLE ${table} ADD COLUMN actual_executor_id TEXT`);
+      if (!names.includes("actual_installation_id")) db.exec(`ALTER TABLE ${table} ADD COLUMN actual_installation_id TEXT`);
+    }
     const columns = this.all<{ name: string }>("PRAGMA table_info(flow_messages)").map((column) => column.name);
     if (!columns.includes("task_id")) db.exec("ALTER TABLE flow_messages ADD COLUMN task_id TEXT");
     if (!columns.includes("call_id")) db.exec("ALTER TABLE flow_messages ADD COLUMN call_id TEXT");
@@ -176,7 +183,7 @@ export class GroupStore {
 
   steps(id: string): Step[] {
     return this.all<Step>(
-      `SELECT s.*,a.task_id,a.dispatch,a.retry_at,a.checks FROM group_steps s
+      `SELECT s.*,a.task_id,a.dispatch,a.retry_at,a.checks,a.actual_executor_id,a.actual_installation_id FROM group_steps s
       LEFT JOIN group_attempts a ON a.group_id=s.group_id AND a.step_key=s.step_key
       AND a.attempt_no=s.current_no WHERE s.group_id=? ORDER BY s.position`,
       id,

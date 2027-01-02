@@ -64,6 +64,7 @@ async function fixture(t) {
   t.after(() => agent.close());
   return {
     kernel,
+    dataDir,
     starts,
     runs,
     items,
@@ -947,4 +948,78 @@ it("rejects cyclic, unknown and self dependencies", async (t) => {
     [{ executor_id: "a", instruction: "甲" }, { executor_id: "b", instruction: "乙", depends_on: [3] }],
     [{ executor_id: "a", instruction: "甲" }, { executor_id: "b", instruction: "乙", depends_on: [2] }],
   ]) await assert.rejects(() => f.agent.createGroup({ ...plan, client_request_id: JSON.stringify(steps), steps }), /循环|不存在|自己/);
+});
+
+it("persists the concrete source-selected member across group restart", async t => {
+  const { DatabaseSync } = require("node:sqlite");
+  const f = await fixture(t);
+  f.kernel.listExecutors = async () => ["agent-source:dsh", "a", "b"].map(id => ({
+    id, label: id, interactive: true, cancel: true,
+  }));
+  const start = f.kernel.startRun.bind(f.kernel);
+  f.kernel.startRun = async request => {
+    const run = await start(request);
+    if (request.executorId === "agent-source:dsh") Object.assign(run, {
+      executor_id: "a", agent_source: "dsh", installation_id: "install-a",
+    });
+    return run;
+  };
+  await f.poll();
+  await f.agent.createGroup({ ...plan, client_request_id: "source-group", executor_id: "agent-source:dsh",
+    steps: [{ executor_id: "agent-source:dsh", instruction: "统计" }, { executor_id: "b", instruction: "核查" }] });
+  await flush();
+  const first = f.runs.find(run => run.agent_source === "dsh");
+  assert.ok(first);
+  const db = new DatabaseSync(join(f.dataDir, "agent.db"));
+  const before = db.prepare("SELECT actual_executor_id,actual_installation_id FROM group_attempts WHERE executor_id=?").get("agent-source:dsh");
+  assert.equal(before.actual_executor_id, "a");
+  assert.equal(before.actual_installation_id, "install-a");
+  db.close();
+  const count = f.starts.length;
+  await f.restart();
+  await f.poll();
+  assert.equal(f.starts.length, count);
+  const after = new DatabaseSync(join(f.dataDir, "agent.db"));
+  const binding = after.prepare("SELECT actual_executor_id,actual_installation_id FROM group_attempts WHERE executor_id=?").get("agent-source:dsh");
+  assert.equal(binding.actual_executor_id, "a");
+  assert.equal(binding.actual_installation_id, "install-a");
+  first.installation_id = "install-other";
+  f.finish(f.runs.indexOf(first), "foreign result");
+  await f.poll();
+  assert.notEqual(f.group().steps[0].state, "ready");
+  first.installation_id = "install-a";
+  after.prepare("UPDATE group_attempts SET actual_executor_id=? WHERE executor_id=?").run("wrong-account", "agent-source:dsh");
+  after.close();
+  f.finish(f.runs.indexOf(first), "do not accept this result");
+  await f.poll();
+  assert.equal(f.group().steps[0].state, "failed");
+});
+
+it("queues same-source starts until admission while both runs can stay active", async t => {
+  const f = await fixture(t);
+  const source = "agent-source:dsh";
+  f.kernel.listExecutors = async () => [source, "a", "b"].map(id => ({
+    id, label: id, interactive: true, cancel: true,
+  }));
+  const start = f.kernel.startRun.bind(f.kernel);
+  let release;
+  const admission = new Promise(resolve => { release = resolve; });
+  let requests = 0;
+  f.kernel.startRun = async request => {
+    const member = ++requests === 1 ? "a" : "b";
+    if (member === "a") await admission;
+    return Object.assign(await start(request), {
+      executor_id: member, agent_source: "dsh", installation_id: "install-" + member,
+    });
+  };
+  await f.poll();
+  await f.agent.createGroup({ ...plan, executor_id: source,
+    steps: plan.steps.map(step => ({ ...step, executor_id: source })) });
+  await flush();
+  assert.equal(requests, 1);
+  release();
+  await flush();
+  assert.equal(requests, 2);
+  assert.deepEqual(f.runs.map(run => [run.installation_id, run.status]),
+    [["install-a", "running"], ["install-b", "running"]]);
 });

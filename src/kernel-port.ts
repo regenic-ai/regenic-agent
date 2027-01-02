@@ -35,6 +35,8 @@ export interface RunSnapshot {
   run_id: string;
   chain_id: string;
   executor_id: string;
+  agent_source?: string;
+  installation_id?: string;
   status: string;
   remote_stop?: string;
   summary?: string;

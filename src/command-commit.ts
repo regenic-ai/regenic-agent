@@ -1,3 +1,4 @@
+import { matchesRunSelection } from "./run-identity";
 import { nextCheckAt, type AttemptRecord } from "./command-attempt";
 import type { RunSnapshot } from "./kernel-port";
 import type { AgentStore, CommandRecord } from "./store";
@@ -25,10 +26,24 @@ export class CommandCommitter {
       const command = this.store.commandByBubble(bubbleId);
       const bubble = this.store.bubble(bubbleId);
       if (command?.state === "cancelled" || bubble?.turn_state === "cancelled") return;
-      this.store.setTurn(bubbleId, "running");
       const current = attempt
         ? this.store.attempt(attempt.attempt_id) ?? attempt
         : command ? this.store.unresolvedAttempt(command.command_id) : null;
+      const target = current?.executor_id ?? command?.executor_id ?? bubble?.target_executor_id;
+      const chain = current?.chain_id ?? command?.chain_id ?? bubble?.target_chain_id;
+      if (target?.startsWith("agent-source:")) {
+        if (!chain || run.chain_id !== chain) return;
+        const key = `agent-binding:${chain}`;
+        const saved = this.store.meta(key);
+        let binding: { executor?: string; installation?: string; target?: string } | undefined;
+        if (saved) {
+          try { binding = JSON.parse(saved); } catch { return; }
+          if (!binding?.executor || !binding.installation || binding.target !== target) return;
+        }
+        if (!matchesRunSelection(target, run, binding)) return;
+        if (!saved) this.store.setMeta(key, JSON.stringify({ executor: run.executor_id, installation: run.installation_id, target }));
+      }
+      this.store.setTurn(bubbleId, "running");
       if (current) {
         this.store.commitAttempt(current.attempt_id, current.version, {
           state: "accepted",

@@ -1,3 +1,4 @@
+import { matchesRunSelection } from "./run-identity";
 import { GroupError, Orchestration, type ToolOwner } from "./orchestration";
 import { memoryLabel, memoryResult, recordMemoryResult } from "./memory-feedback";
 import { MemoryService, snapshotKey, type MemoryMode } from "./memory-service";
@@ -2498,6 +2499,15 @@ export class PersonalAgent {
   private async observe(snapshot: RunSnapshot, pull = true): Promise<void> {
     const local = this.store.run(snapshot.run_id);
     if (!local) return;
+    if (!this.orchestration.acceptsSnapshot(local, snapshot)) throw new Error("Group run identity mismatch");
+    const binding = this.store.meta(`agent-binding:${local.chain_id}`);
+    if (local.role === "front" && binding) {
+      let expected: { target: string; executor: string; installation: string };
+      try { expected = JSON.parse(binding); } catch { throw new Error("Invalid conversation Agent binding"); }
+      if (!expected?.target?.startsWith("agent-source:") || !expected.executor || !expected.installation ||
+          snapshot.chain_id !== local.chain_id || !matchesRunSelection(expected.target, snapshot, expected))
+        throw new Error("Conversation Agent identity mismatch");
+    }
     this.snappedRuns.add(snapshot.run_id);
     this.store.setMeta(`status_seen:${local.run_id}`, "1");
     if (RELEASED.has(local.output_state ?? "")) {
