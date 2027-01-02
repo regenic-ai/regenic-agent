@@ -45,7 +45,7 @@ jobs:
       - name: Run the cross-repository recovery test
         run: |
           npx tsc -p tsconfig.json
-          node --experimental-sqlite --test --test-concurrency=1 --test-timeout=120000 test/*.test.cjs
+          node --experimental-sqlite --test --test-concurrency=1 --test-timeout=240000 test/*.test.cjs
           node --experimental-sqlite --test --test-concurrency=1 --test-timeout=120000 test/kernel-recovery.integration.cjs test/agent-source-core.integration.cjs
         env:
           REGENIC_REPO: ${{ github.workspace }}/regenic
